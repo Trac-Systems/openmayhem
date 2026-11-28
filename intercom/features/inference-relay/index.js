@@ -342,6 +342,7 @@ class InferenceRelay extends Feature {
     this.heartbeatJoinedRelays = new Set();
     this.onConnection = (connection, peerInfo) => this._handleConnection(connection, peerInfo);
     this.counters = {
+      relay_setup_failures: 0,
       relay_selections: 0,
       forced_fallbacks: 0,
       relay_releases: 0,
@@ -1447,6 +1448,21 @@ class InferenceRelay extends Feature {
     };
   }
 
+  // HyperDHT 6.29-6.37 arms a 15 s relay timeout before pairing. If pairing throws synchronously
+  // (closed relay channel, token already pairing), that timer later reads an uninitialized binding
+  // and the uncaught ReferenceError exits the process. Cancel it and drop this attempt instead.
+  _abortServerRelayConnection(handshake, error) {
+    this.counters.relay_setup_failures += 1;
+    if (handshake.relayTimeout) clearTimeout(handshake.relayTimeout);
+    const socket = handshake.relaySocket;
+    Object.assign(handshake, { relayTimeout: null, relayToken: null, relaySocket: null });
+    if (socket) socket.destroy();
+    if (handshake.rawStream) {
+      this.inboundRelayStreams.delete(handshake.rawStream);
+      handshake.rawStream.destroy(error);
+    }
+  }
+
   _installInboundRelayTracking(swarm) {
     if (!this.hasFallback()) return;
     const server = swarm?.server;
@@ -1472,13 +1488,17 @@ class InferenceRelay extends Feature {
       if (relay && this.relays.includes(relay) && handshake?.rawStream) {
         this.inboundRelayStreams.set(handshake.rawStream, { relay });
       }
-      return this.originalServerRelayConnection.call(
-        server,
-        handshake,
-        relayThrough,
-        payload,
-        noise
-      );
+      try {
+        return this.originalServerRelayConnection.call(
+          server,
+          handshake,
+          relayThrough,
+          payload,
+          noise
+        );
+      } catch (error) {
+        this._abortServerRelayConnection(handshake, error);
+      }
     };
     server._relayConnection = this.wrappedServerRelayConnection;
     this.originalServerEmit = server.emit;
