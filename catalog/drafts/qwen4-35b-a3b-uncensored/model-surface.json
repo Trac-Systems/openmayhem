@@ -2,7 +2,7 @@
   "family": "qwen4",
   "params_b": 35,
   "caps": {
-    "ctx_max": 262144,
+    "ctx_max": 1048576,
     "json": true,
     "output_modalities": [
       "text"

@@ -149,10 +149,16 @@ pub struct OpenAiCompatiblePreflightProfile {
 #[serde(rename_all = "snake_case")]
 pub enum OpenAiCompatibleLifecycle {
     ManagedOrVerifiedAttach,
-    ManagedOnly,
 }
 
 impl OpenAiCompatibleRuntimeBinding {
+    pub fn allows_verified_attach(&self) -> bool {
+        // The vLLM version endpoint attests a build string only. For this
+        // engine Core must also own the container launched from the signed recipe.
+        self.lifecycle == OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach
+            && self.implementation != "vllm"
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != 1 {
             return Err(invalid("runtime binding schema_version must be 1"));
@@ -207,19 +213,22 @@ impl OpenAiCompatibleRuntimeBinding {
             ));
         }
         if self.implementation == "vllm"
-            && (self.lifecycle != OpenAiCompatibleLifecycle::ManagedOnly
-                || self
-                    .server_info_checks
-                    .get("/version")
-                    .and_then(Value::as_str)
-                    != Some(self.implementation_version.as_str()))
+            && self
+                .server_info_checks
+                .get("/version")
+                .and_then(Value::as_str)
+                != Some(self.implementation_version.as_str())
         {
-            return Err(invalid(
-                "vLLM requires a managed engine and a signed build version check",
-            ));
+            return Err(invalid("vLLM requires a signed build version check"));
         }
-        if self.native_context == 0 || self.served_context == 0 {
-            return Err(invalid("runtime binding contexts must be positive"));
+        if self.implementation == "vllm" {
+            if self.served_context == 0 || self.served_context > self.native_context {
+                return Err(invalid(
+                    "vLLM served context must be positive and within the checkpoint native context",
+                ));
+            }
+        } else if self.native_context == 0 || self.served_context < self.native_context {
+            return Err(invalid("runtime binding contexts must be positive and served_context must cover native_context"));
         }
         if !(1..=64).contains(&self.max_concurrent) {
             return Err(invalid(
@@ -517,15 +526,15 @@ impl EngineBackend for OpenAiCompatibleBackend {
 
     fn load(&mut self, config: LoadConfig) -> Result<LoadedModelInfo> {
         self.config.runtime.validate()?;
-        let context_limit = self
+        let limit = self
             .config
             .runtime
             .native_context
             .min(self.config.runtime.served_context);
-        if config.ctx_size == 0 || config.ctx_size > context_limit {
+        if config.ctx_size == 0 || config.ctx_size > limit {
             return Err(invalid(format!(
-                "requested ctx_size {} is outside the signed context limit {}",
-                config.ctx_size, context_limit
+                "requested ctx_size {} exceeds signed context limit {}",
+                config.ctx_size, limit
             )));
         }
         verify_artifact(&config.artifact)?;
@@ -1296,6 +1305,10 @@ fn generate(
     request.validate_sampling()?;
     cancellation.check()?;
     let _permit = loaded.gate.acquire(cancellation)?;
+    let mut request = request;
+    if loaded.runtime.implementation == "vllm" {
+        normalize_vllm_reasoning_history(&mut request.messages)?;
+    }
     let body = chat_request_body(&loaded.runtime.served_model, request)?;
     let non_reasoning_kwargs = loaded
         .runtime
@@ -2073,10 +2086,38 @@ fn tokenize_generation_request(
     Ok(tokenization)
 }
 
+fn normalize_vllm_reasoning_history(messages: &mut [Value]) -> Result<()> {
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        if let Some(alias) = fields.remove("reasoning_content").filter(|v| !v.is_null()) {
+            if !alias.is_string()
+                || fields
+                    .get("reasoning")
+                    .is_some_and(|value| !value.is_null() && value != &alias)
+            {
+                return Err(invalid(
+                    "assistant reasoning history must be a single unambiguous string",
+                ));
+            }
+            // The chat route accepts both aliases but vLLM's tokenizer only
+            // retains reasoning. Canonicalizing both preserves identical input.
+            fields.insert("reasoning".into(), alias);
+        }
+    }
+    Ok(())
+}
+
 fn vllm_chat_tokenize_body(model: &str, request: &GenerateRequest) -> Result<Value> {
     // vLLM's tokenization and generation paths must see identical renderer inputs.
     // The pinned TokenizeChatRequest schema does not accept sampling or streaming fields.
-    let mut body = chat_request_body(model, request.clone())?;
+    let mut request = request.clone();
+    normalize_vllm_reasoning_history(&mut request.messages)?;
+    let mut body = chat_request_body(model, request)?;
     body.as_object_mut().unwrap().retain(|key, _| {
         matches!(
             key.as_str(),
@@ -2468,6 +2509,21 @@ mod tests {
     }
 
     #[test]
+    fn vllm_binds_the_same_assistant_reasoning_alias_for_chat_and_tokenize() {
+        let mut request = GenerateRequest::new("unused");
+        request.messages =
+            vec![json!({"role":"assistant","content":null,"reasoning_content":"I will check."})];
+        let counts = vllm_chat_tokenize_body("model", &request).unwrap();
+        normalize_vllm_reasoning_history(&mut request.messages).unwrap();
+        let generate = chat_request_body("model", request).unwrap();
+        assert_eq!(counts["messages"], generate["messages"]);
+        assert_eq!(generate["messages"][0]["reasoning"], "I will check.");
+        assert!(generate["messages"][0].get("reasoning_content").is_none());
+        let mut conflict = [json!({"role":"assistant","reasoning":"a","reasoning_content":"b"})];
+        assert!(normalize_vllm_reasoning_history(&mut conflict).is_err());
+    }
+
+    #[test]
     fn vllm_tokenizer_receives_generation_renderer_inputs() {
         let mut request = GenerateRequest::new("unused");
         request.messages = vec![json!({"role":"user","content":"look up a marker"})];
@@ -2505,10 +2561,11 @@ mod tests {
     fn vllm_requires_owned_engine_and_exact_build() {
         let mut binding = runtime();
         binding.implementation = "vllm".into();
-        binding.served_context = 131_072;
+        binding.native_context = 1_048_576;
+        binding.served_context = 262_144;
         assert!(binding.validate().is_err());
-        binding.lifecycle = OpenAiCompatibleLifecycle::ManagedOnly;
-        assert!(binding.validate().is_err());
+        assert!(!binding.allows_verified_attach());
+        assert!(runtime().allows_verified_attach());
         binding
             .server_info_checks
             .insert("/version".into(), json!(binding.implementation_version));

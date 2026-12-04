@@ -93,6 +93,33 @@ def check_mirror(mirror, manifest, recipe):
         require(matches, f"mirror file digest differs: {row['path']}")
 
 
+def check_overlap(evidence_path, model_id, context):
+    evidence = load_json(evidence_path)
+    require(evidence.get("schema") == 1 and evidence.get("pass") is True
+            and evidence.get("model") == model_id and evidence.get("slots") == 2
+            and evidence.get("context") == context and evidence.get("peak_concurrent") == 2,
+            "context proof must pass on the same model with two occupied slots")
+    reserve = evidence.get("required_available_bytes", 0)
+    require(isinstance(reserve, int) and reserve > 0
+            and evidence.get("minimum_available_bytes", 0) >= reserve and evidence.get("swap_out_pages") == 0,
+            "context proof failed the memory reserve or swap check")
+    results = evidence.get("results", [])
+    require(isinstance(results, list) and len(results) == 2, "context proof requires two completions")
+    hashes = set()
+    for item in results:
+        prompt = item.get("native_prompt_tokens")
+        usage = item.get("usage", {})
+        output = usage.get("completion_tokens", 0)
+        digest = item.get("request_sha256", "")
+        require(isinstance(prompt, int) and context - 160 <= prompt < context
+                and usage.get("prompt_tokens") == prompt and 0 < output <= context - prompt
+                and item.get("stream_done") is True and item.get("three_ordered_keys") is True
+                and re.fullmatch(r"[a-f0-9]{64}", digest),
+                "context proof lacks an intact near-limit completion or matching native accounting")
+        hashes.add(digest)
+    require(len(hashes) == 2, "context proof used identical inputs")
+
+
 def artifact_metadata(mayhem, path):
     return mayhem_json(mayhem, "catalog", "artifact-metadata", "--artifact-path", path)["catalog_patch"]
 
@@ -146,16 +173,16 @@ def prepare(args, output):
         sidecars[name] = {"path": mirror_path, "source": mirror, **artifact_metadata(args.mayhem, local_path)}
 
     binding = load_json(args.runtime_binding)
-    expected_runtime = {"lifecycle": "managed_only", "runtime_id": RUNTIME_ID, "implementation": "vllm",
+    expected_runtime = {"lifecycle": "managed_or_verified_attach", "runtime_id": RUNTIME_ID, "implementation": "vllm",
                         "implementation_version": RUNTIME_BUILD, "runtime_revision": RUNTIME_REVISION,
-                        "container_image_digest": IMAGE_DIGEST, "served_model": MODEL_ID, "native_context": 1048576}
+                        "container_image_digest": IMAGE_DIGEST, "served_model": MODEL_ID, "native_context": 1048576, "served_context": 262144}
     require(all(binding.get(field) == value for field, value in expected_runtime.items())
             and "prefix_cache" in binding["capabilities"]
             and binding["server_info_checks"].get("/version") == RUNTIME_BUILD
             and binding["server_info_checks"].get("/kv_cache_dtype") == "fp8",
             "runtime binding must match the pinned managed GB10 build, prefix caching and FP8 KV checks")
-    require(model["caps"]["ctx_max"] == binding["served_context"],
-            "signed model context must match the measured managed runtime context")
+    require(model["caps"]["ctx_max"] == binding["native_context"],
+            "signed model context must match the checkpoint positional limit")
     recipe = load_json(args.runtime_recipe)
     require(binding["max_concurrent"] in (1, 2) and recipe["max_concurrent"] == binding["max_concurrent"],
             "the immutable runtime recipe and binding must agree on one or two slots")
@@ -188,6 +215,7 @@ def prepare(args, output):
         if binding["max_concurrent"] == 2:
             require(args.text_overlap_evidence and args.text_overlap_evidence.stat().st_size > 0,
                     "two-slot launch requires the reviewed overlapping text-request evidence file")
+            check_overlap(args.text_overlap_evidence, MODEL_ID, binding["served_context"])
             overlap_hash = sha256(args.text_overlap_evidence)
             require(overlap_hash != sha256(args.canary_report),
                     "two-slot launch requires overlap evidence separate from the canary report")

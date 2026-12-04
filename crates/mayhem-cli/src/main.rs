@@ -65908,7 +65908,7 @@ fn provider_backend_runtime_preflight_for_backend(
             validate_managed_openai_hardware(hardware, binding)?;
             if let Ok(url) = env::var("MAYHEM_OPENAI_COMPATIBLE_URL") {
                 ensure!(
-                    binding.lifecycle == mayhem_engine::OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach,
+                    binding.allows_verified_attach(),
                     "the selected native profile requires Core to launch its verified runtime"
                 );
                 mayhem_engine::OpenAiCompatibleBackend::new(

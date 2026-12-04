@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "lifecycle": "managed_only",
+  "lifecycle": "managed_or_verified_attach",
   "runtime_id": "vllm-qwen4-gb10",
   "runtime_version": "1.0.0",
   "runtime_revision": "f247de72ba79b767ef778ec3b8ae042f77f56c13",
