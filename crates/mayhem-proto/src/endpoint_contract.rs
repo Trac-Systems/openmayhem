@@ -3518,6 +3518,17 @@ fn add_calibration_companion_mutations(
                 add("messages.content.input_audio.format", json!("wav"));
             }
             Some("video") => {
+                if [
+                    "messages.content.video.frames",
+                    "messages.content.video.fps",
+                    "messages.content.video.num_frames",
+                ]
+                .iter()
+                .all(|path| !contract.request_attribute_specs.contains_key(*path))
+                {
+                    add("messages.content.video.data", json!("$VIDEO_BASE64"));
+                    add("messages.content.video.content_type", json!("video/mp4"));
+                }
                 let frame_count = endpoint_calibration_video_frame_count(contract);
                 add(
                     "messages.content.video.frames",

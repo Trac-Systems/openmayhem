@@ -22,7 +22,9 @@ mod parts_catalog;
 pub mod proxy;
 mod validated_audio;
 mod validated_image;
+mod validated_video;
 pub use validated_image::{image_reference_metadata, ImageReferenceMetadata};
+pub use validated_video::{validated_qwen4_inline_video, QWEN4_NATIVE_MODEL_ID};
 mod reservation_close;
 pub use reservation_close::{
     canonical_usage_receipt_hash, reservation_binding_matches, usage_reservation_close_feature,

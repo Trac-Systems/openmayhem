@@ -27435,6 +27435,8 @@ fn calibration_chat_resource_items(
     body: &Value,
 ) -> Result<BTreeMap<String, CanaryCalibrationResourceItem>> {
     let mut resources = BTreeMap::new();
+    let qwen4 =
+        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -27500,6 +27502,13 @@ fn calibration_chat_resource_items(
                         .or_else(|| part.get("video_url"))
                         .or_else(|| part.get("input_video"))
                         .unwrap_or(part);
+                    if qwen4 {
+                        let (bytes, frames) =
+                            mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+                                .map_err(anyhow::Error::msg)?;
+                        add_calibration_resource_item(&mut resources, "video", "frame", bytes, frames)?;
+                        continue;
+                    }
                     let decoded_frames = video.get("frames").and_then(Value::as_array);
                     let (bytes, frames) = if let Some(decoded_frames) = decoded_frames {
                         ensure!(
@@ -84437,6 +84446,8 @@ struct ProviderChatMediaStats {
 fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
     let mut stats = ProviderChatMediaStats::default();
     let mut media_parts = 0_u64;
+    let qwen4 =
+        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -84477,7 +84488,16 @@ fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
                     let video = part
                         .get("video")
                         .context("video content is missing video")?;
-                    let (bytes, frames) = validate_provider_chat_video_input(video)?;
+                    let (bytes, frames) = if qwen4 {
+                        mayhem_proto::validated_qwen4_inline_video(
+                            video,
+                            MAX_PROVIDER_MODALITY_ITEM_BYTES,
+                            MAX_PROVIDER_MODALITY_ITEM_UNITS,
+                        )
+                        .map_err(anyhow::Error::msg)?
+                    } else {
+                        validate_provider_chat_video_input(video)?
+                    };
                     stats.video_count = stats.video_count.saturating_add(1);
                     stats.video_max_bytes = stats.video_max_bytes.max(bytes);
                     stats.video_max_frames = stats.video_max_frames.max(frames);

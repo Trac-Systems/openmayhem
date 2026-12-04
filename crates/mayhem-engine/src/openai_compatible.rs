@@ -1887,10 +1887,11 @@ impl StreamCollector {
 }
 
 fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
+    let qwen4 = model == mayhem_proto::QWEN4_NATIVE_MODEL_ID;
     let messages = if request.messages.is_empty() {
         vec![json!({"role": "user", "content": request.prompt})]
     } else {
-        normalize_openai_chat_messages(request.messages)?
+        normalize_openai_chat_messages(request.messages, qwen4)?
     };
     let mut body = Map::from_iter([
         ("model".to_owned(), json!(model)),
@@ -1949,6 +1950,14 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
     }
     let mut template_kwargs = Map::new();
     for parameter in request.speciality_parameters {
+        if qwen4
+            && matches!(
+                parameter.native_path.as_str(),
+                "media_io_kwargs" | "mm_processor_kwargs"
+            )
+        {
+            return Err(invalid("Qwen4 does not accept raw multimodal runtime options"));
+        }
         match parameter.target {
             GenerateSpecialityTarget::ChatTemplateKwarg => {
                 template_kwargs.insert(parameter.native_path, parameter.value);
@@ -1973,23 +1982,33 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
     Ok(Value::Object(body))
 }
 
-fn normalize_openai_chat_messages(mut messages: Vec<Value>) -> Result<Vec<Value>> {
+fn normalize_openai_chat_messages(mut messages: Vec<Value>, qwen4: bool) -> Result<Vec<Value>> {
     for (message_index, message) in messages.iter_mut().enumerate() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for (part_index, part) in parts.iter_mut().enumerate() {
-            if part.get("type").and_then(Value::as_str) != Some("video") {
+            let part_type = part.get("type").and_then(Value::as_str);
+            if qwen4 && matches!(part_type, Some("video_url" | "input_video")) {
+                return Err(invalid(
+                    "Qwen4 accepts video through the inline video content part",
+                ));
+            }
+            if part_type != Some("video") {
                 continue;
             }
             let video = part
                 .get("video")
-                .and_then(Value::as_object)
+                .filter(|video| video.is_object())
                 .ok_or_else(|| {
                     EngineError::InvalidRequest(format!(
                         "message {message_index} content part {part_index} has no video descriptor"
                     ))
                 })?;
+            if qwen4 {
+                mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+                    .map_err(invalid)?;
+            }
             let url = match (
                 video.get("url").and_then(Value::as_str),
                 video.get("data").and_then(Value::as_str),
@@ -2646,6 +2665,73 @@ mod tests {
                 "content": [{"type": "video", "video": video}]
             })];
             assert!(chat_request_body("org/model", request).is_err(), "{video}");
+        }
+    }
+
+    #[test]
+    fn qwen4_video_uses_the_same_runtime_sampling_for_generation_and_counting() {
+        use mayhem_proto::QWEN4_NATIVE_MODEL_ID;
+
+        let canary: Value = serde_json::from_str(include_str!(
+            "../../../catalog/canaries/canary-qwen4-35b-a3b-uncensored-nvfp4-v1.json"
+        ))
+        .unwrap();
+        let video = canary["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|prompt| prompt["id"] == "qwen4-video-understanding")
+            .unwrap()["messages"][0]["content"][1]["video"]
+            .clone();
+        let source = video["data"].as_str().unwrap();
+        let mut request = GenerateRequest::new("unused");
+        request.messages = vec![json!({"role":"user","content":[{"type":"video","video":video}]})];
+        let generation = chat_request_body(QWEN4_NATIVE_MODEL_ID, request.clone()).unwrap();
+        let tokenization = vllm_chat_tokenize_body(QWEN4_NATIVE_MODEL_ID, &request).unwrap();
+        assert_eq!(generation["messages"], tokenization["messages"]);
+        assert_eq!(generation["messages"][0]["content"][0], json!({
+            "type":"video_url","video_url":{"url":format!("data:video/mp4;base64,{source}")}
+        }));
+        for body in [generation, tokenization] {
+            assert!(body.get("media_io_kwargs").is_none());
+            assert!(body.get("mm_processor_kwargs").is_none());
+        }
+
+        for (field, value) in [("fps", json!(1.0)), ("fps", json!(8.0)), ("num_frames", json!(4)), ("num_frames", json!(12))] {
+            request.messages[0]["content"][0]["video"][field] = value;
+            let generation_error = chat_request_body(QWEN4_NATIVE_MODEL_ID, request.clone())
+                .unwrap_err().to_string();
+            let tokenization_error = vllm_chat_tokenize_body(QWEN4_NATIVE_MODEL_ID, &request)
+                .unwrap_err().to_string();
+            assert_eq!(generation_error, tokenization_error);
+            assert!(generation_error.contains("does not accept video.fps or video.num_frames"));
+            request.messages[0]["content"][0]["video"].as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
+    fn qwen4_video_catalog_accepts_inline_data_and_rejects_sampling_overrides() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let contract = surface["adapter"]["endpoint_families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+            .unwrap();
+        let contract = serde_json::from_value(contract.clone()).unwrap();
+        let mut request = json!({"model":mayhem_proto::QWEN4_NATIVE_MODEL_ID,"messages":[{"role":"user","content":[{
+            "type":"video","video":{"data":"dmlkZW8=","content_type":"video/mp4"}
+        }]}]});
+        mayhem_proto::validate_endpoint_request(&contract, &request).unwrap();
+        for (field, value) in [("fps", 8), ("num_frames", 16)] {
+            let video = request["messages"][0]["content"][0]["video"].as_object_mut().unwrap();
+            video.insert(field.into(), json!(value));
+            let errors = mayhem_proto::validate_endpoint_request(&contract, &request).unwrap_err();
+            assert!(errors.iter().any(|err| err.path == format!("messages.content.video.{field}")));
+            request["messages"][0]["content"][0]["video"].as_object_mut().unwrap().remove(field);
         }
     }
 

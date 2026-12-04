@@ -23877,7 +23877,7 @@ fn expected_chat_usage_for_provider(
         locked_rate_map,
         protocol_prompt_tokens,
     )?;
-    chat_media_stats(&request.messages, &GatewayMediaLimits::schema_ceiling())
+    chat_media_stats(request, &GatewayMediaLimits::schema_ceiling())
         .map_err(|err| GatewaySessionError::new(err.message))?;
     if let Some(provider_usage) = provider_usage {
         if provider_usage.get(USAGE_IMAGE) != 0 {
@@ -31502,7 +31502,7 @@ fn request_requirements_for_chat(
     let output_tokens = chat_output_headroom_tokens(request);
     let chat_modalities = chat_input_modalities(&request.messages);
     let usage = chat_receipt_usage(request, input_tokens, output_tokens, &state.media_limits);
-    let modality_load = chat_modality_load(&request.messages, &state.media_limits);
+    let modality_load = chat_modality_load(request, &state.media_limits);
     RequestRequirements {
         current_rules_ver: state.receipt_config.rules_ver,
         requires_transport_peer: !state.dev_session_shim,
@@ -31545,7 +31545,7 @@ fn chat_receipt_usage(
     output_tokens: u64,
     limits: &GatewayMediaLimits,
 ) -> ReceiptUsage {
-    let _ = chat_media_stats(&request.messages, limits);
+    let _ = chat_media_stats(request, limits);
     ReceiptUsage::from_units([
         (USAGE_INPUT_TOKEN, input_tokens),
         (USAGE_OUTPUT_TOKEN, output_tokens),
@@ -31553,11 +31553,11 @@ fn chat_receipt_usage(
 }
 
 fn chat_modality_load(
-    messages: &[ChatMessage],
+    request: &ChatCompletionRequest,
     limits: &GatewayMediaLimits,
 ) -> BTreeMap<String, ModalityRequestLoad> {
-    let modalities = chat_input_modalities(messages);
-    let Ok(media) = chat_media_stats(messages, limits) else {
+    let modalities = chat_input_modalities(&request.messages);
+    let Ok(media) = chat_media_stats(request, limits) else {
         let mut rejected = BTreeMap::new();
         if modalities.image {
             rejected.insert(
@@ -31661,7 +31661,7 @@ fn chat_context_input_tokens(request: &ChatCompletionRequest) -> u64 {
             .saturating_add(128)
             .saturating_add(text_tokens(&json!(tools).to_string()));
     }
-    if let Ok(media) = chat_media_stats(&request.messages, &GatewayMediaLimits::schema_ceiling()) {
+    if let Ok(media) = chat_media_stats(request, &GatewayMediaLimits::schema_ceiling()) {
         // Approximate visual patches and audio frames; actual processor expansion
         // remains authoritative. Never tokenize inline base64 transport payloads.
         tokens = tokens.saturating_add(
@@ -34472,17 +34472,17 @@ fn validate_chat_modalities(
             Some("messages"),
         ));
     }
-    chat_media_stats(&request.messages, limits)?;
+    chat_media_stats(request, limits)?;
     Ok(())
 }
 
 fn chat_media_stats(
-    messages: &[ChatMessage],
+    request: &ChatCompletionRequest,
     limits: &GatewayMediaLimits,
 ) -> Result<ChatMediaStats, ApiError> {
     let mut stats = ChatMediaStats::default();
     let mut media_parts = 0_u64;
-    for message in messages {
+    for message in &request.messages {
         let Value::Array(parts) = &message.content else {
             continue;
         };
@@ -34525,7 +34525,16 @@ fn chat_media_stats(
                     let video = part.get("video").ok_or_else(|| {
                         ApiError::bad_request("video content is missing video", Some("messages"))
                     })?;
-                    let (bytes, frames) = validate_chat_video_input(video, limits)?;
+                    let (bytes, frames) = if request.model == mayhem_proto::QWEN4_NATIVE_MODEL_ID {
+                        mayhem_proto::validated_qwen4_inline_video(
+                            video,
+                            limits.max_video_bytes,
+                            limits.max_video_frames,
+                        )
+                        .map_err(|error| ApiError::bad_request(error, Some("messages")))?
+                    } else {
+                        validate_chat_video_input(video, limits)?
+                    };
                     stats.video_count = stats.video_count.saturating_add(1);
                     stats.video_max_bytes = stats.video_max_bytes.max(bytes);
                     stats.video_max_frames = stats.video_max_frames.max(frames);
