@@ -122690,28 +122690,21 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
-    fn candidate_z_image_reference_endpoint_calibration_is_complete() {
+    fn z_image_reference_endpoint_calibration_is_complete() {
         let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
-        let mut model = catalog
+        let model = catalog
             .models
             .iter()
             .find(|model| model.model_id == "tongyi/z-image-turbo")
-            .unwrap()
-            .clone();
-        let family = mayhem_proto::ENDPOINT_OPENAI_IMAGE_GENERATIONS;
-        let template = mayhem_proto::endpoint_family_contract_template(family).unwrap();
+            .unwrap();
         let contract = model
             .adapter
             .endpoint_families
-            .iter_mut()
-            .find(|contract| contract.family == family)
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_IMAGE_GENERATIONS)
             .unwrap();
         for name in ["input_reference", "strength"] {
-            contract.request_attributes.push(name.to_owned());
-            contract.request_attribute_specs.insert(
-                name.to_owned(),
-                template.request_attribute_specs[name].clone(),
-            );
+            assert!(contract.request_attributes.iter().any(|path| path == name));
         }
         let reference = format!(
             "data:image/png;base64,{}",
@@ -122724,7 +122717,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             "strength": 0.6, "size": "1024x1024", "steps": 9, "cfg_scale": 0.0,
         }))
         .unwrap()];
-        catalog_endpoint_calibration_preflight(&model, &prompts).unwrap();
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
         let mut backend = FakeEngineBackend::new("")
             .with_artifact_chunks(vec![ArtifactChunk {
                 artifact_id: "image-1".to_owned(),
@@ -122737,7 +122730,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         let (artifact_name, artifact) = model.artifacts.iter().next().unwrap();
         let report = catalog_endpoint_calibration_report(
             &mut backend,
-            &model,
+            model,
             artifact_name,
             artifact,
             &prompts,
