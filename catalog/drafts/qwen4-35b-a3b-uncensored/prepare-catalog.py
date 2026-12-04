@@ -187,11 +187,19 @@ def prepare(args, output):
     require(hashlib.sha256(manifest_bytes).hexdigest() == MANIFEST_SHA256,
             "snapshot manifest differs from the exact Qwen4 source pin")
     manifest = json.loads(manifest_bytes)
-    mirror_inventory = load_json(args.mirror_inventory)
-    check_mirror(mirror_inventory, manifest, args.runtime_recipe)
+    if args.mirror_plan:
+        require(re.fullmatch(r"TracNetwork/[a-zA-Z0-9._-]+", args.mirror_plan),
+                "mirror plan must target a TracNetwork repository")
+        # For this unsigned local command plan only. The later calibration requires
+        # an actual immutable HF commit, verified from the mirror after upload.
+        mirror = {"kind": "huggingface", "repo": args.mirror_plan, "revision": "main",
+                  "publisher_key": "huggingface-repo"}
+    else:
+        mirror_inventory = load_json(args.mirror_inventory)
+        check_mirror(mirror_inventory, manifest, args.runtime_recipe)
+        mirror = {"kind": "huggingface", "repo": mirror_inventory["id"],
+                  "revision": mirror_inventory["sha"], "publisher_key": "huggingface-repo"}
     check_snapshot(args.snapshot_dir, manifest)
-    mirror = {"kind": "huggingface", "repo": mirror_inventory["id"],
-              "revision": mirror_inventory["sha"], "publisher_key": "huggingface-repo"}
     upstream = {"kind": "huggingface", "repo": manifest["repo"],
                 "revision": manifest["canonical_hf_revision"], "publisher_key": "huggingface-repo"}
     snapshot_digest = artifact_metadata(args.mayhem, args.snapshot_dir)
@@ -279,6 +287,33 @@ def prepare(args, output):
         scratch = Path(temp_dir)
         draft = scratch / "draft.json"
         draft.write_text(json.dumps(catalog, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.mirror_plan:
+            upload = args.artifact_base / "huggingface" / args.mirror_plan.replace("/", "_") / "main"
+            require(upload.resolve() == upload.absolute(), "mirror upload root contains a symlink")
+            sidecars_to_upload = {MANIFEST_PATH.name: MANIFEST_PATH, RECIPE_PATH: args.runtime_recipe}
+            files_to_upload = {row["path"]: args.snapshot_dir / row["path"] for row in manifest["files"]}
+            files_to_upload.update(sidecars_to_upload)
+            entries = list(upload.rglob("*"))
+            require(all(not entry.is_symlink() and (entry.is_dir() or entry.is_file()) for entry in entries)
+                    and {entry.relative_to(upload).as_posix() for entry in entries if entry.is_file()}
+                    == files_to_upload.keys(), "mirror upload must contain exactly the verified snapshot and two sidecars")
+            for name, source in files_to_upload.items():
+                target = upload / name
+                require(target.is_file() and (target.samefile(source) or sha256(target) == sha256(source)),
+                        f"mirror upload file differs from its verified input: {name}")
+            shared = ["--catalog-path", draft, "--artifact-base", args.artifact_base,
+                      "--model", MODEL_ID, "--artifact", ARTIFACT]
+            stage = mayhem_json(args.mayhem, "catalog", "artifact-stage-plan", *shared)
+            publish = mayhem_json(args.mayhem, "catalog", "artifact-publish-plan", *shared,
+                                  "--report-dir", output.parent)
+            # Retain only the commands usable outside this ephemeral catalog.
+            require(len(publish["publish_commands"]) == 1, "expected exactly one artifact upload")
+            entry = publish["publish_commands"][0]
+            plan = {"upstream": upstream, "target_repo": args.mirror_plan,
+                    "artifact_root": root, "snapshot_bytes": manifest["total_bytes"],
+                    "staging_ok": stage["ok"], "upload_command": entry["upload_command"],
+                    "revision_command": entry["revision_command"]}
+            draft.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
         if args.canary_report:
             canaries = scratch / "canaries"
             shutil.copytree(base_canaries, canaries)
@@ -317,7 +352,10 @@ def main():
     parser.add_argument("--base", required=True, type=Path, help="verified active catalog cache directory")
     parser.add_argument("--base-hash", required=True, help="BLAKE3 catalog_hash from the read-only ledger anchor")
     parser.add_argument("--snapshot-dir", required=True, type=Path, help="exact local snapshot from the pinned manifest")
-    parser.add_argument("--mirror-inventory", required=True, type=Path, help="pinned HF revision API JSON with blobs=true")
+    mirror = parser.add_mutually_exclusive_group(required=True)
+    mirror.add_argument("--mirror-inventory", type=Path, help="pinned HF revision API JSON with blobs=true")
+    mirror.add_argument("--mirror-plan", metavar="REPO", help="emit the Core upload plan for the verified local files")
+    parser.add_argument("--artifact-base", type=Path, help="Core artifact-base containing the staged upload directory")
     parser.add_argument("--runtime-recipe", required=True, type=Path)
     parser.add_argument("--runtime-binding", required=True, type=Path, help="measured openai_compatible runtime object")
     parser.add_argument("--model-surface", required=True, type=Path, help="reviewed model capability and request contract fields")
@@ -333,6 +371,8 @@ def main():
     mode.add_argument("--canary-report", type=Path, help="actual Core calibration report for the new model")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if bool(args.artifact_base) != bool(args.mirror_plan) or (args.mirror_plan and not args.calibration_draft):
+        parser.error("--mirror-plan requires --artifact-base and --calibration-draft")
     if args.canary_report and not (args.canary_set and args.min_app_version and (args.min_ram_gib or 0) > 0
                                  and (args.min_vram_gib or 0) > 0):
         parser.error("--canary-report requires --canary-set, --min-app-version, and positive hardware floors")
