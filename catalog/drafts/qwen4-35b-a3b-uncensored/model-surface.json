@@ -86,7 +86,7 @@
               8
             ],
             "maximum": 262144,
-            "minimum": 0,
+            "minimum": 1,
             "value_types": [
               "integer"
             ]
@@ -96,7 +96,7 @@
               8
             ],
             "maximum": 262144,
-            "minimum": 0,
+            "minimum": 1,
             "value_types": [
               "integer"
             ]
@@ -640,7 +640,7 @@
               8
             ],
             "maximum": 262144,
-            "minimum": 0,
+            "minimum": 1,
             "value_types": [
               "integer"
             ]
@@ -993,7 +993,7 @@
               8
             ],
             "maximum": 262144,
-            "minimum": 0,
+            "minimum": 1,
             "value_types": [
               "integer"
             ]
@@ -1400,7 +1400,7 @@
               8
             ],
             "maximum": 262144,
-            "minimum": 0,
+            "minimum": 1,
             "value_types": [
               "integer"
             ]
