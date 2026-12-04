@@ -69,6 +69,9 @@ pub struct CatalogVerifyReport {
     pub catalog_hash: String,
     pub key_id: String,
     pub model_count: usize,
+    // Existing ledger readers count the top-level rows, regardless of optional extensions.
+    #[serde(skip_serializing)]
+    pub(crate) anchor_counts: (usize, usize),
     pub dev_model_count: usize,
     pub launch_model_count: usize,
     pub artifact_count: usize,
@@ -902,7 +905,7 @@ fn verify_with_version(
         }
     }
 
-    let catalog = match decode_document(&catalog_bytes, version)
+    let (catalog, anchor_counts) = match decode_document_with_anchor_counts(&catalog_bytes, version)
         .with_context(|| format!("parsing {}", options.catalog_path.display()))
     {
         Ok(catalog) => catalog,
@@ -966,6 +969,7 @@ fn verify_with_version(
         catalog_hash,
         key_id: signature.key_id,
         model_count: catalog.models.len(),
+        anchor_counts,
         dev_model_count,
         launch_model_count,
         artifact_count,
@@ -1049,10 +1053,21 @@ pub(crate) fn load_document(path: &Path) -> Result<CatalogDocument> {
 }
 
 fn decode_document(bytes: &[u8], version: Option<&semver::Version>) -> Result<CatalogDocument> {
-    let legacy = serde_json::from_slice(bytes)?;
+    Ok(decode_document_with_anchor_counts(bytes, version)?.0)
+}
+
+fn decode_document_with_anchor_counts(
+    bytes: &[u8],
+    version: Option<&semver::Version>,
+) -> Result<(CatalogDocument, (usize, usize))> {
+    let legacy: CatalogDocument = serde_json::from_slice(bytes)?;
+    let counts = (
+        legacy.models.len(),
+        legacy.models.iter().map(|model| model.artifacts.len()).sum(),
+    );
     let raw: Value = serde_json::from_slice(bytes)?;
     if raw.get("model_extensions").is_none() {
-        return Ok(legacy);
+        return Ok((legacy, counts));
     }
     let deferred_model_versions = version
         .map(|version| mayhem_proto::deferred_catalog_models(&raw, version))
@@ -1060,7 +1075,7 @@ fn decode_document(bytes: &[u8], version: Option<&semver::Version>) -> Result<Ca
     let visible = mayhem_proto::project_catalog_models(raw, version).map_err(anyhow::Error::msg)?;
     let mut document: CatalogDocument = serde_json::from_value(visible)?;
     document.deferred_model_versions = deferred_model_versions;
-    Ok(document)
+    Ok((document, counts))
 }
 
 pub(crate) fn document_for_authoring(raw: Value) -> Result<CatalogDocument> {
@@ -1081,6 +1096,7 @@ fn failed_report(
         catalog_hash,
         key_id: signature.key_id,
         model_count: 0,
+        anchor_counts: (0, 0),
         dev_model_count: 0,
         launch_model_count: 0,
         artifact_count: 0,
@@ -6852,7 +6868,13 @@ mod tests {
             assert_eq!(view.models.len(), legacy_count);
             assert_eq!(view.deferred_model_versions["fixture/next"], "0.2.317");
         }
-        let view = decode_document(&raw, Some(&semver::Version::new(0, 2, 317))).unwrap();
+        let legacy: CatalogDocument = serde_json::from_slice(&raw).unwrap();
+        let legacy_artifacts: usize = legacy.models.iter().map(|model| model.artifacts.len()).sum();
+        let (view, counts) = decode_document_with_anchor_counts(
+            &raw, Some(&semver::Version::new(0, 2, 317)),
+        ).unwrap();
+        assert_eq!(counts, (legacy_count, legacy_artifacts));
+        assert_eq!(decode_document_with_anchor_counts(&raw, None).unwrap().1, counts);
         assert_eq!(view.models.len(), legacy_count + 1);
         assert!(view.deferred_model_versions.is_empty());
         let projected = mayhem_proto::project_catalog_models(wire, None).unwrap();

@@ -35572,8 +35572,8 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         "signature_hash": signature_hash,
         "key_id": key_id,
         "public_key": public_key,
-        "model_count": report.model_count,
-        "artifact_count": report.artifact_count,
+        "model_count": report.anchor_counts.0,
+        "artifact_count": report.anchor_counts.1,
         "canaries": canaries,
     });
     if let Some(parts_anchor) = admin_publish_catalog_parts_anchor_payload(args)? {
@@ -49852,8 +49852,7 @@ async fn fetch_catalog_release_files(
     }
     if report.catalog_hash != release.catalog_hash
         || report.key_id != release.key_id
-        || report.model_count != release.model_count
-        || report.artifact_count != release.artifact_count
+        || report.anchor_counts != (release.model_count, release.artifact_count)
     {
         bail!("ledger catalog release metadata does not match fetched catalog");
     }
