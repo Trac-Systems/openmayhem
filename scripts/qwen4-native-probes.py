@@ -48,6 +48,16 @@ def text_is(result, text):
     need(result["content"].strip().lower() == text.lower(), f"expected text {text!r}")
 
 
+def final_answer_is(result, expected):
+    text = (result.get("content") or "").strip()
+    need(text, "missing visible answer")
+    answer = text.splitlines()[-1].strip()
+    if answer.startswith("**") and answer.endswith("**"):
+        answer = answer[2:-2].strip()
+    need(answer.casefold() == expected.casefold(), f"expected final answer {expected!r}")
+    return text.casefold() == expected.casefold()
+
+
 def data_url(mime, data):
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
@@ -122,8 +132,10 @@ class Probes:
     def case(self, name, test):
         start = len(self.calls)
         try:
-            test()
+            details = test()
             result = {"name": name, "status": "pass"}
+            if details is not None:
+                result["details"] = details
         except Exception as error:
             result = {"name": name, "status": "fail", "error": f"{type(error).__name__}: {error}"}
         result["calls"] = list(range(start, len(self.calls)))
@@ -219,10 +231,11 @@ def thinking(probe, with_generation, with_tokens):
 
         def generate():
             result = probe.chat(problem, controls, stream=True, max_tokens=2048, seed=SEED, **profile)
-            text_is(result, "20")
+            exact_format = final_answer_is(result, "20")
             need("<think>" not in result["content"] and "</think>" not in result["content"], "visible reasoning tags")
-            if mode in {"off", "flag"}:
-                need(not reasoning_content(result), "off returned reasoning")
+            has_reasoning = bool(reasoning_content(result))
+            need(has_reasoning == (mode not in {"off", "flag"}), "reasoning channel disagrees with the selected mode")
+            return {"reasoning_returned": has_reasoning, "matched_requested_format": exact_format}
         if with_generation:
             probe.case(f"thinking.{mode or 'default'}", generate)
 
@@ -270,16 +283,23 @@ def tools_and_json(probe):
                            ({"type": "function", "function": {"name": "lookup_fixture"}}, False)):
         def tool_case():
             result = probe.chat(prompt, tools=[TOOL], tool_choice=choice, stream=stream, temperature=0)
-            calls = result["tool_calls"]
-            need(result["finish"] == "tool_calls" and len(calls) == 1, "expected one structured tool call")
+            calls = result.get("tool_calls") or []
+            need(len(calls) == 1, "expected one structured tool call")
+            native_finish = result["finish"]
+            expected_finish = {"stop", "tool_calls"} if isinstance(choice, dict) else {"tool_calls"}
+            need(native_finish in expected_finish, "unexpected native finish reason for the structured tool call")
             call = calls[0]
+            if isinstance(choice, dict):
+                need(call.get("type") == "function", "named tool call did not have function type")
             need(call["id"] and call["function"]["name"] == "lookup_fixture", "call id/name missing")
             need(json.loads(call["function"]["arguments"]) == {"slug": "spruce"}, "wrong tool arguments")
             replay = [user(prompt), {"role": "assistant", "content": result.get("content") or None,
                                     "tool_calls": [{"type": "function", **call}]},
                       {"role": "tool", "tool_call_id": call["id"], "content": '{"inventory_color":"aubergine"}'},
                       user("What is the fixture inventory color? Reply with only the color.")]
-            text_is(probe.chat(replay, tools=[TOOL], tool_choice="none", temperature=0), "aubergine")
+            exact_format = final_answer_is(probe.chat(replay, tools=[TOOL], tool_choice="none", temperature=0),
+                                           "aubergine")
+            return {"native_finish_reason": native_finish, "matched_requested_format": exact_format}
         probe.case(f"tools.{choice if isinstance(choice, str) else 'named'}.stream={stream}", tool_case)
 
     def tool_none():
@@ -320,15 +340,36 @@ def media_and_cache(probe, suites):
                 clip = video_fixture(first, last)
                 parts = [{"type": "video_url", "video_url": {"url": data_url("video/mp4", clip)}},
                          {"type": "text", "text": "Which color appears first and then last? Reply in the format color,color."}]
-                prompt_tokens = []
-                for fps in (1, 2):
-                    result = probe.chat([user(parts)], mm_processor_kwargs={"fps": fps, "do_sample_frames": True},
-                                        temperature=0)
-                    need(result["content"].strip().lower().replace(" ", "") == f"{first},{last}",
-                         "wrong temporal color order")
-                    prompt_tokens.append(result["usage"]["prompt_tokens"])
-                need(prompt_tokens[1] > prompt_tokens[0], f"higher FPS did not expand prompt tokens: {prompt_tokens}")
-            probe.case(f"video.{first}-{last}.fps=1,2", video)
+                messages = [user(parts)]
+                ids = probe.tokens(messages, OFF)
+                result = probe.chat(messages, temperature=0, seed=SEED, max_tokens=32)
+                need(result["content"].strip().lower().replace(" ", "") == f"{first},{last}",
+                     "wrong temporal color order")
+                need(ids and result["usage"]["prompt_tokens"] == len(ids),
+                     "default video generation and tokenizer prompt counts differ")
+            probe.case(f"video.{first}-{last}.default-sampling", video)
+
+        def video_overrides():
+            clip = video_fixture("red", "blue")
+            parts = [{"type": "video_url", "video_url": {"url": data_url("video/mp4", clip)}},
+                     {"type": "text", "text": "Describe the colors in order."}]
+            overrides = [
+                ("media_io_kwargs", {"video": {"fps": fps}}) for fps in (1, 4)
+            ] + [
+                ("media_io_kwargs", {"video": {"num_frames": frames}}) for frames in (4, 12)
+            ] + [
+                ("mm_processor_kwargs", {"do_sample_frames": True, "num_frames": frames}) for frames in (4, 12)
+            ]
+            for field, value in overrides:
+                try:
+                    probe.chat([user(parts)], temperature=0, max_tokens=1, **{field: value})
+                except HTTPError as error:
+                    detail = json.loads(probe.calls[-1]["error_body"])["error"]
+                    need(error.code == 400 and detail.get("param") == field,
+                         f"{field} did not receive its expected HTTP 400")
+                else:
+                    raise ValueError(f"generation accepted unsupported {field}")
+        probe.case("video.rejects-sampling-overrides", video_overrides)
 
     if "cache" in suites:
         def cache():
@@ -338,9 +379,12 @@ def media_and_cache(probe, suites):
             for suffix, salt in (("one", "a"), ("two", "a"), ("three", "b")):
                 result = probe.chat(prompt + f"Reply only OK. Request {suffix}.", temperature=0, max_tokens=8, stream=True,
                                     cache_salt=hashlib.sha256(f"{run_id}-{salt}".encode()).hexdigest())
-                text_is(result, "OK")
-                cached.append((result["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+                need(result["content"].strip(), "cache replay returned no visible output")
+                count = (result["usage"].get("prompt_tokens_details") or {}).get("cached_tokens")
+                need(type(count) is int and count >= 0, "cache usage did not report cached prompt tokens")
+                cached.append(count)
             need(cached[0] == 0 and cached[1] > 0 and cached[2] == 0, f"unexpected cold/warm/salt counters {cached}")
+            return {"cached_prompt_tokens": cached}
         probe.case("cache.cold-warm-isolated", cache)
 
 

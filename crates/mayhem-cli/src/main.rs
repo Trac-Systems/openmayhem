@@ -125939,6 +125939,37 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
+    fn provider_engine_session_response_normalizes_qwen4_named_tool_stop() {
+        let adapter = catalog::CatalogAdapter {
+            chat_template_id: "qwen4".to_owned(),
+            tool_call_strategy: "openai_tool_calls".to_owned(),
+            ..catalog::CatalogAdapter::default()
+        };
+        let body = json!({
+            "model": mayhem_proto::QWEN4_NATIVE_MODEL_ID,
+            "messages": [{"role":"user","content":"Look up spruce."}],
+            "tools": [{"type":"function","function":{"name":"lookup_fixture","strict":true,
+                "parameters":{"type":"object","properties":{"slug":{"type":"string"}},
+                    "required":["slug"],"additionalProperties":false}}}],
+            "tool_choice": {"type":"function","function":{"name":"lookup_fixture"}}
+        });
+        let mut backend = FakeEngineBackend::new(
+            r#"{"tool_calls":[{"id":"call-qwen4","type":"function","function":{"name":"lookup_fixture","arguments":"{\"slug\": \"spruce\"}"}}]}"#,
+        )
+        .with_backend_id("openai-compatible");
+        assert_eq!(backend.output.finish_reason, mayhem_engine::FinishReason::Stop);
+        let output = provider_engine_session_response(&mut backend, &adapter, &body, None).unwrap();
+        assert_eq!(output.finish_reason, "tool_calls");
+        assert_eq!(output.tools.len(), 1);
+        assert_eq!(output.tools[0]["id"], "call-qwen4");
+        assert_eq!(output.tools[0]["name"], "lookup_fixture");
+
+        backend.output.text = "No call was returned.".to_owned();
+        let error = provider_engine_session_response(&mut backend, &adapter, &body, None).unwrap_err();
+        assert!(format!("{error:#}").contains("valid required tool call"));
+    }
+
+    #[test]
     fn provider_engine_session_response_preserves_nonstrict_tools_and_enforces_strict_schema() {
         let adapter = catalog::CatalogAdapter {
             tool_call_strategy: "openai_tool_calls".to_owned(),
