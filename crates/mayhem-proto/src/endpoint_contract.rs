@@ -216,11 +216,33 @@ pub fn openai_responses_input_to_chat_messages(input: &Value) -> Result<Vec<Valu
                             message.get_mut("content").and_then(Value::as_array_mut)
                         {
                             for part in parts {
-                                if matches!(
-                                    part.get("type").and_then(Value::as_str),
-                                    Some("input_text" | "output_text")
-                                ) {
-                                    part["type"] = json!("text");
+                                match part.get("type").and_then(Value::as_str) {
+                                    Some("input_text" | "output_text") => {
+                                        part["type"] = json!("text")
+                                    }
+                                    Some("input_image") => {
+                                        let object = part.as_object_mut().expect("part has a type");
+                                        if object.keys().any(|key| {
+                                            !matches!(key.as_str(), "type" | "image_url" | "detail")
+                                        }) {
+                                            return Err("Responses input_image supports image_url and optional detail".into());
+                                        }
+                                        let url = object.remove("image_url")
+                                            .filter(|value| value.as_str().is_some_and(|url| url.starts_with("data:image/")))
+                                            .ok_or("Responses input_image requires an inline image data URL")?;
+                                        let mut image = json!({"url":url});
+                                        if let Some(detail) = object.remove("detail") {
+                                            if !matches!(
+                                                detail.as_str(),
+                                                Some("auto" | "low" | "high")
+                                            ) {
+                                                return Err("Responses input_image detail must be auto, low or high".into());
+                                            }
+                                            image["detail"] = detail;
+                                        }
+                                        *part = json!({"type":"image_url","image_url":image});
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -5557,6 +5579,28 @@ fn validate_nested_endpoint_attributes(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn responses_input_image_uses_the_validated_chat_image_path() {
+        let image = "data:image/png;base64,AAAA";
+        let input = |part: Value| json!([{"role":"user","content":[{"type":"input_text","text":"describe"},part]}]);
+        let result = openai_responses_input_to_chat_messages(&input(json!({
+            "type":"input_image","image_url":image,"detail":"auto"
+        })))
+        .unwrap();
+        assert_eq!(
+            result[0]["content"],
+            json!([{"type":"text","text":"describe"},
+            {"type":"image_url","image_url":{"url":image,"detail":"auto"}}])
+        );
+        for part in [
+            json!({"type":"input_image","file_id":"missing"}),
+            json!({"type":"input_image","image_url":"http://example.test/a.png"}),
+            json!({"type":"input_image","image_url":image,"detail":"invalid"}),
+        ] {
+            assert!(openai_responses_input_to_chat_messages(&input(part)).is_err());
+        }
+    }
 
     #[test]
     fn qwen4_effort_normalizes_only_the_native_thinking_flag() {
