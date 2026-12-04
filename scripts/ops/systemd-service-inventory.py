@@ -159,6 +159,15 @@ def validate_before_approval(baseline, snapshot_sha256, evidence, machine_sha256
 
 
 
+def validate_planned_engine_pause(name, scope, units, expected):
+    unit = units.get(name, {})
+    if not (scope == "user" and UNIT.fullmatch(name) and name.endswith("-engine.service")
+            and expected.get(name) == "active" and unit.get("Id") == name
+            and unit.get("LoadState") == "loaded" and unit.get("ActiveState") == "active"
+            and unit.get("Type") != "oneshot"):
+        raise ValueError("A planned model engine pause needs its healthy active user service in BEFORE")
+
+
 def main():
     global USER_MANAGER
     parser = argparse.ArgumentParser(description=__doc__)
@@ -169,6 +178,8 @@ def main():
     parser.add_argument("--output", type=Path, help="Create a private inventory; refuses to overwrite an existing file")
     parser.add_argument("--required-unit", action="append", default=[])
     parser.add_argument("--paused-unit", action="append", default=[], help="Explicitly paused, disabled unit; checked inactive")
+    parser.add_argument("--planned-engine-pause", metavar="UNIT",
+                        help="Record a user model engine that must be healthy in BEFORE and disabled/inactive in AFTER")
     args = parser.parse_args()
     USER_MANAGER = args.user
     scope = "user" if args.user else "system"
@@ -177,6 +188,8 @@ def main():
             parser.error("Invalid OpenMayhem service/timer name")
     if set(args.required_unit) & set(args.paused_unit):
         parser.error("A unit cannot be both required and paused")
+    if args.planned_engine_pause and (args.baseline or not args.user or not args.output):
+        parser.error("--planned-engine-pause belongs on a new user-manager BEFORE snapshot")
     approved = None
     if args.approved_before_oneshot_evidence and (not args.baseline or args.user):
         parser.error("Approved BEFORE evidence requires a system-manager --baseline")
@@ -192,7 +205,11 @@ def main():
             parser.error("Baseline must be a successful version-1 acceptance snapshot")
         if baseline.get("scope") != scope:
             parser.error("Baseline must belong to the same system/user manager scope")
-        old = baseline["expected"]
+        old = baseline["expected"].copy()
+        if "planned_engine_pause" in baseline:
+            name = baseline["planned_engine_pause"]
+            validate_planned_engine_pause(name, scope, baseline["units"], old)
+            old[name] = "inactive"
         if any(not UNIT.fullmatch(n) or v not in {"active", "inactive", "healthy"} for n, v in old.items()):
             parser.error("Invalid baseline expectations")
         if args.paused_unit or args.required_unit:
@@ -208,6 +225,9 @@ def main():
     failures = problems(units, expected)
     result = {"schema_version": 1, "scope": scope, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "units": units, "expected": expected, "failures": failures}
+    if args.planned_engine_pause:
+        validate_planned_engine_pause(args.planned_engine_pause, scope, units, expected)
+        result["planned_engine_pause"] = args.planned_engine_pause
     if approved is not None:
         # The original failed observation remains visible. No entry is removed from AFTER failures.
         result["approved_before_oneshot"] = approved

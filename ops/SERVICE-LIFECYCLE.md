@@ -26,6 +26,12 @@ worker before starting its parent; remove each hold and explicitly start that
 worker only after the cutover gate passes. The complete inventory is the input
 to these holds, restoration and acceptance.
 
+When an approved placement change retires a running user model engine, declare
+`--planned-engine-pause NAME-engine.service` on its BEFORE capture. BEFORE
+checks that the engine is active. The ordinary AFTER comparison requires that
+same installed unit to be disabled and inactive, with no pull-in from a required
+unit. The other services and existing pauses retain their original checks.
+
 The gate deliberately refuses masked/unloaded units rather than assuming their
 configuration can be inspected. Resolve or explicitly inventory those holds
 before capturing acceptance; never turn a failed gate into a healthy baseline.
