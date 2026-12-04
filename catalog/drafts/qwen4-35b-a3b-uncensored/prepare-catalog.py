@@ -18,6 +18,7 @@ RATE_SOURCE = "hauhaucs/qwen3.6-35b-a3b-uncensored"
 MANIFEST_PATH = Path(__file__).with_name("snapshot-manifest.json")
 MANIFEST_SHA256 = "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc"
 RECIPE_PATH = "managed-runtime-recipe-v1.json"
+RECIPE_SHA256 = "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5"
 RUNTIME_ID = "vllm-qwen4-gb10"
 RUNTIME_BUILD = "0.1.dev26393+gf247de72b"
 RUNTIME_REVISION = "f247de72ba79b767ef778ec3b8ae042f77f56c13"
@@ -94,43 +95,14 @@ def check_mirror(mirror, manifest, recipe):
         require(matches, f"mirror file digest differs: {row['path']}")
 
 
-def check_overlap(evidence_path, model_id, context):
-    evidence = load_json(evidence_path)
-    require(evidence.get("schema") == 1 and evidence.get("pass") is True
-            and evidence.get("model") == model_id and evidence.get("slots") == 2
-            and evidence.get("context") == context and evidence.get("peak_concurrent") == 2,
-            "context proof must pass on the same model with two occupied slots")
-    reserve = evidence.get("required_available_bytes", 0)
-    require(isinstance(reserve, int) and reserve > 0
-            and evidence.get("minimum_available_bytes", 0) >= reserve and evidence.get("swap_out_pages") == 0,
-            "context proof failed the memory reserve or swap check")
-    results = evidence.get("results", [])
-    require(isinstance(results, list) and len(results) == 2, "context proof requires two completions")
-    hashes = set()
-    for item in results:
-        prompt = item.get("native_prompt_tokens")
-        usage = item.get("usage", {})
-        output = usage.get("completion_tokens", 0)
-        digest = item.get("request_sha256", "")
-        require(isinstance(prompt, int) and context - 160 <= prompt < context
-                and usage.get("prompt_tokens") == prompt and 0 < output <= context - prompt
-                and item.get("stream_done") is True and item.get("three_ordered_keys") is True
-                and re.fullmatch(r"[a-f0-9]{64}", digest),
-                "context proof lacks an intact near-limit completion or matching native accounting")
-        hashes.add(digest)
-    require(len(hashes) == 2, "context proof used identical inputs")
-
-
 def artifact_metadata(mayhem, path):
     return mayhem_json(mayhem, "catalog", "artifact-metadata", "--artifact-path", path)["catalog_patch"]
 
 
-def append_model_extension(raw_base, version, model, artifacts, extension):
+def append_model_extension(raw_base, version, model, extension):
     versions = extension.setdefault("versions", {})
     release = versions.setdefault(version, {"models": []})
     release["models"].append(model)
-    for field, entries in artifacts.items():
-        release.setdefault(field, {}).update(entries)
     block = json.dumps(extension, indent=2, ensure_ascii=False).replace("\n", "\n  ")
     # Replace only the extension value to preserve the original bytes of the base fields.
     raw = raw_base.decode("utf-8")
@@ -154,6 +126,12 @@ def append_model_extension(raw_base, version, model, artifacts, extension):
 
 
 def prepare(args, output):
+    require(sha256(args.runtime_recipe) == RECIPE_SHA256,
+            "Qwen4 requires the pinned single-slot GB10 runtime recipe")
+    binding = load_json(args.runtime_binding)
+    require(type(binding.get("max_concurrent")) is int and binding["max_concurrent"] == 1
+            and binding.get("runtime_recipe_sha256", RECIPE_SHA256) == RECIPE_SHA256,
+            "Qwen4 requires a single-slot binding to the pinned runtime recipe")
     base = args.base / "models.json"
     base_canaries = args.base / "canaries"
     report = mayhem_json(args.mayhem, "catalog", "verify", "--catalog-path", base,
@@ -213,7 +191,6 @@ def prepare(args, output):
     ):
         sidecars[name] = {"path": mirror_path, "source": mirror, **artifact_metadata(args.mayhem, local_path)}
 
-    binding = load_json(args.runtime_binding)
     expected_runtime = {"lifecycle": "managed_or_verified_attach", "runtime_id": RUNTIME_ID, "implementation": "vllm",
                         "implementation_version": RUNTIME_BUILD, "runtime_revision": RUNTIME_REVISION,
                         "container_image_digest": IMAGE_DIGEST, "served_model": MODEL_ID, "native_context": 1048576, "served_context": 262144}
@@ -224,9 +201,6 @@ def prepare(args, output):
             "runtime binding must match the pinned managed GB10 build, prefix caching and FP8 KV checks")
     require(model["caps"]["ctx_max"] == binding["native_context"],
             "signed model context must match the checkpoint positional limit")
-    recipe = load_json(args.runtime_recipe)
-    require(binding["max_concurrent"] in (1, 2) and recipe["max_concurrent"] == binding["max_concurrent"],
-            "the immutable runtime recipe and binding must agree on one or two slots")
     require(0 < args.default_output_tokens < binding["served_context"],
             "the default output limit must be positive and leave context for input")
     reasoning = next(descriptor for descriptor in model["adapter"]["specialities"]
@@ -253,20 +227,6 @@ def prepare(args, output):
                     ("calibrated_peak_gpu_memory_bytes", "calibrated_peak_host_memory_bytes"))
                 and bool(binding.get("memory_measurement_source")),
                 "the launch draft requires retained GPU and host peak measurements")
-        if binding["max_concurrent"] == 2:
-            require(args.text_overlap_evidence and args.text_overlap_evidence.stat().st_size > 0,
-                    "two-slot launch requires the reviewed overlapping text-request evidence file")
-            check_overlap(args.text_overlap_evidence, MODEL_ID, binding["served_context"])
-            overlap_hash = sha256(args.text_overlap_evidence)
-            require(overlap_hash != sha256(args.canary_report),
-                    "two-slot launch requires overlap evidence separate from the canary report")
-            profiles = catalog.setdefault("generation_execution_profiles", {})
-            require(root not in profiles, "a generation execution profile already uses the new root")
-            profiles[root] = {"schema_version": 1, "engine": "openai-compatible",
-                              "independent_dispatch": True, "max_concurrent": 2,
-                              "request_modalities": [["text"]], "proof_sha256": overlap_hash}
-        else:
-            require(not args.text_overlap_evidence, "independent dispatch evidence requires a two-slot runtime")
     model.update(model_id=MODEL_ID, tier="launch", model_class="text-generation", price_ref_au=source_rate,
                  provenance={"source": upstream, "license": "apache-2.0",
                              "license_sha256": next(row["sha256"] for row in manifest["files"] if row["path"] == "LICENSE"),
@@ -335,10 +295,8 @@ def prepare(args, output):
                     "calibration altered previously published catalog data")
             require(result["models"][-1]["canary"]["fingerprints"].get(ARTIFACT),
                     "calibration did not produce the new model's token fingerprint")
-            profile = result.get("generation_execution_profiles", {}).get(root)
-            dependent_maps = {"generation_execution_profiles": {root: profile}} if profile else {}
             draft.write_bytes(append_model_extension(raw_base, args.min_app_version,
-                                                      result["models"][-1], dependent_maps, extension))
+                                                      result["models"][-1], extension))
         # Publish one complete local file without replacing a concurrent output.
         with tempfile.NamedTemporaryFile(dir=output.parent) as staged, draft.open("rb") as source:
             shutil.copyfileobj(source, staged)
@@ -364,7 +322,6 @@ def main():
     parser.add_argument("--min-vram-gib", type=int, help="qualified GPU/unified RAM floor in GiB")
     parser.add_argument("--default-output-tokens", required=True, type=int, help="approved default when the caller omits its cap")
     parser.add_argument("--kv-cache-profile", type=Path, help="exact measured CatalogKvCacheProfile, if qualified")
-    parser.add_argument("--text-overlap-evidence", type=Path, help="reviewed two-slot text overlap evidence")
     parser.add_argument("--canary-set", type=Path, help="new canary set JSON, required with --canary-report")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--calibration-draft", action="store_true", help="produce a draft for Core calibration")
@@ -377,8 +334,8 @@ def main():
                                  and (args.min_vram_gib or 0) > 0):
         parser.error("--canary-report requires --canary-set, --min-app-version, and positive hardware floors")
     if args.calibration_draft and any(value is not None for value in (
-            args.min_app_version, args.min_ram_gib, args.min_vram_gib, args.text_overlap_evidence)):
-        parser.error("launch version, measured floors and overlap evidence belong to --canary-report mode")
+            args.min_app_version, args.min_ram_gib, args.min_vram_gib)):
+        parser.error("launch version and measured floors belong to --canary-report mode")
     if args.output.exists() or args.output.is_symlink():
         parser.error("--output must be a new path")
     try:

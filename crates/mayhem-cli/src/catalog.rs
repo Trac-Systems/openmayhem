@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::managed_openai_compatible::{
+    QWEN4_GB10_RECIPE_SHA256, QWEN4_GB10_RUNTIME_ID, QWEN4_GB10_SLOT_COUNT,
+};
+
 const VERIFICATION_TOKEN_FINGERPRINT: &str = "token_fingerprint";
 const VERIFICATION_SEED_PERCEPTUAL_HASH: &str = "seed_perceptual_hash";
 const VERIFICATION_EMBEDDING_COSINE: &str = "embedding_cosine";
@@ -41,7 +45,6 @@ const MAX_CATALOG_MODALITY_INFLIGHT_ITEMS: u32 = 1_024;
 const MAX_CATALOG_MODALITY_ITEMS_PER_REQUEST: u32 = 1_024;
 const MAX_VLLM_SPECULATIVE_TOKENS: u32 = 32;
 const QWEN4_GB10_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
-const QWEN4_GB10_RUNTIME_ID: &str = "vllm-qwen4-gb10";
 const QWEN4_GB10_RUNTIME_REVISION: &str = "f247de72ba79b767ef778ec3b8ae042f77f56c13";
 const QWEN4_GB10_RUNTIME_BUILD: &str = "0.1.dev26393+gf247de72b";
 const QWEN4_GB10_IMAGE_DIGEST: &str =
@@ -1255,6 +1258,11 @@ fn validate_generation_execution_profile_values(
     bound_model: Option<&CatalogModel>,
     errors: &mut Vec<String>,
 ) {
+    if bound_model.is_some_and(|model| model.model_id == QWEN4_GB10_MODEL_ID) {
+        errors.push(format!(
+            "{label} Qwen4 GB10 uses single-slot execution without independent dispatch"
+        ));
+    }
     if profile.schema_version != 1 {
         errors.push(format!("{label}.schema_version must be 1"));
     }
@@ -5214,6 +5222,8 @@ fn validate_artifact_with_engine_policy(
                 && binding.implementation_version == QWEN4_GB10_RUNTIME_BUILD
                 && binding.container_image_digest == QWEN4_GB10_IMAGE_DIGEST
                 && binding.served_model == QWEN4_GB10_MODEL_ID
+                && binding.max_concurrent == QWEN4_GB10_SLOT_COUNT
+                && binding.runtime_recipe_sha256 == QWEN4_GB10_RECIPE_SHA256
                 && binding.capabilities.contains("prefix_cache")
                 && binding
                     .server_info_checks
@@ -5232,7 +5242,7 @@ fn validate_artifact_with_engine_policy(
             || !matches_qwen4_recipe
         {
             errors.push(format!(
-                "{model_id}/{name} Qwen4 GB10 requires its exact managed vLLM build, FP8 cache check and prefix caching"
+                "{model_id}/{name} Qwen4 GB10 requires its exact single-slot managed vLLM recipe, FP8 cache check and prefix caching"
             ));
         }
     }
@@ -11985,6 +11995,8 @@ mod tests {
         runtime.implementation_version = QWEN4_GB10_RUNTIME_BUILD.to_owned();
         runtime.container_image_digest = QWEN4_GB10_IMAGE_DIGEST.to_owned();
         runtime.served_model = QWEN4_GB10_MODEL_ID.to_owned();
+        runtime.max_concurrent = QWEN4_GB10_SLOT_COUNT;
+        runtime.runtime_recipe_sha256 = QWEN4_GB10_RECIPE_SHA256.to_owned();
         runtime.server_info_checks.insert(
             "/version".to_owned(),
             Value::String(QWEN4_GB10_RUNTIME_BUILD.to_owned()),
@@ -12011,6 +12023,14 @@ mod tests {
             .remove("/kv_cache_dtype");
         assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
 
+        let mut stale = artifact.clone();
+        stale.openai_compatible.as_mut().unwrap().max_concurrent = 2;
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &stale));
+        let runtime = stale.openai_compatible.as_mut().unwrap();
+        runtime.max_concurrent = QWEN4_GB10_SLOT_COUNT;
+        runtime.runtime_recipe_sha256 = "a".repeat(64);
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &stale));
+
         let mut mismatched = artifact.clone();
         mismatched
             .openai_compatible
@@ -12018,6 +12038,21 @@ mod tests {
             .unwrap()
             .container_image_digest = format!("sha256:{}", "a".repeat(64));
         assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
+    }
+
+    #[test]
+    fn qwen4_gb10_rejects_independent_dispatch_profiles() {
+        let (catalog, artifact_root) = catalog_with_valid_generation_execution_profile();
+        let profile = catalog.generation_execution_profiles.get(&artifact_root).unwrap();
+        let mut model = catalog
+            .models
+            .into_iter()
+            .find(|model| model.artifacts.values().any(|artifact| artifact.artifact_root == artifact_root))
+            .unwrap();
+        model.model_id = QWEN4_GB10_MODEL_ID.to_owned();
+        let mut errors = Vec::new();
+        validate_generation_execution_profile_values("fixture", profile, Some(&model), &mut errors);
+        assert!(errors.iter().any(|error| error.contains("single-slot execution without independent dispatch")));
     }
 
     fn hex_string(bytes: &[u8]) -> String {

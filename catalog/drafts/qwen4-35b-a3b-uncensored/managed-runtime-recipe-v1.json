@@ -13,5 +13,8 @@
   "container_image": "vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
   "build_revision": "f247de72ba79b767ef778ec3b8ae042f77f56c13",
   "context": 262144,
-  "max_concurrent": 2
+  "max_concurrent": 1,
+  "batch_invariant": false,
+  "gpu_memory_utilization": 0.42,
+  "enable_prompt_tokens_details": true
 }

@@ -10,7 +10,12 @@
   "served_model": "KitaniAI/Qwen4-35B-A3B-Uncensored",
   "native_context": 1048576,
   "served_context": 262144,
-  "max_concurrent": 2,
+  "max_concurrent": 1,
+  "model_snapshot_file_count": 32,
+  "snapshot_manifest_sidecar": "snapshot_manifest",
+  "snapshot_manifest_sha256": "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc",
+  "runtime_recipe_sidecar": "runtime_recipe",
+  "runtime_recipe_sha256": "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5",
   "capabilities": ["cancellation", "image", "json", "prefix_cache", "reasoning", "streaming", "tools", "video"],
   "server_info_checks": {
     "/kv_cache_dtype": "fp8",

@@ -16,6 +16,9 @@ const IMAGE: &str =
 pub(crate) const GB10_RUNTIME_ID: &str = "sglang-gb10";
 pub(crate) const GB10_CONTAINER_MEMORY_BYTES: u64 = 112 * 1024 * 1024 * 1024;
 pub(crate) const QWEN4_GB10_RUNTIME_ID: &str = "vllm-qwen4-gb10";
+pub(crate) const QWEN4_GB10_SLOT_COUNT: u32 = 1;
+pub(crate) const QWEN4_GB10_RECIPE_SHA256: &str =
+    "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5";
 mod gb10;
 mod qwen4;
 mod recovery;

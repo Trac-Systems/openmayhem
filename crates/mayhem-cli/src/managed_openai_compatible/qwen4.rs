@@ -9,6 +9,7 @@ const REPO: &str = "kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4";
 const WEIGHT_REVISION: &str = "1f035c5491ca519bee0a4d1df515883cd082c9bc";
 const SNAPSHOT_MANIFEST: &str = "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc";
 const CONTEXT: u32 = 262_144;
+const GPU_MEMORY_UTILIZATION: f64 = 0.42;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +21,9 @@ pub(crate) struct Recipe {
     build_revision: String,
     context: u32,
     max_concurrent: u32,
+    batch_invariant: bool,
+    gpu_memory_utilization: f64,
+    enable_prompt_tokens_details: bool,
 }
 
 fn validate(inputs: &ManagedRuntimeInputs<'_>, recipe: &Recipe) -> Result<()> {
@@ -28,7 +32,7 @@ fn validate(inputs: &ManagedRuntimeInputs<'_>, recipe: &Recipe) -> Result<()> {
         "Qwen4 recipe must bind the catalog model"
     );
     ensure!(
-        inputs.runtime_id == "vllm-qwen4-gb10"
+        inputs.runtime_id == QWEN4_GB10_RUNTIME_ID
             && recipe.container_image == IMAGE_REF
             && recipe.build_revision == BUILD_REVISION
             && inputs.runtime_revision == BUILD_REVISION
@@ -52,12 +56,62 @@ fn validate(inputs: &ManagedRuntimeInputs<'_>, recipe: &Recipe) -> Result<()> {
         "Qwen4 snapshot must match the signed, reviewed checkpoint"
     );
     ensure!(
-        recipe.context == CONTEXT
-            && (1..=2).contains(&recipe.max_concurrent)
-            && recipe.max_concurrent == inputs.max_concurrent,
-        "Qwen4 recipe exceeds its serving envelope"
+        inputs.recipe_sha256 == QWEN4_GB10_RECIPE_SHA256
+            && recipe.context == CONTEXT
+            && recipe.max_concurrent == QWEN4_GB10_SLOT_COUNT
+            && recipe.max_concurrent == inputs.max_concurrent
+            && !recipe.batch_invariant
+            && recipe.gpu_memory_utilization == GPU_MEMORY_UTILIZATION
+            && recipe.enable_prompt_tokens_details,
+        "Qwen4 requires its exact single-slot GB10 runtime recipe"
     );
     Ok(())
+}
+
+impl Recipe {
+    fn launch_args(&self) -> Vec<String> {
+        [
+            "--env=HOME=/cache",
+            "--env=XDG_CACHE_HOME=/cache",
+            "--env=HF_HUB_OFFLINE=1",
+            "--env=VLLM_NO_USAGE_STATS=1",
+            "--env=VLLM_USE_RUST_FRONTEND=1",
+            &format!(
+                "--env=VLLM_BATCH_INVARIANT={}",
+                u8::from(self.batch_invariant)
+            ),
+            IMAGE_REF,
+            "/model",
+            "--served-model-name",
+            &self.public_model_id,
+            "--trust-remote-code",
+            "--enable-prefix-caching",
+            "--enable-prompt-tokens-details",
+            "--tensor-parallel-size",
+            "1",
+            "--disable-flashinfer-autotune",
+            "--kv-cache-dtype",
+            "fp8",
+            "--enable-auto-tool-choice",
+            "--tool-call-parser",
+            "qwen4",
+            "--reasoning-parser",
+            "qwen4",
+            "--engram-config",
+            r#"{"disk_offload":true}"#,
+            "--gpu-memory-utilization",
+            &self.gpu_memory_utilization.to_string(),
+            "--port",
+            "8000",
+            "--max-model-len",
+            &self.context.to_string(),
+            "--max-num-seqs",
+            &self.max_concurrent.to_string(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
 }
 
 pub(super) fn prepare(
@@ -116,45 +170,7 @@ pub(super) fn prepare(
             "--mount".into(),
             mount_arg(&cache, "/cache", false)?,
         ]);
-        args.extend(
-            [
-                "--env=HOME=/cache",
-                "--env=XDG_CACHE_HOME=/cache",
-                "--env=HF_HUB_OFFLINE=1",
-                "--env=VLLM_NO_USAGE_STATS=1",
-                "--env=VLLM_USE_RUST_FRONTEND=1",
-                "--env=VLLM_BATCH_INVARIANT=1",
-                IMAGE_REF,
-                "/model",
-                "--served-model-name",
-                &recipe.public_model_id,
-                "--trust-remote-code",
-                "--enable-prefix-caching",
-                "--tensor-parallel-size",
-                "1",
-                "--disable-flashinfer-autotune",
-                "--kv-cache-dtype",
-                "fp8",
-                "--enable-auto-tool-choice",
-                "--tool-call-parser",
-                "qwen4",
-                "--reasoning-parser",
-                "qwen4",
-                "--engram-config",
-                r#"{"disk_offload":true}"#,
-                "--gpu-memory-utilization",
-                "0.62",
-                "--port",
-                "8000",
-                "--max-model-len",
-            ]
-            .map(str::to_owned),
-        );
-        args.extend([
-            recipe.context.to_string(),
-            "--max-num-seqs".into(),
-            recipe.max_concurrent.to_string(),
-        ]);
+        args.extend(recipe.launch_args());
         Ok(args)
     })
 }
@@ -163,24 +179,17 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
 
+    const RECIPE: &[u8] = include_bytes!(
+        "../../../../catalog/drafts/qwen4-35b-a3b-uncensored/managed-runtime-recipe-v1.json"
+    );
+
     #[test]
     fn recipe_requires_exact_checkpoint_runtime_and_serving_limits() {
-        let artifact = RecipeArtifact {
-            repo: REPO.into(),
-            revision: WEIGHT_REVISION.into(),
-            snapshot_manifest_sidecar: "snapshot_manifest".into(),
-            snapshot_manifest_sha256: SNAPSHOT_MANIFEST.into(),
-            file_count: 32,
-            total_bytes: 46_920_509_618,
-        };
-        let mut recipe = Recipe {
-            schema_version: 1,
-            public_model_id: "KitaniAI/Qwen4-35B-A3B-Uncensored".into(),
-            artifact,
-            container_image: IMAGE_REF.into(),
-            build_revision: BUILD_REVISION.into(),
-            context: CONTEXT,
-            max_concurrent: 2,
+        assert_eq!(sha256_bytes(RECIPE), QWEN4_GB10_RECIPE_SHA256);
+        let ManagedRuntimeRecipeV1::Gb10Qwen4VllmV1(mut recipe) =
+            serde_json::from_slice(RECIPE).unwrap()
+        else {
+            panic!("expected a Qwen4 GB10 recipe");
         };
         let empty = BTreeMap::new();
         let path = Path::new("/fixture");
@@ -196,32 +205,67 @@ mod tests {
             snapshot_manifest_sha256: SNAPSHOT_MANIFEST,
             snapshot_file_count: 32,
             snapshot_total_bytes: 46_920_509_618,
-            runtime_id: "vllm-qwen4-gb10",
+            runtime_id: QWEN4_GB10_RUNTIME_ID,
             runtime_revision: BUILD_REVISION,
             container_image_digest: IMAGE_REF.split_once('@').unwrap().1,
-            max_concurrent: 2,
-            recipe_sha256: "fixture",
+            max_concurrent: 1,
+            recipe_sha256: QWEN4_GB10_RECIPE_SHA256,
             recipe_path: path,
             snapshot_dir: path,
             sidecars: &empty,
         };
         validate(&inputs, &recipe).unwrap();
-        inputs.max_concurrent = 1;
-        assert!(validate(&inputs, &recipe).is_err());
-        recipe.max_concurrent = 1;
-        validate(&inputs, &recipe).unwrap();
-        inputs.max_concurrent = 3;
-        recipe.max_concurrent = 3;
-        assert!(validate(&inputs, &recipe).is_err());
+        let launch = recipe.launch_args();
+        assert!(launch
+            .iter()
+            .any(|arg| arg == "--env=VLLM_BATCH_INVARIANT=0"));
+        assert!(launch
+            .iter()
+            .any(|arg| arg == "--enable-prompt-tokens-details"));
+        for expected in [
+            ["--max-model-len", "262144"],
+            ["--max-num-seqs", "1"],
+            ["--gpu-memory-utilization", "0.42"],
+        ] {
+            assert!(launch.windows(2).any(|args| args == expected));
+        }
+
         inputs.max_concurrent = 2;
+        assert!(validate(&inputs, &recipe).is_err());
         recipe.max_concurrent = 2;
+        assert!(validate(&inputs, &recipe).is_err());
+        inputs.max_concurrent = 1;
+        recipe.max_concurrent = 1;
+        recipe.batch_invariant = true;
+        assert!(validate(&inputs, &recipe).is_err());
+        recipe.batch_invariant = false;
+        recipe.gpu_memory_utilization = 0.62;
+        assert!(validate(&inputs, &recipe).is_err());
+        recipe.gpu_memory_utilization = GPU_MEMORY_UTILIZATION;
+        recipe.enable_prompt_tokens_details = false;
+        assert!(validate(&inputs, &recipe).is_err());
+        recipe.enable_prompt_tokens_details = true;
+        inputs.recipe_sha256 = "stale";
+        assert!(validate(&inputs, &recipe).is_err());
+        inputs.recipe_sha256 = QWEN4_GB10_RECIPE_SHA256;
         recipe.context = CONTEXT * 2;
         assert!(validate(&inputs, &recipe).is_err());
         recipe.context = CONTEXT;
         inputs.runtime_id = "other";
         assert!(validate(&inputs, &recipe).is_err());
-        inputs.runtime_id = "vllm-qwen4-gb10";
+        inputs.runtime_id = QWEN4_GB10_RUNTIME_ID;
         inputs.snapshot_manifest_sha256 = "unpinned";
         assert!(validate(&inputs, &recipe).is_err());
+    }
+
+    #[test]
+    fn stale_two_slot_recipe_cannot_enter_the_launcher() {
+        let mut recipe: serde_json::Value = serde_json::from_slice(RECIPE).unwrap();
+        recipe["max_concurrent"] = 2.into();
+        let fields = recipe.as_object_mut().unwrap();
+        fields.remove("batch_invariant");
+        fields.remove("gpu_memory_utilization");
+        fields.remove("enable_prompt_tokens_details");
+        assert!(serde_json::from_value::<ManagedRuntimeRecipeV1>(recipe).is_err());
     }
 }
