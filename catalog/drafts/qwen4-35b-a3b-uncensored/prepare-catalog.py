@@ -288,15 +288,29 @@ def prepare(args, output):
                                  "--output", calibrated)
             require(report["applied_count"] == 1, "expected exactly one applied calibration report")
             result = load_json(calibrated)
-            require(result["models"][:-1] == catalog["models"][:-1]
-                    and result["models"][-1]["model_id"] == MODEL_ID
-                    and {k: v for k, v in result.items() if k != "models"}
-                    == {k: v for k, v in catalog.items() if k != "models"},
-                    "calibration altered previously published catalog data")
-            require(result["models"][-1]["canary"]["fingerprints"].get(ARTIFACT),
+            require([row["model_id"] for row in result["models"]]
+                    == [row["model_id"] for row in catalog["models"]],
+                    "calibration returned a different model list")
+            calibrated_model = result["models"][-1]
+            require(calibrated_model["canary"]["fingerprints"].get(ARTIFACT),
                     "calibration did not produce the new model's token fingerprint")
-            draft.write_bytes(append_model_extension(raw_base, args.min_app_version,
-                                                      result["models"][-1], extension))
+            # Core serializes numeric response limits through f64. Never copy those
+            # round-tripped incumbent rows into a release. Apply only the new entry
+            # and compare the actual publishable document with its signed parent.
+            published = append_model_extension(raw_base, args.min_app_version, calibrated_model, extension)
+            check = json.loads(published)
+            group = check[EXTENSION_FIELD]["versions"][args.min_app_version]["models"]
+            require(group.pop() == calibrated_model, "calibration extension is missing the new model")
+            parent = json.loads(raw_base)
+            old_extension = parent.get(EXTENSION_FIELD, {})
+            if args.min_app_version not in old_extension.get("versions", {}):
+                require(check[EXTENSION_FIELD]["versions"].pop(args.min_app_version) == {"models": []},
+                        "unexpected release extension fields")
+            if EXTENSION_FIELD not in parent:
+                require(check.pop(EXTENSION_FIELD) == {"schema_version": 1, "versions": {}},
+                        "unexpected catalog extension fields")
+            require(check == parent, "release altered previously published catalog data")
+            draft.write_bytes(published)
         # Publish one complete local file without replacing a concurrent output.
         with tempfile.NamedTemporaryFile(dir=output.parent) as staged, draft.open("rb") as source:
             shutil.copyfileobj(source, staged)
