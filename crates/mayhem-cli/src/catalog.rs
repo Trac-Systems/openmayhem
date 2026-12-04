@@ -480,6 +480,10 @@ pub(crate) struct CatalogSamplingProfile {
     pub(crate) frequency_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) reasoning_effort_overrides: BTreeMap<String, CatalogSamplingProfile>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) repeat_penalty_adjustable: bool,
 }
 
 impl CatalogSamplingProfile {
@@ -491,6 +495,8 @@ impl CatalogSamplingProfile {
             && self.repeat_penalty.is_none()
             && self.frequency_penalty.is_none()
             && self.presence_penalty.is_none()
+            && self.reasoning_effort_overrides.is_empty()
+            && !self.repeat_penalty_adjustable
     }
 }
 
@@ -2545,14 +2551,40 @@ fn validate_stable_diffusion_mapped_range(
 }
 
 fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
-    let sampling = &model.sampling;
+    validate_sampling_fields(&model.model_id, &model.sampling, errors);
+    for (effort, sampling) in &model.sampling.reasoning_effort_overrides {
+        if !model.adapter.specialities.iter().any(|descriptor| {
+            descriptor.name == "reasoning_effort"
+                && descriptor.levels.iter().any(|level| level.name == *effort)
+        }) || sampling.is_empty()
+            || !sampling.reasoning_effort_overrides.is_empty()
+            || sampling.repeat_penalty_adjustable
+        {
+            errors.push(format!(
+                "{} invalid sampling.reasoning_effort_overrides.{effort}",
+                model.model_id
+            ));
+        }
+        validate_sampling_fields(
+            &format!("{} reasoning effort {effort}", model.model_id),
+            sampling,
+            errors,
+        );
+    }
+}
+
+fn validate_sampling_fields(
+    model_id: &str,
+    sampling: &CatalogSamplingProfile,
+    errors: &mut Vec<String>,
+) {
     if sampling
         .temperature
         .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
     {
         errors.push(format!(
             "{} sampling.temperature must be finite and between 0 and 2",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2561,7 +2593,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.top_p must be finite and in (0, 1]",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2570,7 +2602,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.top_k must be between 0 and 1000000",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2579,7 +2611,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.min_p must be finite and between 0 and 1",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2588,7 +2620,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.repeat_penalty must be finite and in (0, 10]",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2597,7 +2629,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.frequency_penalty must be finite and between -2 and 2",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2606,7 +2638,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.presence_penalty must be finite and between -2 and 2",
-            model.model_id
+            model_id
         ));
     }
 }
@@ -3663,12 +3695,24 @@ fn validate_model_adapter(model: &CatalogModel, errors: &mut Vec<String>) {
             | "llama3-instruct"
             | "qwen2.5-instruct"
             | "qwen3.5-instruct"
+            | mayhem_proto::CHAT_TEMPLATE_QWEN4
             | "smolvlm2-instruct"
             | "gemma4-instruct"
     ) {
         errors.push(format!(
             "{} adapter.chat_template_id is unsupported: {}",
             model.model_id, adapter.chat_template_id
+        ));
+    }
+    if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+        && model
+            .artifacts
+            .values()
+            .any(|artifact| artifact.engine != "openai-compatible")
+    {
+        errors.push(format!(
+            "{} native Qwen4 needs an openai-compatible runtime",
+            model.model_id
         ));
     }
     if !matches!(

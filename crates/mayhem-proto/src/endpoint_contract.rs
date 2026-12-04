@@ -70,6 +70,28 @@ const MUSIC_REQUEST_ALIAS_GROUPS: &[(&str, &[&str])] = &[
     ("constrained_decoding", &["use_constrained_decoding"]),
 ];
 
+pub const CHAT_TEMPLATE_QWEN4: &str = "qwen4";
+
+/// Apply the pinned Qwen4 encoder's effort/enable precedence. A missing
+/// result leaves the model's signed default in effect.
+pub fn qwen4_reasoning_effort<'a>(
+    effort: Option<&'a str>,
+    nested_effort: Option<&'a str>,
+    enable_thinking: Option<bool>,
+) -> Result<Option<&'a str>, &'static str> {
+    if effort.zip(nested_effort).is_some_and(|(a, b)| a != b) {
+        return Err("reasoning_effort conflicts with reasoning.effort");
+    }
+    let effort = effort.or(nested_effort);
+    match (enable_thinking, effort) {
+        (Some(false), None | Some("off")) => Ok(Some("off")),
+        (Some(false), Some(_)) | (Some(true), Some("off")) => {
+            Err("enable_thinking conflicts with reasoning_effort")
+        }
+        (_, effort) => Ok(effort),
+    }
+}
+
 pub fn openai_responses_input_to_chat_messages(input: &Value) -> Result<Vec<Value>, String> {
     match input {
         Value::String(text) if !text.trim().is_empty() => {
@@ -82,6 +104,32 @@ pub fn openai_responses_input_to_chat_messages(input: &Value) -> Result<Vec<Valu
                     .as_object()
                     .ok_or_else(|| "Responses input array items must be objects".to_owned())?;
                 match object.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => {
+                        let parts =
+                            object
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| {
+                                    "Responses reasoning item is missing plaintext content"
+                                        .to_owned()
+                                })?;
+                        let mut text = String::new();
+                        for part in parts {
+                            let part_text = part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|_| {
+                                    part.get("type").and_then(Value::as_str)
+                                        == Some("reasoning_text")
+                                })
+                                .ok_or_else(|| {
+                                    "Responses reasoning content must contain reasoning_text parts"
+                                        .to_owned()
+                                })?;
+                            text.push_str(part_text);
+                        }
+                        messages.push(json!({"role": "assistant", "content": null, "reasoning_content": text}));
+                    }
                     Some("function_call") => {
                         let call_id = responses_required_string(
                             object,
@@ -107,15 +155,21 @@ pub fn openai_responses_input_to_chat_messages(input: &Value) -> Result<Vec<Valu
                             },
                         });
                         if let Some(previous) = messages.last_mut().and_then(Value::as_object_mut) {
-                            let is_tool_call_message = previous.get("role").and_then(Value::as_str)
+                            let continues_assistant = previous.get("role").and_then(Value::as_str)
                                 == Some("assistant")
-                                && previous.get("content").is_some_and(Value::is_null)
-                                && previous.get("tool_calls").is_some_and(Value::is_array);
-                            if is_tool_call_message {
+                                && (previous.contains_key("reasoning_content")
+                                    || (previous.get("content").is_some_and(Value::is_null)
+                                        && previous
+                                            .get("tool_calls")
+                                            .is_some_and(Value::is_array)));
+                            if continues_assistant {
                                 previous
-                                    .get_mut("tool_calls")
-                                    .and_then(Value::as_array_mut)
-                                    .expect("tool_calls checked as an array")
+                                    .entry("tool_calls")
+                                    .or_insert_with(|| json!([]))
+                                    .as_array_mut()
+                                    .ok_or_else(|| {
+                                        "Responses assistant tool_calls must be an array".to_owned()
+                                    })?
                                     .push(tool_call);
                                 continue;
                             }
@@ -158,6 +212,38 @@ pub fn openai_responses_input_to_chat_messages(input: &Value) -> Result<Vec<Valu
                         }
                         let mut message = object.clone();
                         message.remove("type");
+                        if let Some(parts) =
+                            message.get_mut("content").and_then(Value::as_array_mut)
+                        {
+                            for part in parts {
+                                if matches!(
+                                    part.get("type").and_then(Value::as_str),
+                                    Some("input_text" | "output_text")
+                                ) {
+                                    part["type"] = json!("text");
+                                }
+                            }
+                        }
+                        // The Responses output places plaintext reasoning before
+                        // its assistant message (or before a function call).
+                        if role == "assistant" {
+                            if let Some(previous) = messages.last().filter(|previous| {
+                                previous.get("role").and_then(Value::as_str) == Some("assistant")
+                                    && previous.get("content").is_some_and(Value::is_null)
+                                    && previous.get("reasoning_content").is_some()
+                                    && previous.get("tool_calls").is_none()
+                            }) {
+                                let reasoning = previous["reasoning_content"].clone();
+                                if message.contains_key("reasoning")
+                                    || message.contains_key("reasoning_content")
+                                {
+                                    return Err("Responses assistant reasoning was supplied twice"
+                                        .to_owned());
+                                }
+                                message.insert("reasoning_content".to_owned(), reasoning);
+                                messages.pop();
+                            }
+                        }
                         message.insert("role".to_owned(), json!(role));
                         messages.push(Value::Object(message));
                     }
@@ -5471,6 +5557,53 @@ fn validate_nested_endpoint_attributes(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn qwen4_effort_normalizes_only_the_native_thinking_flag() {
+        assert_eq!(qwen4_reasoning_effort(None, None, None), Ok(None));
+        assert_eq!(
+            qwen4_reasoning_effort(None, None, Some(false)),
+            Ok(Some("off"))
+        );
+        assert_eq!(
+            qwen4_reasoning_effort(Some("off"), None, Some(false)),
+            Ok(Some("off"))
+        );
+        for effort in ["low", "high", "xhigh"] {
+            assert_eq!(
+                qwen4_reasoning_effort(None, Some(effort), Some(true)),
+                Ok(Some(effort))
+            );
+            assert!(qwen4_reasoning_effort(Some(effort), None, Some(false)).is_err());
+        }
+        assert!(qwen4_reasoning_effort(None, Some("off"), Some(true)).is_err());
+        assert!(qwen4_reasoning_effort(Some("low"), Some("high"), None).is_err());
+    }
+
+    #[test]
+    fn qwen4_responses_replay_reasoning_in_the_assistant_tool_turn() {
+        let messages = openai_responses_input_to_chat_messages(&json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"Look up fixtures"}]},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"Find "},{"type":"reasoning_text","text":"their colors."}]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking now."}]},
+            {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},
+            {"type":"function_call","call_id":"call_b","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_b","output":"blue"},
+            {"type":"function_call_output","call_id":"call_a","output":"red"}
+        ])).unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["content"][0]["type"], "text");
+        assert_eq!(messages[1]["reasoning_content"], "Find their colors.");
+        assert_eq!(messages[1]["content"][0]["type"], "text");
+        assert_eq!(messages[1]["tool_calls"][0]["id"], "call_a");
+        assert_eq!(messages[1]["tool_calls"][1]["id"], "call_b");
+        assert_eq!(messages[2]["tool_call_id"], "call_b");
+        assert_eq!(messages[3]["tool_call_id"], "call_a");
+        assert!(openai_responses_input_to_chat_messages(&json!([
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"not plaintext"}]}
+        ]))
+        .is_err());
+    }
 
     #[test]
     fn responses_continuation_normalizes_to_chat_tool_history() {

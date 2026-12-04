@@ -51176,6 +51176,7 @@ fn inferred_opencode_sampling(model: &TestModel) -> catalog::CatalogSamplingProf
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         }
     } else {
         catalog::CatalogSamplingProfile {
@@ -51186,6 +51187,7 @@ fn inferred_opencode_sampling(model: &TestModel) -> catalog::CatalogSamplingProf
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         }
     }
 }
@@ -64065,11 +64067,11 @@ impl ProviderSessionResponder for EngineProviderSessionResponder {
     }
 
     fn tokenize(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<Tokenization> {
-        let prompt = provider_engine_tokenize_prompt(terms, body)?;
+        let request = provider_engine_tokenize_request(terms, body)?;
         if let Some(backend) = self.backend.concurrent_generation_backend() {
-            return backend.tokenize(&prompt).map_err(Into::into);
+            return backend.tokenize_request(&request).map_err(Into::into);
         }
-        self.backend.tokenize(&prompt).map_err(Into::into)
+        self.backend.tokenize_request(&request).map_err(Into::into)
     }
 
     fn respond(
@@ -64155,6 +64157,15 @@ impl EngineBackend for ConcurrentEngineBackend {
         }
     }
 
+    fn tokenize_request(&self, request: &GenerateRequest) -> mayhem_engine::Result<Tokenization> {
+        match &self.backend {
+            ProviderConcurrentEngine::Generation(backend) => backend.tokenize_request(request),
+            ProviderConcurrentEngine::Embedding(_) => Err(EngineError::InvalidConfig(
+                "concurrent embedding handles do not expose text tokenization".to_owned(),
+            )),
+        }
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -64213,8 +64224,8 @@ impl ProviderSessionResponder for ConcurrentEngineProviderSessionResponder {
     }
 
     fn tokenize(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<Tokenization> {
-        let prompt = provider_engine_tokenize_prompt(terms, body)?;
-        self.backend.tokenize(&prompt).map_err(Into::into)
+        let request = provider_engine_tokenize_request(terms, body)?;
+        self.backend.tokenize_request(&request).map_err(Into::into)
     }
 
     fn respond(
@@ -75134,6 +75145,12 @@ fn gateway_sampling_profile(sampling: &catalog::CatalogSamplingProfile) -> Sampl
         repeat_penalty: sampling.repeat_penalty,
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
+        reasoning_effort_overrides: sampling
+            .reasoning_effort_overrides
+            .iter()
+            .map(|(level, overrides)| (level.clone(), gateway_sampling_profile(overrides)))
+            .collect(),
+        repeat_penalty_adjustable: sampling.repeat_penalty_adjustable,
     }
 }
 
@@ -84240,6 +84257,7 @@ fn provider_request_speciality_selection(
         .find(|contract| contract.family == endpoint_family)
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let mut selected = BTreeMap::new();
+    let qwen4_effort = provider_qwen4_effort(adapter, body)?;
     for descriptor in &adapter.specialities {
         let mapping = contract
             .speciality_mappings
@@ -84250,7 +84268,13 @@ fn provider_request_speciality_selection(
                     descriptor.name
                 )
             })?;
-        let submitted = provider_request_path_value(body, &mapping.request_path);
+        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+            && descriptor.name == "reasoning_effort"
+        {
+            qwen4_effort.as_ref()
+        } else {
+            provider_request_path_value(body, &mapping.request_path)
+        };
         let selection =
             mayhem_proto::endpoint_speciality_level_for_request(descriptor, mapping, submitted)
                 .with_context(|| {
@@ -84270,6 +84294,19 @@ fn provider_request_speciality_selection(
         selected.insert(descriptor.name.clone(), level.name.clone());
     }
     Ok(selected)
+}
+
+fn provider_qwen4_effort(adapter: &catalog::CatalogAdapter, body: &Value) -> Result<Option<Value>> {
+    if adapter.chat_template_id != mayhem_proto::CHAT_TEMPLATE_QWEN4 {
+        return Ok(None);
+    }
+    mayhem_proto::qwen4_reasoning_effort(
+        body.get("reasoning_effort").and_then(Value::as_str),
+        body.pointer("/reasoning/effort").and_then(Value::as_str),
+        body.get("enable_thinking").and_then(Value::as_bool),
+    )
+    .map(|effort| effort.map(Value::from))
+    .map_err(provider_session_request_error)
 }
 
 fn provider_request_path_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -89090,10 +89127,23 @@ fn provider_session_prompt_text(body: &Value, adapter: &catalog::CatalogAdapter)
         .and_then(|family| provider_endpoint_messages(family, body).ok())
         .or_else(|| body.get("messages").and_then(Value::as_array).cloned())
         .map(|messages| {
+            let qwen4 = adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4;
+            let start = if qwen4 && !preserve_reasoning_content {
+                messages.iter().rposition(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("user")
+                })
+            } else {
+                None
+            };
             messages
                 .iter()
-                .map(|message| {
-                    provider_accounting_message_text(message, preserve_reasoning_content)
+                .enumerate()
+                .map(|(index, message)| {
+                    provider_accounting_message_text(
+                        message,
+                        preserve_reasoning_content
+                            || (qwen4 && start.is_none_or(|start| index >= start)),
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -89106,11 +89156,18 @@ fn provider_engine_preserves_reasoning_history(
     body: &Value,
     adapter: &catalog::CatalogAdapter,
 ) -> Result<bool> {
-    if adapter.chat_template_id != "qwen3.5-instruct" {
+    if !matches!(
+        adapter.chat_template_id.as_str(),
+        "qwen3.5-instruct" | mayhem_proto::CHAT_TEMPLATE_QWEN4
+    ) {
         return Ok(false);
     }
     let (specialities, _) = provider_engine_speciality_parameters(endpoint_family, body, adapter)?;
-    provider_engine_speciality_bool(&specialities, "preserve_thinking", false)
+    provider_engine_speciality_bool(
+        &specialities,
+        "preserve_thinking",
+        adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4,
+    )
 }
 
 fn provider_accounting_message_text(message: &Value, preserve_reasoning_content: bool) -> String {
@@ -89977,7 +90034,30 @@ fn provider_canary_self_test_body(
                 object.insert("tools".to_owned(), json!(tools));
             }
             for (name, level) in &prompt.specialities {
-                object.insert(name.clone(), json!(level));
+                let value = model
+                    .adapter
+                    .specialities
+                    .iter()
+                    .find(|descriptor| descriptor.name == *name)
+                    .and_then(|descriptor| {
+                        descriptor
+                            .levels
+                            .iter()
+                            .find(|candidate| candidate.name == *level)
+                    })
+                    .filter(|candidate| candidate.native_value.is_boolean())
+                    .filter(|_| {
+                        model.adapter.endpoint_families.iter().any(|contract| {
+                            contract
+                                .request_attribute_specs
+                                .get(name)
+                                .is_some_and(|spec| {
+                                    spec.value_types == [mayhem_proto::EndpointValueType::Boolean]
+                                })
+                        })
+                    })
+                    .map_or_else(|| json!(level), |candidate| candidate.native_value.clone());
+                object.insert(name.clone(), value);
             }
             provider_canary_self_test_disable_reasoning(model, object);
             for (name, value) in [
@@ -94923,7 +95003,10 @@ fn provider_protocol_prompt_tokens(
     Ok(Some(prompt_tokens))
 }
 
-fn provider_engine_tokenize_prompt(terms: &ProviderSessionTerms, body: &Value) -> Result<String> {
+fn provider_engine_tokenize_request(
+    terms: &ProviderSessionTerms,
+    body: &Value,
+) -> Result<GenerateRequest> {
     let verified = provider_verify_endpoint_request(body, Some(&terms.model_id), &terms.adapter)?;
     ensure!(
         matches!(
@@ -94936,17 +95019,12 @@ fn provider_engine_tokenize_prompt(terms: &ProviderSessionTerms, body: &Value) -
         "exact tokenization is unsupported for endpoint family {}",
         verified.family
     );
-    let request = provider_engine_request_from_endpoint_body_with_sampling(
+    provider_engine_request_from_endpoint_body_with_sampling(
         verified.family,
         verified.request,
         &terms.adapter,
         &terms.sampling,
-    )?;
-    ensure!(
-        !request.prompt.is_empty(),
-        "provider tokenizer received an empty rendered prompt"
-    );
-    Ok(request.prompt)
+    )
 }
 
 fn provider_engine_session_response_with_sampling_bounded(
@@ -96595,6 +96673,11 @@ fn provider_engine_request_from_endpoint_body_with_sampling(
     ))?;
     let (speciality_parameters, speciality_output_cap) =
         provider_engine_speciality_parameters(endpoint_family, body, adapter)?;
+    let effective_effort = speciality_parameters
+        .iter()
+        .find(|parameter| parameter.name == "reasoning_effort")
+        .map(|parameter| parameter.level.as_str());
+    let sampling = gateway_sampling_profile(sampling).for_reasoning_effort(effective_effort);
     let tool_request = provider_engine_tool_request(body, adapter)?;
     ensure!(
         !(tool_request
@@ -96637,7 +96720,7 @@ fn provider_engine_request_from_endpoint_body_with_sampling(
         .or(sampling.min_p)
         .map(|value| value as f32);
     request.repeat_penalty =
-        provider_session_request_result(provider_repeat_penalty(body, sampling))?
+        provider_session_request_result(provider_repeat_penalty(body, &sampling))?
             .map(|value| value as f32);
     request.frequency_penalty =
         provider_session_request_result(provider_optional_f64(body, "frequency_penalty"))?
@@ -96788,12 +96871,21 @@ fn provider_engine_speciality_parameters(
         .find(|contract| contract.family == endpoint_family)
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let selected = body.get("specialities").and_then(Value::as_object);
+    let qwen4_effort = provider_qwen4_effort(adapter, body)?;
     let mut parameters = Vec::new();
     let mut reasoning_output_cap = None;
     for descriptor in &adapter.specialities {
-        let submitted = selected
-            .and_then(|values| values.get(&descriptor.name))
-            .or_else(|| body.get(&descriptor.name));
+        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+            && descriptor.name == "reasoning_effort"
+        {
+            qwen4_effort
+                .as_ref()
+                .or_else(|| selected.and_then(|values| values.get(&descriptor.name)))
+        } else {
+            selected
+                .and_then(|values| values.get(&descriptor.name))
+                .or_else(|| body.get(&descriptor.name))
+        };
         let selection = provider_speciality_level(descriptor, submitted).with_context(|| {
             format!(
                 "model speciality {} does not support value {}",
@@ -96957,13 +97049,11 @@ fn provider_optional_u32(body: &Value, field: &str) -> Result<Option<u32>> {
     }
 }
 
-fn provider_repeat_penalty(
-    body: &Value,
-    sampling: &catalog::CatalogSamplingProfile,
-) -> Result<Option<f64>> {
+fn provider_repeat_penalty(body: &Value, sampling: &SamplingProfile) -> Result<Option<f64>> {
     let submitted = provider_optional_f64(body, "repeat_penalty")?;
     match (submitted, sampling.repeat_penalty) {
         (None, expected) => Ok(expected),
+        (Some(submitted), _) if sampling.repeat_penalty_adjustable => Ok(Some(submitted)),
         (Some(submitted), Some(expected))
             if (submitted - expected).abs()
                 <= f64::EPSILON * submitted.abs().max(expected.abs()).max(1.0) =>
@@ -97107,6 +97197,9 @@ fn provider_engine_prompt(
     adapter: &catalog::CatalogAdapter,
 ) -> Result<String> {
     match adapter.chat_template_id.as_str() {
+        // The signed openai-compatible runtime tokenizes structured messages
+        // with Qwen4's native segment encoder. There is no flat prompt here.
+        mayhem_proto::CHAT_TEMPLATE_QWEN4 => Ok(String::new()),
         "generic_chatml" | "qwen2.5-instruct" => {
             Ok(provider_engine_generic_chatml_prompt(messages, adapter))
         }
@@ -116354,9 +116447,9 @@ esac
         });
         let sealed =
             provider_seal_local_contract_request(&body, &terms.adapter, &terms.model_id).unwrap();
-        let prompt = provider_engine_tokenize_prompt(&terms, &sealed).unwrap();
-        assert!(prompt.contains("exact tokenizer marker"));
-        assert_ne!(prompt, "exact tokenizer marker");
+        let request = provider_engine_tokenize_request(&terms, &sealed).unwrap();
+        assert!(request.prompt.contains("exact tokenizer marker"));
+        assert_ne!(request.prompt, "exact tokenizer marker");
     }
 
     #[test]
@@ -119680,6 +119773,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let body = json!({
             "messages": [{ "role": "user", "content": "sample" }],
@@ -119705,6 +119799,68 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert_eq!(request.frequency_penalty, Some(-0.5));
         assert_eq!(request.presence_penalty, Some(1.5));
         assert_eq!(request.seed, Some(77));
+    }
+
+    #[test]
+    fn qwen4_provider_keeps_native_message_rendering_and_agrees_on_effective_effort() {
+        let family = mayhem_proto::ENDPOINT_OPENAI_RESPONSES;
+        let mut adapter = catalog::CatalogAdapter::default();
+        adapter.chat_template_id = mayhem_proto::CHAT_TEMPLATE_QWEN4.to_owned();
+        adapter.specialities = serde_json::from_value(json!([
+            {"name":"reasoning_effort","mechanism":"enum","default_level":"high",
+             "levels":[{"name":"off","rank":0,"native_value":"off"},{"name":"high","rank":1,"native_value":"high"}],
+             "research_evidence":["Qwen4 low/high/xhigh/off"]},
+            {"name":"preserve_thinking","mechanism":"boolean","default_level":"preserve",
+             "levels":[{"name":"latest_only","rank":0,"native_value":false},{"name":"preserve","rank":1,"native_value":true}],
+             "research_evidence":["Qwen4 thinking history"]}
+        ])).unwrap();
+        let mut contract = mayhem_proto::endpoint_family_contract_template(family).unwrap();
+        for name in ["reasoning_effort", "preserve_thinking"] {
+            contract.speciality_mappings.insert(
+                name.to_owned(),
+                mayhem_proto::EndpointSpecialityMapping {
+                    request_path: name.to_owned(),
+                    native_path: name.to_owned(),
+                    target: mayhem_proto::EndpointSpecialityTarget::ChatTemplateKwarg,
+                    selector: Default::default(),
+                },
+            );
+        }
+        adapter.endpoint_families = vec![contract];
+        let sampling = serde_json::from_value(json!({"temperature":1.0,"repeat_penalty":1.0,
+            "repeat_penalty_adjustable":true,"reasoning_effort_overrides":{"off":{"temperature":0.7}}})).unwrap();
+        let body = json!({"enable_thinking":false,"preserve_thinking":false,"repeat_penalty":1.2,"input":[
+            {"role":"user","content":"first task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"older hidden text"}]},
+            {"role":"assistant","content":"old answer"},
+            {"role":"user","content":"new task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"current tool reasoning"}]},
+            {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_a","output":"tool result"}
+        ]});
+        let selected = provider_request_speciality_selection(family, &body, &adapter).unwrap();
+        assert_eq!(selected["reasoning_effort"], "off");
+        assert_eq!(selected["preserve_thinking"], "latest_only");
+        let request = provider_engine_request_from_endpoint_body_with_sampling(
+            family, &body, &adapter, &sampling,
+        )
+        .unwrap();
+        assert!(request.prompt.is_empty());
+        assert_eq!(
+            request.messages[3]["reasoning_content"],
+            "current tool reasoning"
+        );
+        assert_eq!(request.messages[3]["tool_calls"][0]["id"], "call_a");
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.repeat_penalty, Some(1.2));
+        assert_eq!(request.speciality_parameters[0].value, "off");
+        let sealed = json!({"mayhem_contract":{"endpoint_family":family},"contract_request":body});
+        let accounting_text = provider_session_prompt_text(&sealed, &adapter);
+        assert!(!accounting_text.contains("older hidden text"));
+        assert!(accounting_text.contains("current tool reasoning"));
+        let mut conflicting = sealed["contract_request"].clone();
+        conflicting["reasoning"] = json!({"effort":"high"});
+        assert!(provider_request_speciality_selection(family, &conflicting, &adapter).is_err());
     }
 
     #[test]
@@ -133843,6 +133999,7 @@ State initialization...
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let canaries_dir = test_canary_dir_with_prompts(
             &model.canary.set_id,
@@ -133900,6 +134057,7 @@ State initialization...
             repeat_penalty: Some(1.0),
             frequency_penalty: Some(0.0),
             presence_penalty: Some(0.0),
+            ..Default::default()
         };
         for contract in &mut model.adapter.endpoint_families {
             let top_k = contract
@@ -134035,6 +134193,7 @@ State initialization...
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         };
         let canaries_dir = test_canary_dir_with_prompts(
             &model.canary.set_id,
