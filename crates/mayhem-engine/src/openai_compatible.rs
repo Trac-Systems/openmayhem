@@ -718,6 +718,10 @@ impl EngineBackend for OpenAiCompatibleBackend {
         tokenize(self.loaded()?, text)
     }
 
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        tokenize_generation_request(self.loaded()?, request)
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -748,6 +752,10 @@ impl ConcurrentGenerationBackend for OpenAiCompatibleConcurrent {
             ));
         }
         Ok(tokenization)
+    }
+
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        tokenize_generation_request(Arc::clone(&self.loaded), request)
     }
 
     fn generate(
@@ -2042,6 +2050,27 @@ fn tokenize(loaded: Arc<LoadedBackend>, text: &str) -> Result<Tokenization> {
     };
     let body = json!({"model": loaded.runtime.served_model, "prompt": text});
     post_tokenize(&loaded, path, body)
+}
+
+fn tokenize_generation_request(
+    loaded: Arc<LoadedBackend>,
+    request: &GenerateRequest,
+) -> Result<Tokenization> {
+    let tokenization = if loaded.runtime.implementation == "vllm" && !request.messages.is_empty() {
+        let body = vllm_chat_tokenize_body(&loaded.runtime.served_model, request)?;
+        post_tokenize(&loaded, "tokenize", body)?
+    } else {
+        if request.prompt.is_empty() {
+            return Err(invalid("tokenization requires a rendered prompt"));
+        }
+        tokenize(loaded, &request.prompt)?
+    };
+    if tokenization.is_empty() {
+        return Err(backend_error(
+            "engine returned no tokens for the supplied request",
+        ));
+    }
+    Ok(tokenization)
 }
 
 fn vllm_chat_tokenize_body(model: &str, request: &GenerateRequest) -> Result<Value> {
