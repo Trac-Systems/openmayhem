@@ -64,6 +64,13 @@ python3 scripts/qwen4-context-proof.py --port "$engine_port" --model KitaniAI/Qw
 
 ## Initial rates and retail screening
 
-Use [initial-rate-map.json](initial-rate-map.json) for the model reference and the initial per-bracket schedules `le8k`, `le32k`, `le128k`, and `le256k`. The rates are USD $0.05 input, $0.0125 cached input and $0.35 output per million tokens, matching the original Qwen3.6 35B Uncensored reference and the 25% cached-input factor. These are native base rates before market and retail adjustments. Use the explicit three-unit rate map with `admin set-price`.
+The confirmed Qwen3.6 35B Uncensored model reference and version-one price records at signed length 57,677,897 establish the starting schedules below. Set the model reference and Tier 1 rooms from [initial-rate-map.json](initial-rate-map.json). Use [initial-rate-map-t2.json](initial-rate-map-t2.json) for Tier 2 rooms. All four context brackets (`le8k`, `le32k`, `le128k`, `le256k`) use the same starting schedule within a tier. The provider must qualify for the advertised tier.
+
+| USD per million tokens | Input | Cached input | Output |
+| --- | ---: | ---: | ---: |
+| Model reference and Tier 1 | $0.05 | $0.0125 | $0.35 |
+| Tier 2 | $0.075 | $0.01875 | $0.525 |
+
+Set each room's initial native three-unit schedule with `admin set-price` under simulation and confirm the ledger value after activation. Market and retail adjustments are separate.
 
 Retail API admission matches `screening.native.targets` by exact canonical API ID. Add `kitaniai/qwen4-35b-a3b-uncensored` to `native.targets` in the operator JSON file addressed by `SCREENING_CONFIG_PATH`, using the established target structure and a reviewed rationale. Preserve all prior targets and the active enforcement settings. Verify hot reload and the screening disposition of an ordinary request before retail activation. [Retail screening configuration](https://github.com/Trac-Systems/OpenMayhem_Landing/blob/7ebfa8a5401bd6eacc65bef52dabbe3223091dfa/apps/api/src/screening/screening-config.ts)

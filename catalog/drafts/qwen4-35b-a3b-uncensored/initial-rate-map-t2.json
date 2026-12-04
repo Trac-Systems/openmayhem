@@ -1,0 +1,17 @@
+[
+  {
+    "unit": "cached_input_token",
+    "per_unit_au": "18750000000000",
+    "granularity": 1000
+  },
+  {
+    "unit": "input_token",
+    "per_unit_au": "75000000000000",
+    "granularity": 1000
+  },
+  {
+    "unit": "output_token",
+    "per_unit_au": "525000000000000",
+    "granularity": 1000
+  }
+]
