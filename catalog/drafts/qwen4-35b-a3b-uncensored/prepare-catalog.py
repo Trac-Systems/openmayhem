@@ -156,6 +156,9 @@ def prepare(args, output):
             "runtime binding must match the pinned managed GB10 build, prefix caching and FP8 KV checks")
     require(model["caps"]["ctx_max"] == binding["served_context"],
             "signed model context must match the measured managed runtime context")
+    recipe = load_json(args.runtime_recipe)
+    require(binding["max_concurrent"] in (1, 2) and recipe["max_concurrent"] == binding["max_concurrent"],
+            "the immutable runtime recipe and binding must agree on one or two slots")
     require(0 < args.default_output_tokens < binding["served_context"],
             "the default output limit must be positive and leave context for input")
     reasoning = next(descriptor for descriptor in model["adapter"]["specialities"]
@@ -172,9 +175,30 @@ def prepare(args, output):
     for field, value in derived.items():
         require(binding.get(field, value) == value, f"runtime binding disagrees with derived {field}")
     binding.update(derived)
-    model["requirements"].update(min_ram_gb=args.min_ram_gib, min_vram_gb_full_offload=args.min_vram_gib)
-    model.update(model_id=MODEL_ID, tier="launch", model_class="text-generation", min_app_version=args.min_app_version,
-                 price_ref_au=source_rate,
+    if args.calibration_draft:
+        # Core can load this draft for calibration, but signing rejects the missing launch floor.
+        model["requirements"].update(min_ram_gb=0, min_vram_gb_full_offload=0)
+    else:
+        model["requirements"].update(min_ram_gb=args.min_ram_gib, min_vram_gb_full_offload=args.min_vram_gib)
+        model["min_app_version"] = args.min_app_version
+        require(all(type(binding.get(field)) is int and binding[field] > 0 for field in
+                    ("calibrated_peak_gpu_memory_bytes", "calibrated_peak_host_memory_bytes"))
+                and bool(binding.get("memory_measurement_source")),
+                "the launch draft requires retained GPU and host peak measurements")
+        if binding["max_concurrent"] == 2:
+            require(args.text_overlap_evidence and args.text_overlap_evidence.stat().st_size > 0,
+                    "two-slot launch requires the reviewed overlapping text-request evidence file")
+            overlap_hash = sha256(args.text_overlap_evidence)
+            require(overlap_hash != sha256(args.canary_report),
+                    "two-slot launch requires overlap evidence separate from the canary report")
+            profiles = catalog.setdefault("generation_execution_profiles", {})
+            require(root not in profiles, "a generation execution profile already uses the new root")
+            profiles[root] = {"schema_version": 1, "engine": "openai-compatible",
+                              "independent_dispatch": True, "max_concurrent": 2,
+                              "request_modalities": [["text"]], "proof_sha256": overlap_hash}
+        else:
+            require(not args.text_overlap_evidence, "independent dispatch evidence requires a two-slot runtime")
+    model.update(model_id=MODEL_ID, tier="launch", model_class="text-generation", price_ref_au=source_rate,
                  provenance={"source": upstream, "license": "apache-2.0",
                              "license_sha256": next(row["sha256"] for row in manifest["files"] if row["path"] == "LICENSE"),
                              "conversion": [{"tool": "huggingface_hub", "method": "immutable-byte-mirror:pinned-hf-snapshot-manifest",
@@ -233,21 +257,24 @@ def main():
     parser.add_argument("--runtime-recipe", required=True, type=Path)
     parser.add_argument("--runtime-binding", required=True, type=Path, help="measured openai_compatible runtime object")
     parser.add_argument("--model-surface", required=True, type=Path, help="reviewed model capability and request contract fields")
-    parser.add_argument("--min-app-version", required=True, help="first Core version with the required runtime and adapter")
-    parser.add_argument("--min-ram-gib", required=True, type=int, help="qualified host RAM floor in GiB")
-    parser.add_argument("--min-vram-gib", required=True, type=int, help="qualified GPU/unified RAM floor in GiB")
+    parser.add_argument("--min-app-version", help="first Core version with the required runtime and adapter")
+    parser.add_argument("--min-ram-gib", type=int, help="qualified host RAM floor in GiB")
+    parser.add_argument("--min-vram-gib", type=int, help="qualified GPU/unified RAM floor in GiB")
     parser.add_argument("--default-output-tokens", required=True, type=int, help="approved default when the caller omits its cap")
     parser.add_argument("--kv-cache-profile", type=Path, help="exact measured CatalogKvCacheProfile, if qualified")
+    parser.add_argument("--text-overlap-evidence", type=Path, help="reviewed two-slot text overlap evidence")
     parser.add_argument("--canary-set", type=Path, help="new canary set JSON, required with --canary-report")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--calibration-draft", action="store_true", help="produce a draft for Core calibration")
     mode.add_argument("--canary-report", type=Path, help="actual Core calibration report for the new model")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    if args.canary_report and not args.canary_set:
-        parser.error("--canary-report requires --canary-set")
-    if args.min_ram_gib <= 0 or args.min_vram_gib <= 0:
-        parser.error("hardware floors must be positive")
+    if args.canary_report and not (args.canary_set and args.min_app_version and (args.min_ram_gib or 0) > 0
+                                 and (args.min_vram_gib or 0) > 0):
+        parser.error("--canary-report requires --canary-set, --min-app-version, and positive hardware floors")
+    if args.calibration_draft and any(value is not None for value in (
+            args.min_app_version, args.min_ram_gib, args.min_vram_gib, args.text_overlap_evidence)):
+        parser.error("launch version, measured floors and overlap evidence belong to --canary-report mode")
     if args.output.exists() or args.output.is_symlink():
         parser.error("--output must be a new path")
     try:

@@ -43,7 +43,8 @@
         "interaction_groups": [
           [
             "tools",
-            "tool_choice"
+            "tool_choice",
+            "parallel_tool_calls"
           ],
           [
             "response_format",
@@ -274,13 +275,22 @@
           },
           "model": {
             "calibration_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "enum_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "value_types": [
               "string"
+            ]
+          },
+          "parallel_tool_calls": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
             ]
           },
           "presence_penalty": {
@@ -479,6 +489,7 @@
           "metadata",
           "min_p",
           "model",
+          "parallel_tool_calls",
           "presence_penalty",
           "preserve_thinking",
           "reasoning_effort",
@@ -646,10 +657,10 @@
           },
           "model": {
             "calibration_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "enum_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "value_types": [
               "string"
@@ -923,7 +934,8 @@
           ],
           [
             "tools",
-            "tool_choice"
+            "tool_choice",
+            "parallel_tool_calls"
           ]
         ],
         "request_attribute_specs": {
@@ -953,6 +965,21 @@
                 {
                   "content": "Mayhem calibration",
                   "role": "user"
+                }
+              ],
+              [
+                {
+                  "role": "user",
+                  "content": [
+                    {
+                      "type": "input_text",
+                      "text": "In one sentence identify the dominant shape and color in the center of the image."
+                    },
+                    {
+                      "type": "input_image",
+                      "image_url": "$IMAGE_DATA_URL"
+                    }
+                  ]
                 }
               ]
             ],
@@ -991,13 +1018,22 @@
           },
           "model": {
             "calibration_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "enum_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "value_types": [
               "string"
+            ]
+          },
+          "parallel_tool_calls": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
             ]
           },
           "presence_penalty": {
@@ -1204,6 +1240,7 @@
           "metadata",
           "min_p",
           "model",
+          "parallel_tool_calls",
           "presence_penalty",
           "preserve_thinking",
           "reasoning",
@@ -1341,7 +1378,8 @@
         "interaction_groups": [
           [
             "tools",
-            "tool_choice"
+            "tool_choice",
+            "parallel_tool_calls"
           ],
           [
             "response_format",
@@ -1610,13 +1648,22 @@
           },
           "model": {
             "calibration_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "enum_values": [
-              "Qwen/Qwen3.8-Flash-Next"
+              "KitaniAI/Qwen4-35B-A3B-Uncensored"
             ],
             "value_types": [
               "string"
+            ]
+          },
+          "parallel_tool_calls": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
             ]
           },
           "preserve_thinking": {
@@ -1769,6 +1816,7 @@
           "messages.tool_calls",
           "min_p",
           "model",
+          "parallel_tool_calls",
           "preserve_thinking",
           "reasoning_effort",
           "repeat_penalty",
@@ -1974,6 +2022,6 @@
       "The Qwen4 model card and the exact tokenizer at kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4@1f035c5491ca519bee0a4d1df515883cd082c9bc document the signed reasoning controls."
     ],
     "calibrated": {},
-    "unsupported": []
+    "unsupported": {}
   }
 }

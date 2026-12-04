@@ -79,6 +79,51 @@
       ]
     },
     {
+      "id": "qwen4-parallel-tool-routing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call lookup_temperature twice in this turn. Use Berlin, Germany, in Celsius for one call and Rome, Italy, in Celsius for the other call."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 192,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup_temperature",
+            "description": "Look up the outside temperature by city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "scale": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city",
+                "scale"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "qwen4-json-object",
       "messages": [
         {

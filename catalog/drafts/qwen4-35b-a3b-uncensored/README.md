@@ -12,13 +12,48 @@ Run the read-only `mayhem models --rpc-url "$PEER_RPC" --home "$STAGING_HOME" --
 
 Stage the exact files in a clean snapshot directory. Place `snapshot-manifest.json` and the qualified `managed-runtime-recipe-v1.json` alongside the snapshot files in one pinned `TracNetwork` Hugging Face mirror revision. Retain the mirror response for `api/models/<repo>/revision/<commit>?blobs=true`. Keep the two catalog sidecars outside the local snapshot directory. The mirror keeps all snapshot paths byte-exact. The catalog `source` binds the mirror and `upstream_source` binds Kitani's immutable revision separately.
 
-Run [prepare-catalog.py](prepare-catalog.py) with the verified `--base` and `--base-hash`, local `--snapshot-dir`, `--mirror-inventory`, `--runtime-recipe`, `--runtime-binding` and [--model-surface input](model-surface.json). Supply the approved `--min-app-version`, measured `--min-ram-gib` and `--min-vram-gib`, and approved `--default-output-tokens`. Use `--calibration-draft` for the first unsigned output. Core computes the full directory root and the two sidecar roots. The primary artifact points to the exact snapshot manifest path and SHA-256, with payload bytes from the snapshot manifest. Runtime inputs are the native Qwen4 vLLM build on GB10, its immutable ARM64 container, 262,144 served context, initialized prefix caching and FP8 KV. The `/version` binding is `0.1.dev26393+gf247de72b`. The `/kv_cache_dtype` pointer is `fp8` and resolves from the managed runtime's initialized cache metrics.
+Use the [two-slot recipe](managed-runtime-recipe-v1.json) and the [bootstrap binding](runtime-binding.bootstrap.json) for the first qualification run. The recipe commits to the source artifact and launch configuration. The binding's two sidecar digests come from the actual files. Choose the recipe before creating the pinned mirror revision so the calibration report binds the same revision and bytes that providers will fetch. Runtime peak values and the canary report are filled after the run. The runtime binds 262,144 served context on GB10, the actual vLLM `/version` (`0.1.dev26393+gf247de72b`), and the `/kv_cache_dtype` field (`fp8`) derived from the initialized cache metrics. Check one request and then two genuinely overlapping requests with the same runtime. A memory or determinism failure calls for a fresh single-slot recipe and a new calibration.
 
 ## Calibration and publication
 
-Add the Qwen4 [canary input](../../canaries/canary-qwen4-35b-a3b-uncensored-nvfp4-v1.json) to a fresh copy of the active parent's canaries. Run `mayhem catalog calibrate-canary` for the exact native model ID and `--artifact nvfp4`. Pass the calibration draft, complete snapshot, both `--artifact-sidecar NAME=PATH` inputs, `--ctx-size 262144`, and `--report-output`. Retain speed and resource measurements, the ability to load from a fresh machine, all claimed API endpoint shapes and features, and real warm/cold prefix-cache behavior. The canary input contains benign prompts and media fixtures. Core writes output fingerprints, resource profiles, and per-speciality evidence from the successful run. Concurrency requires an independent dispatch profile and overlap evidence. The first release qualifies the deterministic baseline.
+After the mirror bytes are verified, set `active_base`, `active_hash`, `snapshot`, `mirror_inventory`, and `work` to the operator's verified inputs and working directory. From the Core checkout, prepare the first unsigned catalog with Python 3.11 or newer. The first draft uses zero launch floors so Core can load it for calibration and signing requires the later measured values.
 
-Run the builder again with `--canary-report` and `--canary-set` pointing to the measured report and original canary input. A successful result appends exactly one model. Verify the signed parent and compare its existing models, execution profiles, modes and attestation data before authorized offline `catalog sign`. Pass the exact active `--base-catalog-path` and `--base-signature-path`. Validate the detached signature, canary references and immutable source URLs with `catalog verify` before publication. Use the existing `admin publish-catalog`, `admin set-model-ref`, `admin register-enclave`, `admin open-room` and `admin set-price` flows under operator simulation, authorization and readback. `scripts/catalog-enclave-id.mjs` derives the canonical enclave ID from the admin public key, exact native model ID, directory root, sidecar roots and manifest hash. Start the qualified provider through normal native supervision and retain signed provider heartbeats and paid gateway receipts on the supported rails. Record the service inventory before and after maintenance. [Calibration requirements](../../../CALIBRATION.md) [Service lifecycle](../../../ops/SERVICE-LIFECYCLE.md)
+```sh
+draft=catalog/drafts/qwen4-35b-a3b-uncensored
+canary_name=canary-qwen4-35b-a3b-uncensored-nvfp4-v1.json
+mkdir -p "$work"
+cp -R "$active_base/canaries" "$work/canaries"
+cp "catalog/canaries/$canary_name" "$work/canaries/$canary_name"
+python3 "$draft/prepare-catalog.py" --calibration-draft \
+  --base "$active_base" --base-hash "$active_hash" \
+  --snapshot-dir "$snapshot" --mirror-inventory "$mirror_inventory" \
+  --runtime-recipe "$draft/managed-runtime-recipe-v1.json" \
+  --runtime-binding "$draft/runtime-binding.bootstrap.json" \
+  --model-surface "$draft/model-surface.json" --default-output-tokens 4096 \
+  --output "$work/calibration-catalog.json"
+mayhem catalog calibrate-canary --home "$work/calibration-home" \
+  --catalog-path "$work/calibration-catalog.json" --canaries-dir "$work/canaries" \
+  --model KitaniAI/Qwen4-35B-A3B-Uncensored --artifact nvfp4 \
+  --artifact-path "$snapshot" \
+  --artifact-sidecar "snapshot_manifest=$draft/snapshot-manifest.json" \
+  --artifact-sidecar "runtime_recipe=$draft/managed-runtime-recipe-v1.json" \
+  --ctx-size 262144 --memory-reserve '15%' --seed 41 \
+  --report-output "$work/calibration-report.json" \
+  --artifact-output-dir "$work/calibration-artifacts" --json
+```
+
+Retain speed and resource measurements, the ability to load from a fresh machine, all claimed API endpoint shapes and features, and real warm/cold prefix-cache behavior. Core writes output fingerprints, resource profiles and per-speciality evidence from the successful run. Concurrency requires an independent dispatch profile and overlap evidence.
+
+| Native API | Input and qualification |
+| --- | --- |
+| `/v1/chat/completions` | Text and inline PNG/JPEG via `image_url.url`. A Mayhem inline `video` content part selects the same model's signed HF multimodal family. |
+| `/v1/completions` | Text prompts and sampling, without the tool and media surfaces of the chat families. |
+| `/v1/responses` | Text, reasoning controls, JSON and tools. The signed endpoint calibration covers a mixed `input_text` and inline `input_image` request. Use Chat or HF for video. |
+| `/hf-inference/models/<model>` | Text, inline PNG/JPEG, and video using `type: "video"` with the nested `video` object and base64 MP4. |
+
+Qualify `parallel_tool_calls` on Chat, Responses and HF multimodal with two distinct calls in one assistant turn and a separate `false` case that cannot accept more than one call. The native provider rejects JSON response format combined with automatic tool selection. For a video request that selects the HF family, pass `reasoning_effort` for the reasoning control. Qualify the `enable_thinking` alias on the Chat and Responses families. MTP requires a separate recipe and proof before offering it as an execution mode.
+
+Copy the bootstrap binding with the retained GPU and host peaks and their measurement source. Run the builder again with the same artifact, recipe and mirror inventory, changing `--runtime-binding` to the measured binding. Use `--canary-report "$work/calibration-report.json" --canary-set "$work/canaries/$canary_name"` in place of `--calibration-draft`. Supply the qualified `--min-ram-gib` and `--min-vram-gib`, approved `--min-app-version`, and a fresh `--output`. For a two-slot launch, pass the separate retained `--text-overlap-evidence` file. Its SHA-256 binds the new artifact's text-only independent dispatch profile. The builder verifies the authenticated base and applies gate-checked Core evidence to the one new model. Verify the signed parent and compare its existing models, execution profiles, modes and attestation data before authorized offline `catalog sign`. Pass the exact active `--base-catalog-path` and `--base-signature-path`. Validate the detached signature, canary references and immutable source URLs with `catalog verify` before publication. Use the existing `admin publish-catalog`, `admin set-model-ref`, `admin register-enclave`, `admin open-room` and `admin set-price` flows under operator simulation, authorization and readback. `scripts/catalog-enclave-id.mjs` derives the canonical enclave ID from the admin public key, exact native model ID, directory root, sidecar roots and manifest hash. Start the qualified provider through normal native supervision and retain signed provider heartbeats and paid gateway receipts on the supported rails. Record the service inventory before and after maintenance. [Calibration requirements](../../../CALIBRATION.md) [Service lifecycle](../../../ops/SERVICE-LIFECYCLE.md)
 
 ## Initial rates and retail screening
 

@@ -1,0 +1,17 @@
+{
+  "kind": "gb10_qwen4_vllm_v1",
+  "schema_version": 1,
+  "public_model_id": "KitaniAI/Qwen4-35B-A3B-Uncensored",
+  "artifact": {
+    "repo": "kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4",
+    "revision": "1f035c5491ca519bee0a4d1df515883cd082c9bc",
+    "snapshot_manifest_sidecar": "snapshot_manifest",
+    "snapshot_manifest_sha256": "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc",
+    "file_count": 32,
+    "total_bytes": 46920509618
+  },
+  "container_image": "vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
+  "build_revision": "f247de72ba79b767ef778ec3b8ae042f77f56c13",
+  "context": 262144,
+  "max_concurrent": 2
+}
