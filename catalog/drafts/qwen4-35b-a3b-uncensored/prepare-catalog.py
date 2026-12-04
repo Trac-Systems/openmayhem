@@ -22,6 +22,7 @@ RUNTIME_ID = "vllm-qwen4-gb10"
 RUNTIME_BUILD = "0.1.dev26393+gf247de72b"
 RUNTIME_REVISION = "f247de72ba79b767ef778ec3b8ae042f77f56c13"
 IMAGE_DIGEST = "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67"
+EXTENSION_FIELD = "model_extensions"
 
 
 def load_json(path):
@@ -124,6 +125,34 @@ def artifact_metadata(mayhem, path):
     return mayhem_json(mayhem, "catalog", "artifact-metadata", "--artifact-path", path)["catalog_patch"]
 
 
+def append_model_extension(raw_base, version, model, artifacts, extension):
+    versions = extension.setdefault("versions", {})
+    release = versions.setdefault(version, {"models": []})
+    release["models"].append(model)
+    for field, entries in artifacts.items():
+        release.setdefault(field, {}).update(entries)
+    block = json.dumps(extension, indent=2, ensure_ascii=False).replace("\n", "\n  ")
+    # Replace only the extension value to preserve the original bytes of the base fields.
+    raw = raw_base.decode("utf-8")
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"[ \r\n\t]*")
+    cursor = whitespace.match(raw).end() + 1
+    while True:
+        cursor = whitespace.match(raw, cursor).end()
+        key, cursor = decoder.raw_decode(raw, cursor)
+        cursor = whitespace.match(raw, cursor).end() + 1
+        start = whitespace.match(raw, cursor).end()
+        _, end = decoder.raw_decode(raw, start)
+        if key == EXTENSION_FIELD:
+            return (raw[:start] + block + raw[end:]).encode("utf-8")
+        cursor = whitespace.match(raw, end).end()
+        if raw[cursor] == "}":
+            before_end = raw[:cursor].rstrip()
+            suffix = raw[len(before_end):]
+            return (before_end + f',\n  "{EXTENSION_FIELD}": ' + block + suffix).encode("utf-8")
+        cursor += 1
+
+
 def prepare(args, output):
     base = args.base / "models.json"
     base_canaries = args.base / "canaries"
@@ -133,8 +162,12 @@ def prepare(args, output):
     require(re.fullmatch(r"[0-9a-f]{64}", args.base_hash) is not None
             and report["catalog_hash"] == args.base_hash,
             "the signed base does not match the operator's active catalog anchor hash")
-    catalog = load_json(base)
-    require(all(model["model_id"].casefold() != MODEL_ID.casefold() for model in catalog["models"]),
+    raw_base = base.read_bytes()
+    catalog = json.loads(raw_base)
+    extension = catalog.get(EXTENSION_FIELD, {"schema_version": 1})
+    existing_models = [*catalog["models"],
+                       *(model for group in extension.get("versions", {}).values() for model in group["models"])]
+    require(all(model["model_id"].casefold() != MODEL_ID.casefold() for model in existing_models),
             f"active catalog already contains {MODEL_ID}")
     source_rate = next(model["price_ref_au"] for model in catalog["models"]
                        if model["model_id"] == RATE_SOURCE)
@@ -163,7 +196,7 @@ def prepare(args, output):
                 "revision": manifest["canonical_hf_revision"], "publisher_key": "huggingface-repo"}
     snapshot_digest = artifact_metadata(args.mayhem, args.snapshot_dir)
     root = snapshot_digest["artifact_root"]
-    require(all(artifact["artifact_root"] != root for row in catalog["models"]
+    require(all(artifact["artifact_root"] != root for row in existing_models
                 for artifact in row["artifacts"].values()), "snapshot root already belongs to an existing model")
     sidecars = {}
     for name, mirror_path, local_path in (
@@ -267,7 +300,10 @@ def prepare(args, output):
                     "calibration altered previously published catalog data")
             require(result["models"][-1]["canary"]["fingerprints"].get(ARTIFACT),
                     "calibration did not produce the new model's token fingerprint")
-            draft = calibrated
+            profile = result.get("generation_execution_profiles", {}).get(root)
+            dependent_maps = {"generation_execution_profiles": {root: profile}} if profile else {}
+            draft.write_bytes(append_model_extension(raw_base, args.min_app_version,
+                                                      result["models"][-1], dependent_maps, extension))
         # Publish one complete local file without replacing a concurrent output.
         with tempfile.NamedTemporaryFile(dir=output.parent) as staged, draft.open("rb") as source:
             shutil.copyfileobj(source, staged)
