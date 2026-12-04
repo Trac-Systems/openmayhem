@@ -1,0 +1,1979 @@
+{
+  "family": "qwen4",
+  "params_b": 35,
+  "caps": {
+    "ctx_max": 262144,
+    "json": true,
+    "output_modalities": [
+      "text"
+    ],
+    "output_modality": "text",
+    "tools": true,
+    "vision": true
+  },
+  "requirements": {
+    "backends": [
+      "openai-compatible"
+    ],
+    "cpu_flags": [
+      "neon"
+    ]
+  },
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repeat_penalty": 1.0,
+    "reasoning_effort_overrides": {
+      "off": {
+        "temperature": 0.7,
+        "top_p": 0.8,
+        "presence_penalty": 1.5
+      }
+    },
+    "repeat_penalty_adjustable": true
+  },
+  "adapter": {
+    "chat_template_id": "qwen4",
+    "endpoint_families": [
+      {
+        "family": "openai_chat_completions",
+        "interaction_groups": [
+          [
+            "tools",
+            "tool_choice"
+          ],
+          [
+            "response_format",
+            "stream"
+          ],
+          [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "repeat_penalty"
+          ]
+        ],
+        "request_attribute_specs": {
+          "enable_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "frequency_penalty": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "max_completion_tokens": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 262144,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "max_tokens": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 262144,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "messages": {
+            "calibration_values": [
+              [
+                {
+                  "content": "Mayhem calibration context",
+                  "role": "user"
+                },
+                {
+                  "content": "Mayhem calibration",
+                  "role": "user"
+                }
+              ],
+              [
+                {
+                  "content": [
+                    {
+                      "text": "Mayhem calibration",
+                      "type": "text"
+                    }
+                  ],
+                  "role": "user"
+                }
+              ],
+              [
+                {
+                  "content": [
+                    {
+                      "text": "Describe the calibration image.",
+                      "type": "text"
+                    },
+                    {
+                      "image_url": {
+                        "url": "$IMAGE_DATA_URL"
+                      },
+                      "type": "image_url"
+                    }
+                  ],
+                  "role": "user"
+                }
+              ]
+            ],
+            "max_items": 4096,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "messages.content.image_url.url": {
+            "calibration_values": [
+              "$IMAGE_DATA_URL"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.text": {
+            "calibration_values": [
+              "Mayhem calibration"
+            ],
+            "max_length": 32000,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.type": {
+            "calibration_values": [
+              "text",
+              "image_url"
+            ],
+            "enum_values": [
+              "text",
+              "image_url"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.name": {
+            "calibration_values": [
+              "calibration"
+            ],
+            "max_length": 256,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.reasoning": {
+            "calibration_values": [
+              "Mayhem calibration reasoning"
+            ],
+            "max_length": 1048576,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.reasoning_content": {
+            "calibration_values": [
+              "Mayhem calibration reasoning"
+            ],
+            "max_length": 1048576,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.role": {
+            "calibration_values": [
+              "user",
+              "system",
+              "assistant",
+              "tool"
+            ],
+            "enum_values": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.tool_call_id": {
+            "calibration_values": [
+              "calibration"
+            ],
+            "max_length": 256,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.tool_calls": {
+            "calibration_values": [
+              [
+                {
+                  "function": {
+                    "arguments": "{}",
+                    "name": "calibration_tool"
+                  },
+                  "id": "call-calibration",
+                  "type": "function"
+                }
+              ]
+            ],
+            "max_items": 128,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "metadata": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "min_p": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 0,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "enum_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "presence_penalty": {
+            "calibration_values": [
+              0,
+              1.5,
+              2
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "preserve_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "reasoning_effort": {
+            "value_types": [
+              "string"
+            ],
+            "enum_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "calibration_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          "repeat_penalty": {
+            "value_types": [
+              "number"
+            ],
+            "minimum": 0.01,
+            "maximum": 10.0,
+            "calibration_values": [
+              1.0,
+              1.05
+            ]
+          },
+          "response_format": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "seed": {
+            "calibration_values": [
+              7
+            ],
+            "maximum": 4294967295,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "stop": {
+            "calibration_values": [
+              "CALIBRATION_STOP",
+              [
+                "CALIBRATION_STOP",
+                "CALIBRATION_END"
+              ],
+              null
+            ],
+            "value_types": [
+              "string",
+              "array",
+              "null"
+            ]
+          },
+          "stream": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "default": false,
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "stream_options.include_usage": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "temperature": {
+            "calibration_values": [
+              0.6
+            ],
+            "maximum": 2,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "tool_choice": {
+            "calibration_values": [
+              "auto",
+              "none",
+              {
+                "function": {
+                  "name": "calibration_tool"
+                },
+                "type": "function"
+              }
+            ],
+            "value_types": [
+              "string",
+              "object"
+            ]
+          },
+          "tools": {
+            "calibration_values": [
+              [
+                {
+                  "function": {
+                    "name": "calibration_tool",
+                    "parameters": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "function"
+                }
+              ]
+            ],
+            "max_items": 128,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "top_k": {
+            "calibration_values": [
+              20
+            ],
+            "maximum": 1000000,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "top_p": {
+            "calibration_values": [
+              0.95
+            ],
+            "maximum": 1,
+            "minimum": 1e-06,
+            "value_types": [
+              "number"
+            ]
+          },
+          "user": {
+            "calibration_values": [
+              "mayhem-calibration-user"
+            ],
+            "max_length": 512,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          }
+        },
+        "request_attributes": [
+          "enable_thinking",
+          "frequency_penalty",
+          "max_completion_tokens",
+          "max_tokens",
+          "messages",
+          "messages.content.image_url.url",
+          "messages.content.text",
+          "messages.content.type",
+          "messages.name",
+          "messages.reasoning",
+          "messages.reasoning_content",
+          "messages.role",
+          "messages.tool_call_id",
+          "messages.tool_calls",
+          "metadata",
+          "min_p",
+          "model",
+          "presence_penalty",
+          "preserve_thinking",
+          "reasoning_effort",
+          "repeat_penalty",
+          "response_format",
+          "seed",
+          "stop",
+          "stream",
+          "stream_options.include_usage",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_p",
+          "user"
+        ],
+        "required_request_attributes": [
+          "messages",
+          "messages.role",
+          "model"
+        ],
+        "required_response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "response_attribute_specs": {
+          "choices": {
+            "calibration_values": [
+              []
+            ],
+            "max_items": 1000000,
+            "min_items": 0,
+            "value_types": [
+              "array"
+            ]
+          },
+          "created": {
+            "calibration_values": [
+              1
+            ],
+            "maximum": 1.8446744073709552e+19,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "id": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "mayhem": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "object": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "usage": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          }
+        },
+        "response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "speciality_mappings": {
+          "preserve_thinking": {
+            "native_path": "preserve_thinking",
+            "request_path": "preserve_thinking",
+            "target": "chat_template_kwarg"
+          },
+          "reasoning_effort": {
+            "native_path": "reasoning_effort",
+            "request_path": "reasoning_effort",
+            "target": "chat_template_kwarg"
+          }
+        }
+      },
+      {
+        "family": "openai_completions",
+        "interaction_groups": [
+          [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "repeat_penalty"
+          ]
+        ],
+        "request_attribute_specs": {
+          "frequency_penalty": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "max_tokens": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 262144,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "min_p": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 0,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "enum_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "presence_penalty": {
+            "calibration_values": [
+              0,
+              1.5,
+              2
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "preserve_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "prompt": {
+            "calibration_values": [
+              "Mayhem calibration"
+            ],
+            "max_length": 32000,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "reasoning_effort": {
+            "value_types": [
+              "string"
+            ],
+            "enum_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "calibration_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          "repeat_penalty": {
+            "value_types": [
+              "number"
+            ],
+            "minimum": 0.01,
+            "maximum": 10.0,
+            "calibration_values": [
+              1.0,
+              1.05
+            ]
+          },
+          "seed": {
+            "calibration_values": [
+              7
+            ],
+            "maximum": 4294967295,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "stop": {
+            "calibration_values": [
+              "CALIBRATION_STOP",
+              [
+                "CALIBRATION_STOP",
+                "CALIBRATION_END"
+              ],
+              null
+            ],
+            "value_types": [
+              "string",
+              "array",
+              "null"
+            ]
+          },
+          "stream": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "default": false,
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "temperature": {
+            "calibration_values": [
+              0.6
+            ],
+            "maximum": 2,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "top_k": {
+            "calibration_values": [
+              20
+            ],
+            "maximum": 1000000,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "top_p": {
+            "calibration_values": [
+              0.95
+            ],
+            "maximum": 1,
+            "minimum": 1e-06,
+            "value_types": [
+              "number"
+            ]
+          },
+          "user": {
+            "calibration_values": [
+              "mayhem-calibration-user"
+            ],
+            "max_length": 512,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          }
+        },
+        "request_attributes": [
+          "frequency_penalty",
+          "max_tokens",
+          "min_p",
+          "model",
+          "presence_penalty",
+          "preserve_thinking",
+          "prompt",
+          "reasoning_effort",
+          "repeat_penalty",
+          "seed",
+          "stop",
+          "stream",
+          "temperature",
+          "top_k",
+          "top_p",
+          "user"
+        ],
+        "required_request_attributes": [
+          "model",
+          "prompt"
+        ],
+        "required_response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "response_attribute_specs": {
+          "choices": {
+            "calibration_values": [
+              []
+            ],
+            "max_items": 1000000,
+            "min_items": 0,
+            "value_types": [
+              "array"
+            ]
+          },
+          "created": {
+            "calibration_values": [
+              1
+            ],
+            "maximum": 1.8446744073709552e+19,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "id": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "mayhem": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "object": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "usage": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          }
+        },
+        "response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "speciality_mappings": {
+          "preserve_thinking": {
+            "native_path": "preserve_thinking",
+            "request_path": "preserve_thinking",
+            "target": "chat_template_kwarg"
+          },
+          "reasoning_effort": {
+            "native_path": "reasoning_effort",
+            "request_path": "reasoning_effort",
+            "target": "chat_template_kwarg"
+          }
+        }
+      },
+      {
+        "family": "openai_responses",
+        "interaction_groups": [
+          [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repeat_penalty"
+          ],
+          [
+            "tools",
+            "tool_choice"
+          ]
+        ],
+        "request_attribute_specs": {
+          "enable_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "frequency_penalty": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "input": {
+            "calibration_values": [
+              "Mayhem calibration",
+              [
+                {
+                  "content": "Mayhem calibration",
+                  "role": "user"
+                }
+              ]
+            ],
+            "value_types": [
+              "string",
+              "array"
+            ]
+          },
+          "max_output_tokens": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 262144,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "metadata": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "min_p": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 0,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "enum_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "presence_penalty": {
+            "calibration_values": [
+              0,
+              1.5,
+              2
+            ],
+            "maximum": 2,
+            "minimum": -2,
+            "value_types": [
+              "number"
+            ]
+          },
+          "preserve_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "reasoning": {
+            "value_types": [
+              "object"
+            ],
+            "calibration_values": [
+              {
+                "effort": "low"
+              }
+            ]
+          },
+          "reasoning.effort": {
+            "value_types": [
+              "string"
+            ],
+            "enum_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "calibration_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          "reasoning_effort": {
+            "value_types": [
+              "string"
+            ],
+            "enum_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "calibration_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          "repeat_penalty": {
+            "value_types": [
+              "number"
+            ],
+            "minimum": 0.01,
+            "maximum": 10.0,
+            "calibration_values": [
+              1.0,
+              1.05
+            ]
+          },
+          "seed": {
+            "calibration_values": [
+              7
+            ],
+            "maximum": 4294967295,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "stop": {
+            "calibration_values": [
+              "CALIBRATION_STOP",
+              [
+                "CALIBRATION_STOP",
+                "CALIBRATION_END"
+              ],
+              null
+            ],
+            "value_types": [
+              "string",
+              "array",
+              "null"
+            ]
+          },
+          "stream": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "default": false,
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "temperature": {
+            "calibration_values": [
+              0.6
+            ],
+            "maximum": 2,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "text": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "tool_choice": {
+            "calibration_values": [
+              "auto",
+              "none",
+              {
+                "function": {
+                  "name": "calibration_tool"
+                },
+                "type": "function"
+              }
+            ],
+            "value_types": [
+              "string",
+              "object"
+            ]
+          },
+          "tools": {
+            "calibration_values": [
+              [
+                {
+                  "function": {
+                    "name": "calibration_tool",
+                    "parameters": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "function"
+                }
+              ]
+            ],
+            "max_items": 128,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "top_k": {
+            "calibration_values": [
+              20
+            ],
+            "maximum": 1000000,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "top_p": {
+            "calibration_values": [
+              0.95
+            ],
+            "maximum": 1,
+            "minimum": 1e-06,
+            "value_types": [
+              "number"
+            ]
+          },
+          "user": {
+            "calibration_values": [
+              "mayhem-calibration-user"
+            ],
+            "max_length": 512,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          }
+        },
+        "request_attributes": [
+          "enable_thinking",
+          "frequency_penalty",
+          "input",
+          "max_output_tokens",
+          "metadata",
+          "min_p",
+          "model",
+          "presence_penalty",
+          "preserve_thinking",
+          "reasoning",
+          "reasoning.effort",
+          "reasoning_effort",
+          "repeat_penalty",
+          "seed",
+          "stop",
+          "stream",
+          "temperature",
+          "text",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_p",
+          "user"
+        ],
+        "required_request_attributes": [
+          "model",
+          "input"
+        ],
+        "required_response_attributes": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "model",
+          "output",
+          "usage",
+          "mayhem"
+        ],
+        "response_attribute_specs": {
+          "created_at": {
+            "calibration_values": [
+              1
+            ],
+            "maximum": 1.8446744073709552e+19,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "id": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "mayhem": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "object": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "output": {
+            "calibration_values": [
+              []
+            ],
+            "max_items": 1000000,
+            "min_items": 0,
+            "value_types": [
+              "array"
+            ]
+          },
+          "status": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "usage": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          }
+        },
+        "response_attributes": [
+          "id",
+          "object",
+          "created_at",
+          "status",
+          "model",
+          "output",
+          "usage",
+          "mayhem"
+        ],
+        "speciality_mappings": {
+          "preserve_thinking": {
+            "native_path": "preserve_thinking",
+            "request_path": "preserve_thinking",
+            "target": "chat_template_kwarg"
+          },
+          "reasoning_effort": {
+            "native_path": "reasoning_effort",
+            "request_path": "reasoning_effort",
+            "target": "chat_template_kwarg"
+          }
+        }
+      },
+      {
+        "family": "hf_multimodal_chat",
+        "interaction_groups": [
+          [
+            "tools",
+            "tool_choice"
+          ],
+          [
+            "response_format",
+            "stream"
+          ],
+          [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "seed",
+            "repeat_penalty"
+          ]
+        ],
+        "request_attribute_specs": {
+          "max_tokens": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 262144,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "messages": {
+            "calibration_values": [
+              [
+                {
+                  "content": "Mayhem calibration context",
+                  "role": "user"
+                },
+                {
+                  "content": "Mayhem calibration",
+                  "role": "user"
+                }
+              ],
+              [
+                {
+                  "content": [
+                    {
+                      "text": "Describe the calibration image.",
+                      "type": "text"
+                    },
+                    {
+                      "image_url": {
+                        "url": "$IMAGE_DATA_URL"
+                      },
+                      "type": "image_url"
+                    }
+                  ],
+                  "role": "user"
+                }
+              ],
+              [
+                {
+                  "content": [
+                    {
+                      "text": "Describe the calibration video.",
+                      "type": "text"
+                    },
+                    {
+                      "type": "video",
+                      "video": {
+                        "content_type": "video/mp4",
+                        "data": "$VIDEO_BASE64",
+                        "fps": 8,
+                        "num_frames": 16
+                      }
+                    }
+                  ],
+                  "role": "user"
+                }
+              ],
+              [
+                {
+                  "content": [
+                    {
+                      "text": "Compare the calibration image and video.",
+                      "type": "text"
+                    },
+                    {
+                      "image_url": {
+                        "url": "$IMAGE_DATA_URL"
+                      },
+                      "type": "image_url"
+                    },
+                    {
+                      "type": "video",
+                      "video": {
+                        "content_type": "video/mp4",
+                        "data": "$VIDEO_BASE64",
+                        "fps": 8,
+                        "num_frames": 16
+                      }
+                    }
+                  ],
+                  "role": "user"
+                }
+              ]
+            ],
+            "max_items": 4096,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "messages.content.image_url.url": {
+            "calibration_values": [
+              "$IMAGE_DATA_URL"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.text": {
+            "calibration_values": [
+              "Mayhem calibration"
+            ],
+            "max_length": 32000,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.type": {
+            "calibration_values": [
+              "text",
+              "image_url",
+              "video"
+            ],
+            "enum_values": [
+              "text",
+              "image_url",
+              "video"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.video.content_type": {
+            "calibration_values": [
+              "video/mp4"
+            ],
+            "enum_values": [
+              "video/mp4",
+              "video/webm"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.video.data": {
+            "calibration_values": [
+              "$VIDEO_BASE64"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.content.video.fps": {
+            "calibration_values": [
+              8
+            ],
+            "maximum": 240,
+            "minimum": 0.01,
+            "value_types": [
+              "number"
+            ]
+          },
+          "messages.content.video.num_frames": {
+            "calibration_values": [
+              16
+            ],
+            "maximum": 1024,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "messages.name": {
+            "calibration_values": [
+              "calibration"
+            ],
+            "max_length": 256,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.reasoning": {
+            "calibration_values": [
+              "Mayhem calibration reasoning"
+            ],
+            "max_length": 1048576,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.reasoning_content": {
+            "calibration_values": [
+              "Mayhem calibration reasoning"
+            ],
+            "max_length": 1048576,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.role": {
+            "calibration_values": [
+              "user",
+              "system",
+              "assistant",
+              "tool"
+            ],
+            "enum_values": [
+              "system",
+              "user",
+              "assistant",
+              "tool"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.tool_call_id": {
+            "calibration_values": [
+              "calibration"
+            ],
+            "max_length": 256,
+            "min_length": 1,
+            "value_types": [
+              "string"
+            ]
+          },
+          "messages.tool_calls": {
+            "calibration_values": [
+              [
+                {
+                  "function": {
+                    "arguments": "{}",
+                    "name": "calibration_tool"
+                  },
+                  "id": "call-calibration",
+                  "type": "function"
+                }
+              ]
+            ],
+            "max_items": 128,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "min_p": {
+            "calibration_values": [
+              0
+            ],
+            "maximum": 0,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "enum_values": [
+              "Qwen/Qwen3.8-Flash-Next"
+            ],
+            "value_types": [
+              "string"
+            ]
+          },
+          "preserve_thinking": {
+            "value_types": [
+              "boolean"
+            ],
+            "calibration_values": [
+              false,
+              true
+            ]
+          },
+          "reasoning_effort": {
+            "value_types": [
+              "string"
+            ],
+            "enum_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ],
+            "calibration_values": [
+              "off",
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          "repeat_penalty": {
+            "value_types": [
+              "number"
+            ],
+            "minimum": 0.01,
+            "maximum": 10.0,
+            "calibration_values": [
+              1.0,
+              1.05
+            ]
+          },
+          "response_format": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "seed": {
+            "calibration_values": [
+              7
+            ],
+            "maximum": 4294967295,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "stream": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "default": false,
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "temperature": {
+            "calibration_values": [
+              0.6
+            ],
+            "maximum": 2,
+            "minimum": 0,
+            "value_types": [
+              "number"
+            ]
+          },
+          "tool_choice": {
+            "calibration_values": [
+              "auto",
+              "none",
+              {
+                "function": {
+                  "name": "calibration_tool"
+                },
+                "type": "function"
+              }
+            ],
+            "value_types": [
+              "string",
+              "object"
+            ]
+          },
+          "tools": {
+            "calibration_values": [
+              [
+                {
+                  "function": {
+                    "name": "calibration_tool",
+                    "parameters": {
+                      "type": "object"
+                    }
+                  },
+                  "type": "function"
+                }
+              ]
+            ],
+            "max_items": 128,
+            "min_items": 1,
+            "value_types": [
+              "array"
+            ]
+          },
+          "top_k": {
+            "calibration_values": [
+              20
+            ],
+            "maximum": 1000000,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "top_p": {
+            "calibration_values": [
+              0.95
+            ],
+            "maximum": 1,
+            "minimum": 1e-06,
+            "value_types": [
+              "number"
+            ]
+          }
+        },
+        "request_attributes": [
+          "max_tokens",
+          "messages",
+          "messages.content.image_url.url",
+          "messages.content.text",
+          "messages.content.type",
+          "messages.content.video.content_type",
+          "messages.content.video.data",
+          "messages.content.video.fps",
+          "messages.content.video.num_frames",
+          "messages.name",
+          "messages.reasoning",
+          "messages.reasoning_content",
+          "messages.role",
+          "messages.tool_call_id",
+          "messages.tool_calls",
+          "min_p",
+          "model",
+          "preserve_thinking",
+          "reasoning_effort",
+          "repeat_penalty",
+          "response_format",
+          "seed",
+          "stream",
+          "temperature",
+          "tool_choice",
+          "tools",
+          "top_k",
+          "top_p"
+        ],
+        "required_request_attributes": [
+          "messages",
+          "messages.role",
+          "model"
+        ],
+        "required_response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "response_attribute_specs": {
+          "choices": {
+            "calibration_values": [
+              []
+            ],
+            "max_items": 1000000,
+            "min_items": 0,
+            "value_types": [
+              "array"
+            ]
+          },
+          "created": {
+            "calibration_values": [
+              1
+            ],
+            "maximum": 1.8446744073709552e+19,
+            "minimum": 0,
+            "value_types": [
+              "integer"
+            ]
+          },
+          "id": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "mayhem": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "model": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "object": {
+            "calibration_values": [
+              "$RESPONSE_VALUE"
+            ],
+            "max_length": 536870912,
+            "min_length": 0,
+            "value_types": [
+              "string"
+            ]
+          },
+          "usage": {
+            "calibration_values": [
+              {}
+            ],
+            "value_types": [
+              "object"
+            ]
+          }
+        },
+        "response_attributes": [
+          "id",
+          "object",
+          "created",
+          "model",
+          "choices",
+          "usage",
+          "mayhem"
+        ],
+        "speciality_mappings": {
+          "preserve_thinking": {
+            "native_path": "preserve_thinking",
+            "request_path": "preserve_thinking",
+            "target": "chat_template_kwarg"
+          },
+          "reasoning_effort": {
+            "native_path": "reasoning_effort",
+            "request_path": "reasoning_effort",
+            "target": "chat_template_kwarg"
+          }
+        }
+      }
+    ],
+    "modality_set": [
+      "text",
+      "image",
+      "video"
+    ],
+    "reasoning_passthrough": "strip",
+    "tool_call_strategy": "openai_tool_calls",
+    "specialities": [
+      {
+        "name": "reasoning_effort",
+        "mechanism": "enum",
+        "default_level": "high",
+        "levels": [
+          {
+            "name": "off",
+            "rank": 0,
+            "native_value": "off"
+          },
+          {
+            "name": "low",
+            "rank": 1,
+            "native_value": "low"
+          },
+          {
+            "name": "high",
+            "rank": 2,
+            "native_value": "high"
+          },
+          {
+            "name": "xhigh",
+            "rank": 3,
+            "native_value": "xhigh"
+          }
+        ],
+        "research_evidence": [
+          "The model card for Qwen/Qwen4-35B-A3B defines off, low, high and xhigh, with high as the default. The native chat renderer and tokenizer at kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4@1f035c5491ca519bee0a4d1df515883cd082c9bc carry this control."
+        ]
+      },
+      {
+        "name": "preserve_thinking",
+        "mechanism": "boolean",
+        "default_level": "preserve",
+        "levels": [
+          {
+            "name": "latest_only",
+            "rank": 0,
+            "native_value": false
+          },
+          {
+            "name": "preserve",
+            "rank": 1,
+            "native_value": true
+          }
+        ],
+        "research_evidence": [
+          "The model card defines boolean prior-thinking preservation, enabled by default. The native tokenizer at kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4@1f035c5491ca519bee0a4d1df515883cd082c9bc supplies the matching reasoning history formatting."
+        ]
+      }
+    ]
+  },
+  "canary": {
+    "set_id": "canary-qwen4-35b-a3b-uncensored-nvfp4-v1",
+    "verification_method": "token_fingerprint",
+    "match_min": 1.0,
+    "fingerprints": {},
+    "token_prefixes": {}
+  },
+  "modality_assessment": {
+    "detected": [
+      "text",
+      "image",
+      "video"
+    ],
+    "evidence": [
+      "kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4@1f035c5491ca519bee0a4d1df515883cd082c9bc declares Qwen4MoeForConditionalGeneration and ships image and video processor configurations."
+    ],
+    "calibrated_fingerprints": {},
+    "resource_profiles": {}
+  },
+  "speciality_assessment": {
+    "detected": [
+      "reasoning_effort",
+      "preserve_thinking"
+    ],
+    "evidence": [
+      "The Qwen4 model card and the exact tokenizer at kitaniai/Qwen4-35B-A3B-Uncensored-NVFP4@1f035c5491ca519bee0a4d1df515883cd082c9bc document the signed reasoning controls."
+    ],
+    "calibrated": {},
+    "unsupported": []
+  }
+}
