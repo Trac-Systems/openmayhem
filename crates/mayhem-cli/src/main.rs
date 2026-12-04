@@ -15724,14 +15724,27 @@ fn catalog_artifact_stage_mirror_command(
         artifact.path.clone(),
         primary_source_dir.clone(),
     )];
-    files.extend(artifact.sidecars.iter().map(|(name, sidecar)| {
+    for (name, sidecar) in &artifact.sidecars {
         let source = sidecar.upstream_source.as_ref().unwrap_or(primary_source);
-        (
+        // A managed Hugging Face snapshot uses its manifest as both the primary download
+        // descriptor and a verified sidecar. Stage the identical bytes once.
+        if artifact.openai_compatible.as_ref().is_some_and(|binding| {
+            name == &binding.snapshot_manifest_sidecar
+                && sidecar.path == artifact.path
+                && source == primary_source
+                && sidecar.source == artifact.source
+                && is_lowercase_hex_len(&sidecar.source_sha256, 64)
+                && sidecar.source_sha256 == binding.snapshot_manifest_sha256
+                && artifact.source_sha256.as_ref() == Some(&sidecar.source_sha256)
+        }) {
+            continue;
+        }
+        files.push((
             name.clone(),
             sidecar.path.clone(),
             catalog_artifact_stage_source_dir(source_cache_dir, source),
-        )
-    }));
+        ));
+    }
     let mut seen_paths = BTreeSet::new();
     let mut steps = Vec::new();
     for (label, relative, source_dir) in files {
@@ -137169,6 +137182,41 @@ State initialization...
         assert!(missing.errors.iter().any(|error| error.contains(
             "catalog selection matched no launch artifact missing-artifact for model test/model@4bit"
         )));
+    }
+
+    #[test]
+    fn artifact_stage_plan_allows_only_an_identical_shared_download_manifest() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../mayhem-proto/test-data/managed-execution-mode.json"
+        )).unwrap();
+        let runtime: mayhem_engine::OpenAiCompatibleRuntimeBinding =
+            serde_json::from_value(fixture["profile"]["runtime"].clone()).unwrap();
+        let mut catalog = test_catalog(&"aa".repeat(32));
+        let artifact = catalog.models[0].artifacts.get_mut("gguf-q4_k_m").unwrap();
+        artifact.engine = "openai-compatible".into();
+        artifact.path = "download-manifest.json".into();
+        artifact.source_sha256 = Some(runtime.snapshot_manifest_sha256.clone());
+        let name = runtime.snapshot_manifest_sidecar.clone();
+        let sidecar = catalog::CatalogArtifactSidecar {
+            source: artifact.source.clone(), upstream_source: None, path: artifact.path.clone(),
+            artifact_root: "12".repeat(32), artifact_root_kind: "blake3_merkle_v1".into(),
+            weights_bytes: 125, source_sha256: runtime.snapshot_manifest_sha256.clone(),
+        };
+        artifact.sidecars.insert(name.clone(), sidecar);
+        artifact.openai_compatible = Some(runtime);
+        let stage = |artifact: &catalog::CatalogArtifact| catalog_artifact_stage_mirror_command(
+            Path::new("/source"), &artifact.source, artifact, Path::new("/stage/download-manifest.json")
+        );
+        let plan = stage(artifact).unwrap();
+        assert_eq!(plan.shell.matches("prebuilt weights source").count(), 1);
+        assert!(!plan.shell.contains("prebuilt snapshot_manifest source"));
+        artifact.sidecars.get_mut(&name).unwrap().source_sha256 = "77".repeat(32);
+        assert!(stage(artifact).is_err());
+        artifact.sidecars.get_mut(&name).unwrap().source_sha256 = artifact.source_sha256.clone().unwrap();
+        artifact.sidecars.get_mut(&name).unwrap().upstream_source = Some(catalog::SourceRef {
+            repo: "other/source".into(), ..artifact.source.clone()
+        });
+        assert!(stage(artifact).is_err());
     }
 
     #[test]
