@@ -365,7 +365,7 @@
       "seed": 41,
       "temperature": 2.0,
       "max_tokens": 96,
-      "top_k": 20,
+      "top_k": 40,
       "min_p": 0.01
     }
   ]
