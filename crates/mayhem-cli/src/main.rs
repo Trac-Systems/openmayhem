@@ -79626,10 +79626,6 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
     manifest: &OpenAiCompatibleSnapshotManifest,
 ) -> Result<()> {
     ensure!(manifest.schema == 1, "snapshot manifest schema must be 1");
-    ensure!(
-        manifest.source == "modelscope",
-        "snapshot manifest source must preserve the calibrated modelscope identity"
-    );
     let upstream = artifact
         .upstream_source
         .as_ref()
@@ -79638,12 +79634,21 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
         manifest.repo == upstream.repo && manifest.canonical_hf_revision == upstream.revision,
         "snapshot manifest upstream identity does not match the signed catalog source"
     );
-    ensure!(
-        !manifest.source_revision.trim().is_empty()
-            && manifest.source_revision.len() <= 128
-            && !manifest.source_revision.chars().any(char::is_control),
-        "snapshot manifest source_revision is invalid"
-    );
+    match manifest.source.as_str() {
+        "modelscope" => ensure!(
+            !manifest.source_revision.trim().is_empty()
+                && manifest.source_revision.len() <= 128
+                && !manifest.source_revision.chars().any(char::is_control),
+            "snapshot manifest source_revision is invalid"
+        ),
+        "huggingface" => ensure!(
+            upstream.kind == "huggingface"
+                && is_lowercase_hex_len(&manifest.source_revision, 40)
+                && manifest.source_revision == upstream.revision,
+            "Hugging Face snapshot source_revision must equal the signed upstream commit"
+        ),
+        source => bail!("unsupported snapshot manifest source {source}"),
+    }
     ensure!(
         manifest.files.len() == binding.model_snapshot_file_count as usize,
         "snapshot manifest contains {} files; signed runtime binding requires {}",
@@ -79678,11 +79683,20 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
                 "snapshot file {} has invalid git blob oid",
                 file.path
             ),
-            "sha256" => ensure!(
-                is_lowercase_hex_len(&file.hf_oid, 64),
-                "snapshot file {} has invalid LFS oid",
-                file.path
-            ),
+            "sha256" => {
+                ensure!(
+                    is_lowercase_hex_len(&file.hf_oid, 64),
+                    "snapshot file {} has invalid LFS oid",
+                    file.path
+                );
+                if manifest.source == "huggingface" {
+                    ensure!(
+                        file.hf_oid == file.sha256,
+                        "Hugging Face snapshot file {} LFS oid does not match its sha256",
+                        file.path
+                    );
+                }
+            }
             other => bail!(
                 "snapshot file {} has unsupported hf_oid_kind {other}",
                 file.path
@@ -99772,6 +99786,83 @@ mod tests {
 
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn openai_compatible_snapshots_bind_huggingface_revision_and_lfs_identity() {
+        let revision = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let mut artifact: catalog::CatalogArtifact = serde_json::from_value(json!({
+            "engine": "openai-compatible",
+            "source": {
+                "kind": "huggingface", "repo": "TracNetwork/mayhem-catalog-test",
+                "revision": "c".repeat(40)
+            },
+            "upstream_source": {
+                "kind": "huggingface", "repo": "publisher/checkpoint", "revision": revision
+            },
+            "path": "snapshot-manifest.json",
+            "artifact_root_kind": "blake3_merkle_v1",
+            "artifact_root": "d".repeat(64),
+            "weights_bytes": 5
+        }))
+        .unwrap();
+        let mut binding: mayhem_engine::OpenAiCompatibleRuntimeBinding = serde_json::from_value(
+            serde_json::from_str::<Value>(include_str!(
+                "../../../catalog/drafts/qwen3.8-flash-next-nvfp4/runtime-binding.template.json"
+            ))
+            .unwrap()["openai_compatible"]
+                .clone(),
+        )
+        .unwrap();
+        binding.model_snapshot_file_count = 1;
+        let mut manifest = OpenAiCompatibleSnapshotManifest {
+            schema: 1,
+            source: "huggingface".to_owned(),
+            repo: "publisher/checkpoint".to_owned(),
+            source_revision: revision.clone(),
+            canonical_hf_revision: revision.clone(),
+            total_bytes: 5,
+            files: vec![OpenAiCompatibleSnapshotFile {
+                path: "model.safetensors".to_owned(),
+                size: 5,
+                sha256: sha256.clone(),
+                hf_oid: sha256,
+                hf_oid_kind: "sha256".to_owned(),
+            }],
+        };
+        validate_openai_compatible_snapshot_manifest_for_artifact(&artifact, &binding, &manifest)
+            .unwrap();
+
+        manifest.source_revision = artifact.source.revision.clone();
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("must equal the signed upstream commit"));
+
+        manifest.source_revision = revision;
+        manifest.files[0].hf_oid = "e".repeat(64);
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("LFS oid does not match"));
+
+        manifest.source = "modelscope".to_owned();
+        manifest.source_revision = "legacy-source-revision".to_owned();
+        validate_openai_compatible_snapshot_manifest_for_artifact(&artifact, &binding, &manifest)
+            .unwrap();
+
+        // A manifest must bind the catalog's upstream, never silently fall back to the mirror.
+        artifact.upstream_source = None;
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("upstream identity does not match"));
+    }
     fn hydrated_intercom_runtime_available_for_test() -> bool {
         let node_modules = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")

@@ -40,6 +40,12 @@ const MODEL_CLASS_DECISION: &str = "decision";
 const MAX_CATALOG_MODALITY_INFLIGHT_ITEMS: u32 = 1_024;
 const MAX_CATALOG_MODALITY_ITEMS_PER_REQUEST: u32 = 1_024;
 const MAX_VLLM_SPECULATIVE_TOKENS: u32 = 32;
+const QWEN4_GB10_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
+const QWEN4_GB10_RUNTIME_ID: &str = "vllm-qwen4-gb10";
+const QWEN4_GB10_RUNTIME_REVISION: &str = "f247de72ba79b767ef778ec3b8ae042f77f56c13";
+const QWEN4_GB10_RUNTIME_BUILD: &str = "0.1.dev26393+gf247de72b";
+const QWEN4_GB10_IMAGE_DIGEST: &str =
+    "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67";
 
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
@@ -5008,6 +5014,42 @@ fn validate_artifact_with_engine_policy(
     require_known_engine: bool,
     errors: &mut Vec<String>,
 ) {
+    let qwen4_runtime = artifact.openai_compatible.as_ref();
+    let is_qwen4_model = model_id.eq_ignore_ascii_case(QWEN4_GB10_MODEL_ID);
+    if is_qwen4_model
+        || qwen4_runtime.is_some_and(|binding| binding.runtime_id == QWEN4_GB10_RUNTIME_ID)
+    {
+        // The managed vLLM adapter validates the build and fills /kv_cache_dtype
+        // from the owned process's initialized CacheConfig metric.
+        let matches_qwen4_recipe = qwen4_runtime.is_some_and(|binding| {
+            binding.runtime_id == QWEN4_GB10_RUNTIME_ID
+                && binding.implementation == "vllm"
+                && binding.runtime_revision == QWEN4_GB10_RUNTIME_REVISION
+                && binding.implementation_version == QWEN4_GB10_RUNTIME_BUILD
+                && binding.container_image_digest == QWEN4_GB10_IMAGE_DIGEST
+                && binding.served_model == QWEN4_GB10_MODEL_ID
+                && binding.capabilities.contains("prefix_cache")
+                && binding
+                    .server_info_checks
+                    .get("/version")
+                    .and_then(Value::as_str)
+                    == Some(QWEN4_GB10_RUNTIME_BUILD)
+                && binding
+                    .server_info_checks
+                    .get("/kv_cache_dtype")
+                    .and_then(Value::as_str)
+                    == Some("fp8")
+        });
+        if model_id != QWEN4_GB10_MODEL_ID
+            || name != "nvfp4"
+            || artifact.engine != "openai-compatible"
+            || !matches_qwen4_recipe
+        {
+            errors.push(format!(
+                "{model_id}/{name} Qwen4 GB10 requires its exact managed vLLM build, FP8 cache check and prefix caching"
+            ));
+        }
+    }
     if require_known_engine
         && !matches!(
             artifact.engine.as_str(),
@@ -11527,6 +11569,56 @@ mod tests {
         assert!(model_errors.iter().any(|error| {
             error.contains("openai_compatible capability video must match model caps")
         }));
+    }
+
+    #[test]
+    fn qwen4_gb10_requires_its_exact_vllm_cache_evidence_binding() {
+        let draft: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen3.8-flash-next-nvfp4/artifact-binding.values.json"
+        ))
+        .unwrap();
+        let mut artifact: CatalogArtifact =
+            serde_json::from_value(draft["artifact"].clone()).unwrap();
+        let runtime = artifact.openai_compatible.as_mut().unwrap();
+        runtime.runtime_id = QWEN4_GB10_RUNTIME_ID.to_owned();
+        runtime.runtime_revision = QWEN4_GB10_RUNTIME_REVISION.to_owned();
+        runtime.implementation = "vllm".to_owned();
+        runtime.implementation_version = QWEN4_GB10_RUNTIME_BUILD.to_owned();
+        runtime.container_image_digest = QWEN4_GB10_IMAGE_DIGEST.to_owned();
+        runtime.served_model = QWEN4_GB10_MODEL_ID.to_owned();
+        runtime.server_info_checks.insert(
+            "/version".to_owned(),
+            Value::String(QWEN4_GB10_RUNTIME_BUILD.to_owned()),
+        );
+        runtime
+            .server_info_checks
+            .insert("/kv_cache_dtype".to_owned(), Value::String("fp8".to_owned()));
+        artifact.kv_cache.as_mut().unwrap().dtype = "fp8".to_owned();
+
+        let qwen4_policy_rejects = |model_id, artifact: &CatalogArtifact| {
+            let mut errors = Vec::new();
+            validate_artifact(model_id, "launch", "nvfp4", artifact, &mut errors);
+            errors.iter().any(|error| error.contains("Qwen4 GB10 requires"))
+        };
+        assert!(!qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &artifact));
+        assert!(qwen4_policy_rejects("different/model", &artifact));
+
+        let mut mismatched = artifact.clone();
+        mismatched
+            .openai_compatible
+            .as_mut()
+            .unwrap()
+            .server_info_checks
+            .remove("/kv_cache_dtype");
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
+
+        let mut mismatched = artifact.clone();
+        mismatched
+            .openai_compatible
+            .as_mut()
+            .unwrap()
+            .container_image_digest = format!("sha256:{}", "a".repeat(64));
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
     }
 
     fn hex_string(bytes: &[u8]) -> String {
