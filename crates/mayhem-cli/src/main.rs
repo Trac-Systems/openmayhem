@@ -18329,6 +18329,38 @@ fn catalog_endpoint_calibration_materialize_hf_video_request(
     mut request: Value,
     fixtures: &CatalogEndpointCalibrationFixtures,
 ) -> Result<Value> {
+    if !case.expect_accept {
+        return Ok(request);
+    }
+    let specs = &contract.request_attribute_specs;
+    let frame_array_only = specs.contains_key("messages.content.video.frames")
+        && !specs.contains_key("messages.content.video.data")
+        && !specs.contains_key("messages.content.video.content_type")
+        && !specs.contains_key("messages.content.video.url");
+    if frame_array_only {
+        // The case generator already supplies the signed frame-array companions.
+        // Validate that native representation without adding unsigned container fields.
+        for part in request
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("video"))
+        {
+            let video = part
+                .get("video")
+                .context("frame-array calibration is missing video")?;
+            ensure!(
+                video.get("frames").is_some(),
+                "frame-array calibration is missing video.frames"
+            );
+            validate_provider_chat_video_input(video)
+                .with_context(|| format!("invalid frame-array calibration case {}", case.case_id))?;
+        }
+        return Ok(request);
+    }
     let mutates_parent = case.mutations.iter().any(|mutation| {
         matches!(
             mutation.path.as_str(),
@@ -18336,7 +18368,7 @@ fn catalog_endpoint_calibration_materialize_hf_video_request(
         )
     });
     let mutates = |path: &str| case.mutations.iter().any(|mutation| mutation.path == path);
-    if !case.expect_accept || mutates_parent {
+    if mutates_parent {
         return Ok(request);
     }
     let data_mutated = mutates("messages.content.video.data");
@@ -18488,7 +18520,7 @@ fn catalog_endpoint_calibration_materialize_tool_request(
                 .map(str::to_owned);
             if let Some(selected) = selected {
                 catalog_endpoint_calibration_strengthen_tool_request(
-                    &contract.family,
+                    contract,
                     case,
                     &mut request,
                     &selected,
@@ -18559,7 +18591,7 @@ fn catalog_endpoint_calibration_materialize_tool_request(
         })
         .context("forced-tool calibration fixture has no named function")?;
     catalog_endpoint_calibration_strengthen_tool_request(
-        &contract.family,
+        contract,
         case,
         &mut request,
         selected_tool,
@@ -18569,12 +18601,13 @@ fn catalog_endpoint_calibration_materialize_tool_request(
 }
 
 fn catalog_endpoint_calibration_strengthen_tool_request(
-    endpoint_family: &str,
+    contract: &mayhem_proto::EndpointFamilyContract,
     case: &mayhem_proto::EndpointCalibrationCase,
     request: &mut Value,
     selected_tool: &str,
     forced_tool_max_output_tokens: u32,
 ) -> Result<()> {
+    let endpoint_family = contract.family.as_str();
     let instruction = format!(
         "Call the {selected_tool} function now with arguments that satisfy its schema. Return the function call immediately; do not answer in prose."
     );
@@ -18589,11 +18622,43 @@ fn catalog_endpoint_calibration_strengthen_tool_request(
     }) {
         match endpoint_family {
             mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS
-            | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => request
-                .get_mut("messages")
-                .and_then(Value::as_array_mut)
-                .context("forced-tool calibration request has no messages array")?
-                .push(json!({"role": "user", "content": instruction})),
+            | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => {
+                let messages = request
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .context("forced-tool calibration request has no messages array")?;
+                let at_limit = contract
+                    .request_attribute_specs
+                    .get("messages")
+                    .and_then(|spec| spec.max_items)
+                    .is_some_and(|max_items| messages.len() as u64 >= max_items);
+                if at_limit {
+                    let content = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+                        .and_then(|message| message.get_mut("content"))
+                        .context("bounded tool calibration has no user prompt")?;
+                    let text = match content {
+                        Value::String(text) => Some(text),
+                        Value::Array(parts) => parts.iter_mut().rev().find_map(|part| {
+                            if part.get("type").and_then(Value::as_str) != Some("text") {
+                                return None;
+                            }
+                            match part.get_mut("text") {
+                                Some(Value::String(text)) => Some(text),
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    }
+                    .context("bounded tool calibration has no user text")?;
+                    text.push_str("\n\n");
+                    text.push_str(&instruction);
+                } else {
+                    messages.push(json!({"role": "user", "content": instruction}));
+                }
+            }
             mayhem_proto::ENDPOINT_OPENAI_RESPONSES => match request.get_mut("input") {
                 Some(Value::String(input)) => {
                     input.push_str("\n\n");
@@ -121644,6 +121709,143 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
+    fn gemma_endpoint_calibration_validates_signed_frame_arrays() {
+        let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.model_id == "google/gemma-4-E4B-it")
+            .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts =
+            load_canary_prompts_checked(Some(&canaries_dir), &model.canary.set_id, None, false)
+                .unwrap();
+        let contract = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+            .unwrap();
+        let (substitutions, fixtures) = catalog_endpoint_calibration_fixtures(model, &prompts);
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+        let (case, raw) = cases
+            .iter()
+            .filter(|case| case.expect_accept)
+            .find_map(|case| {
+                let raw = mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions)
+                    .unwrap();
+                raw.pointer("/messages/0/content/0/video/frames")?;
+                Some((case, raw))
+            })
+            .unwrap();
+        assert_eq!(
+            catalog_endpoint_calibration_materialize_request(contract, case, raw.clone(), &fixtures)
+                .unwrap(),
+            raw
+        );
+        mayhem_proto::validate_endpoint_request(contract, &raw).unwrap();
+        assert_eq!(provider_chat_media_stats(&raw).unwrap().video_count, 1);
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
+
+        for invalid_video in [
+            json!({"fps": 1, "num_frames": 1}),
+            json!({"fps": 1, "num_frames": 2, "frames": [substitutions["$IMAGE_DATA_URL"]]}),
+            json!({"fps": 1, "num_frames": 1, "frames": ["https://example.invalid/frame.png"]}),
+            json!({"fps": 1, "num_frames": 1, "frames": [substitutions["$IMAGE_DATA_URL"]],
+                   "content_type": "video/mp4", "data": "aGVsbG8="}),
+        ] {
+            let mut invalid = raw.clone();
+            invalid["messages"][0]["content"][0]["video"] = invalid_video;
+            assert!(catalog_endpoint_calibration_materialize_request(
+                contract, case, invalid.clone(), &fixtures,
+            )
+            .is_err());
+            let mut rejected = case.clone();
+            rejected.expect_accept = false;
+            assert_eq!(
+                catalog_endpoint_calibration_materialize_request(
+                    contract, &rejected, invalid.clone(), &fixtures,
+                )
+                .unwrap(),
+                invalid
+            );
+            assert!(provider_chat_media_stats(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen4_endpoint_calibration_preserves_bounded_inline_video() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let contract: mayhem_proto::EndpointFamilyContract = serde_json::from_value(
+            surface["adapter"]["endpoint_families"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|contract| contract["family"] == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts = load_canary_prompts_checked(
+            Some(&canaries_dir),
+            surface["canary"]["set_id"].as_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut substitutions = BTreeMap::from([(
+            "$MODEL".to_owned(),
+            json!(mayhem_proto::QWEN4_NATIVE_MODEL_ID),
+        )]);
+        for prompt in &prompts {
+            for message in &prompt.messages {
+                collect_endpoint_media_fixture_substitutions(message, &mut substitutions);
+            }
+        }
+        let fixtures = CatalogEndpointCalibrationFixtures {
+            video_base64: substitutions["$VIDEO_BASE64"].as_str().map(str::to_owned),
+            audio: None,
+            workflow_input_files: None,
+            audio_by_content_type: BTreeMap::new(),
+        };
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(&contract).unwrap();
+        let case = cases
+            .iter()
+            .find(|case| {
+                case.expect_accept
+                    && case.case_kind.starts_with("accepted_value_")
+                    && case.mutations.first().is_some_and(|mutation| {
+                        mutation.path == "messages.content.video.content_type"
+                    })
+            })
+            .unwrap();
+        let raw =
+            mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions).unwrap();
+        let request =
+            catalog_endpoint_calibration_materialize_request(&contract, case, raw, &fixtures)
+                .unwrap();
+        mayhem_proto::validate_endpoint_request(&contract, &request).unwrap();
+        let video = &request["messages"][0]["content"][0]["video"];
+        assert_eq!(video["data"], substitutions["$VIDEO_BASE64"]);
+        assert_eq!(video["content_type"], "video/mp4");
+        assert_eq!(video.as_object().unwrap().len(), 2);
+        assert!(provider_chat_media_stats(&request).unwrap().video_max_frames > 0);
+
+        for invalid_video in [
+            json!({"content_type": "video/mp4", "data": "aGVsbG8="}),
+            json!({"frames": [substitutions["$IMAGE_DATA_URL"]]}),
+        ] {
+            let mut invalid = request.clone();
+            invalid["messages"][0]["content"][0]["video"] = invalid_video;
+            assert!(provider_chat_media_stats(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn qwen_endpoint_calibration_materializes_partial_hf_video_rows() {
         fn video_descriptor(request: &Value) -> &Map<String, Value> {
             request["messages"]
@@ -121818,6 +122020,73 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             .unwrap();
             assert_eq!(video_descriptor(&materialized)[key], explicit);
         }
+    }
+
+    #[test]
+    fn needle_endpoint_calibration_keeps_tool_instructions_in_one_message() {
+        let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.model_id == "Cactus-Compute/needle")
+            .unwrap();
+        let contract = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS)
+            .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts =
+            load_canary_prompts_checked(Some(&canaries_dir), &model.canary.set_id, None, false)
+                .unwrap();
+        let (substitutions, fixtures) = catalog_endpoint_calibration_fixtures(model, &prompts);
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+        let (case, mut raw) = cases
+            .iter()
+            .filter(|case| case.expect_accept && case.attributes == ["tools"])
+            .find_map(|case| {
+                let raw = mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions)
+                    .unwrap();
+                (!raw["tools"].as_array()?.is_empty()).then_some((case, raw))
+            })
+            .unwrap();
+        for content in [
+            json!("What is the weather in Berlin?"),
+            json!([{"type": "text", "text": "What is the weather in Berlin?"}]),
+        ] {
+            raw["messages"][0]["content"] = content;
+            let request = catalog_endpoint_calibration_materialize_request(
+                contract, case, raw.clone(), &fixtures,
+            )
+            .unwrap();
+            mayhem_proto::validate_endpoint_request(contract, &request).unwrap();
+            assert_eq!(request["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(request["tools"], raw["tools"]);
+            assert_eq!(request.get("tool_choice"), raw.get("tool_choice"));
+            assert!(request["messages"][0]["content"]
+                .to_string()
+                .contains("What is the weather in Berlin?"));
+            assert!(request["messages"][0]["content"]
+                .to_string()
+                .contains("Return the function call immediately"));
+        }
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
+
+        let mut rejected = case.clone();
+        rejected.expect_accept = false;
+        raw["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Unapproved second message"}));
+        assert_eq!(
+            catalog_endpoint_calibration_materialize_request(
+                contract, &rejected, raw.clone(), &fixtures,
+            )
+            .unwrap(),
+            raw
+        );
+        assert!(mayhem_proto::validate_endpoint_request(contract, &raw).is_err());
     }
 
     #[test]
