@@ -16,6 +16,7 @@ MODEL_ID = "KitaniAI/Qwen4-35B-A3B-Uncensored"
 ARTIFACT = "nvfp4"
 RATE_SOURCE = "hauhaucs/qwen3.6-35b-a3b-uncensored"
 MANIFEST_PATH = Path(__file__).with_name("snapshot-manifest.json")
+MANIFEST_SHA256 = "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc"
 RECIPE_PATH = "managed-runtime-recipe-v1.json"
 RUNTIME_ID = "vllm-qwen4-gb10"
 RUNTIME_BUILD = "0.1.dev26393+gf247de72b"
@@ -122,7 +123,10 @@ def prepare(args, output):
             and not model["modality_assessment"].get("resource_profiles")
             and not model["speciality_assessment"].get("calibrated"),
             "model surface must leave measured evidence to the Core calibration report")
-    manifest = load_json(MANIFEST_PATH)
+    manifest_bytes = MANIFEST_PATH.read_bytes()
+    require(hashlib.sha256(manifest_bytes).hexdigest() == MANIFEST_SHA256,
+            "snapshot manifest differs from the exact Qwen4 source pin")
+    manifest = json.loads(manifest_bytes)
     mirror_inventory = load_json(args.mirror_inventory)
     check_mirror(mirror_inventory, manifest, args.runtime_recipe)
     check_snapshot(args.snapshot_dir, manifest)
