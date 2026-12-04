@@ -146,7 +146,7 @@ pub(super) fn prepare(
         cfg!(all(target_os = "linux", target_arch = "aarch64")),
         "GB10 managed runtime requires Linux aarch64"
     );
-    image_preflight(inputs.docker)?;
+    image_preflight(inputs.docker, BASE_IMAGE)?;
     let root = inputs
         .home
         .join("runtime/managed/openai-compatible")
@@ -227,7 +227,7 @@ pub(super) fn prepare(
     })
 }
 
-fn image_preflight(docker: &Path) -> Result<()> {
+pub(super) fn image_preflight(docker: &Path, image_ref: &str) -> Result<()> {
     let version = docker_text(docker, &["version", "--format", "{{.Server.Version}}"])?;
     // Both engines were qualified with the same pinned image, explicit seccomp
     // profile, non-root identity and cgroup controls. Do not accept untested
@@ -250,7 +250,7 @@ fn image_preflight(docker: &Path) -> Result<()> {
     // runtime. The owned GPU container and native preflight prove GPU access.
     if docker_text(
         docker,
-        &["image", "inspect", BASE_IMAGE, "--format", "{{.Id}}"],
+        &["image", "inspect", image_ref, "--format", "{{.Id}}"],
     )
     .is_err()
     {
@@ -259,13 +259,13 @@ fn image_preflight(docker: &Path) -> Result<()> {
             &[
                 "pull".to_owned(),
                 "--platform=linux/arm64".to_owned(),
-                BASE_IMAGE.to_owned(),
+                image_ref.to_owned(),
             ],
         )?;
     }
     let image: serde_json::Value = serde_json::from_str(&docker_text(
         docker,
-        &["image", "inspect", BASE_IMAGE, "--format", "{{json .}}"],
+        &["image", "inspect", image_ref, "--format", "{{json .}}"],
     )?)?;
     ensure!(
         image["Architecture"] == "arm64"
@@ -274,7 +274,7 @@ fn image_preflight(docker: &Path) -> Result<()> {
                 .as_array()
                 .is_some_and(|digests| digests
                     .iter()
-                    .any(|digest| digest.as_str() == Some(BASE_IMAGE))),
+                    .any(|digest| digest.as_str() == Some(image_ref))),
         "GB10 image architecture or digest does not match its signed profile"
     );
     Ok(())
@@ -471,6 +471,7 @@ mod tests {
             snapshot_manifest_sha256: &recipe.artifact.snapshot_manifest_sha256,
             snapshot_file_count: recipe.artifact.file_count,
             snapshot_total_bytes: recipe.artifact.total_bytes,
+            runtime_id: "sglang-gb10",
             runtime_revision: &recipe.code_sha256,
             container_image_digest: BASE_IMAGE.split_once('@').unwrap().1,
             max_concurrent: recipe.max_concurrent,
@@ -540,7 +541,7 @@ mod tests {
             fs::write(&docker, format!("#!/bin/sh\ncase \"$1\" in\nversion) echo '{version}';;\ninfo) echo '{info}';;\nimage) echo '{image}';;\n*) exit 1;;\nesac\n")).unwrap();
             fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(
-                image_preflight(&docker).is_ok(),
+                image_preflight(&docker, BASE_IMAGE).is_ok(),
                 accepted,
                 "version {version}"
             );

@@ -25913,6 +25913,7 @@ fn catalog_calibration_backend(
                         snapshot_manifest_sha256: &binding.snapshot_manifest_sha256,
                         snapshot_file_count: binding.model_snapshot_file_count,
                         snapshot_total_bytes: artifact.weights_bytes,
+                        runtime_id: &binding.runtime_id,
                         runtime_revision: &binding.runtime_revision,
                         container_image_digest: &binding.container_image_digest,
                         max_concurrent: binding.max_concurrent,
@@ -65885,6 +65886,10 @@ fn provider_backend_runtime_preflight_for_backend(
                 .context("openai-compatible artifact is missing its signed runtime binding")?;
             validate_managed_openai_hardware(hardware, binding)?;
             if let Ok(url) = env::var("MAYHEM_OPENAI_COMPATIBLE_URL") {
+                ensure!(
+                    binding.lifecycle == mayhem_engine::OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach,
+                    "the selected native profile requires Core to launch its verified runtime"
+                );
                 mayhem_engine::OpenAiCompatibleBackend::new(
                     mayhem_engine::OpenAiCompatibleBackendConfig {
                         base_url: url.clone(),
@@ -65911,7 +65916,7 @@ fn validate_managed_openai_hardware(
     hardware: &HardwareReport,
     runtime: &mayhem_engine::OpenAiCompatibleRuntimeBinding,
 ) -> Result<()> {
-    if runtime.runtime_id == managed_openai_compatible::GB10_RUNTIME_ID {
+    if matches!(runtime.runtime_id.as_str(), managed_openai_compatible::GB10_RUNTIME_ID | managed_openai_compatible::QWEN4_GB10_RUNTIME_ID) {
         ensure!(
             hardware.host.os == "linux"
                 && matches!(hardware.host.arch.as_str(), "aarch64" | "arm64"),
@@ -66104,6 +66109,7 @@ fn activate_provider_managed_openai_runtime(
             snapshot_manifest_sha256: &binding.snapshot_manifest_sha256,
             snapshot_file_count: binding.model_snapshot_file_count,
             snapshot_total_bytes: selected.artifact.weights_bytes,
+            runtime_id: &binding.runtime_id,
             runtime_revision: &binding.runtime_revision,
             container_image_digest: &binding.container_image_digest,
             max_concurrent: binding.max_concurrent,

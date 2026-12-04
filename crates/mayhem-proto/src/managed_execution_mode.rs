@@ -161,6 +161,7 @@ struct SerializedManagedPreflightProfile {
 #[serde(rename_all = "snake_case")]
 enum SerializedManagedLifecycle {
     ManagedOrVerifiedAttach,
+    ManagedOnly,
 }
 
 #[cfg(test)]
