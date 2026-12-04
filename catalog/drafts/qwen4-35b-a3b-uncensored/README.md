@@ -68,7 +68,7 @@ python3 scripts/qwen4-context-proof.py --port "$engine_port" --model KitaniAI/Qw
 
 ## Initial rates and retail screening
 
-The confirmed Qwen3.6 35B Uncensored model reference and version-one price records at signed length 57,677,897 establish the starting schedules below. Set the model reference and Tier 1 rooms from [initial-rate-map.json](initial-rate-map.json). Use [initial-rate-map-t2.json](initial-rate-map-t2.json) for Tier 2 rooms. All four context brackets (`le8k`, `le32k`, `le128k`, `le256k`) use the same starting schedule within a tier. The provider must qualify for the advertised tier.
+The confirmed Qwen3.6 35B Uncensored model reference and version-one price records at signed length 57,677,897 establish the starting schedules below. Set the model reference and Tier 1 rooms from [initial-rate-map.json](initial-rate-map.json). Use [initial-rate-map-t2.json](initial-rate-map-t2.json) for Tier 2 rooms. The reference has confirmed prices for `le8k`, `le32k`, `le128k`, and `le256k`. All four have the same starting rates within each tier. Qwen4 also has the `gt256k` bracket because its checkpoint declares 1,048,576 positions. Seed that bracket with the same per-tier schedule under the owner’s initial-price instruction. Spark29 can serve requests only within its qualified context and tier. Verify that a request exceeding 262,144 tokens cannot route to this provider.
 
 | USD per million tokens | Input | Cached input | Output |
 | --- | ---: | ---: | ---: |
