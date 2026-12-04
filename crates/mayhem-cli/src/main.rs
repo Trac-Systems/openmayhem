@@ -19161,8 +19161,11 @@ fn catalog_endpoint_calibration_translation(
         .request_attributes
         .iter()
         .filter(|path| {
+            let qwen4_effort_alias = model.adapter.chat_template_id == "qwen4"
+                && matches!(path.as_str(), "enable_thinking" | "reasoning.effort");
             calibration_value_has_path(request, path)
-                && calibration_endpoint_attribute_is_handled(contract, path, request)
+                && (qwen4_effort_alias
+                    || calibration_endpoint_attribute_is_handled(contract, path, request))
         })
         .cloned()
         .collect();
@@ -19226,6 +19229,7 @@ fn calibration_endpoint_attribute_is_handled(
                 | "top_p"
                 | "top_k"
                 | "min_p"
+                | "repeat_penalty"
                 | "frequency_penalty"
                 | "presence_penalty"
                 | "seed"
@@ -19242,6 +19246,11 @@ fn calibration_endpoint_attribute_is_handled(
             | "top_p"
             | "top_k"
             | "min_p"
+            | "repeat_penalty"
+            | "frequency_penalty"
+            | "presence_penalty"
+            | "seed"
+            | "stop"
             | "tools"
             | "tool_choice"
             | "text"
@@ -19277,6 +19286,7 @@ fn calibration_endpoint_attribute_is_handled(
                 | "top_p"
                 | "top_k"
                 | "min_p"
+                | "repeat_penalty"
                 | "seed"
                 | "tools"
                 | "tool_choice"
