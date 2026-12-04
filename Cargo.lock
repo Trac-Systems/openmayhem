@@ -2876,6 +2876,7 @@ dependencies = [
  "blake3",
  "claxon",
  "image",
+ "semver",
  "serde",
  "serde_json",
  "symphonia",

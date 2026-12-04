@@ -13,6 +13,10 @@ mod comfy_workflow_constraints;
 mod comfy_workflow_media;
 mod endpoint_contract;
 mod managed_execution_mode;
+mod catalog_extension;
+pub use catalog_extension::{
+    deferred_catalog_models, project_catalog_models, validate_catalog_extension_placement,
+};
 pub use managed_execution_mode::managed_execution_mode_binding;
 mod parts_catalog;
 pub mod proxy;

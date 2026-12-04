@@ -10379,7 +10379,7 @@ fn catalog_apply_attestation_authority_report(
         catalog_value.get("models") == Some(&models_before),
         "attestation authority apply changed catalog model semantics"
     );
-    serde_json::from_value::<catalog::CatalogDocument>(catalog_value.clone())
+    catalog::document_for_authoring(catalog_value.clone())
         .context("validating catalog document after attestation authority apply")?;
     let output_bytes = serde_json::to_vec_pretty(&catalog_value)?;
     catalog::validate_catalog_attestation_authority_bytes(&output_bytes)?;
@@ -10545,7 +10545,7 @@ fn catalog_apply_native_attestation_authority_report(
         catalog_value.get("models") == Some(&models_before),
         "attestation authority apply changed catalog model semantics"
     );
-    serde_json::from_value::<catalog::CatalogDocument>(catalog_value.clone())
+    catalog::document_for_authoring(catalog_value.clone())
         .context("validating catalog document after native attestation authority apply")?;
     let output_bytes = serde_json::to_vec_pretty(&catalog_value)?;
     catalog::validate_catalog_attestation_authority_bytes(&output_bytes)?;
@@ -11019,8 +11019,7 @@ fn catalog_sign(args: CatalogSignArgs) -> Result<()> {
     Ok(())
 }
 
-fn catalog_models_by_id(path: &Path) -> Result<BTreeMap<String, Value>> {
-    let document = read_json_file(path)?;
+fn catalog_models_by_id(document: &Value, path: &Path) -> Result<BTreeMap<String, Value>> {
     let models = document
         .get("models")
         .and_then(Value::as_array)
@@ -11043,6 +11042,24 @@ fn catalog_models_by_id(path: &Path) -> Result<BTreeMap<String, Value>> {
         );
     }
     Ok(by_id)
+}
+
+fn catalog_model_group_mut<'a>(document: &'a mut Value, model_id: &str) -> Option<&'a mut Value> {
+    let has_model = |group: &Value| {
+        group.get("models").and_then(Value::as_array).is_some_and(|models| {
+            models.iter().any(|model| model.get("model_id").and_then(Value::as_str) == Some(model_id))
+        })
+    };
+    if has_model(document) {
+        return Some(document);
+    }
+    document.get_mut("model_extensions")?.get_mut("versions")?.as_object_mut()?
+        .values_mut().find(|group| has_model(group))
+}
+
+fn catalog_model_mut<'a>(document: &'a mut Value, model_id: &str) -> Option<&'a mut Value> {
+    catalog_model_group_mut(document, model_id)?.get_mut("models")?.as_array_mut()?
+        .iter_mut().find(|model| model.get("model_id").and_then(Value::as_str) == Some(model_id))
 }
 
 fn catalog_artifact_root_owners(document: &Value) -> BTreeMap<String, BTreeSet<String>> {
@@ -11094,8 +11111,14 @@ fn validate_additive_catalog_update(
 ) -> Result<()> {
     let base_document = read_json_file(base_path)?;
     let candidate_document = read_json_file(candidate_path)?;
-    let base = catalog_models_by_id(base_path)?;
-    let candidate = catalog_models_by_id(candidate_path)?;
+    mayhem_proto::validate_catalog_extension_placement(&base_document, &candidate_document)
+        .map_err(anyhow::Error::msg)?;
+    let base_document = mayhem_proto::project_catalog_models(base_document, None)
+        .map_err(anyhow::Error::msg)?;
+    let candidate_document = mayhem_proto::project_catalog_models(candidate_document, None)
+        .map_err(anyhow::Error::msg)?;
+    let base = catalog_models_by_id(&base_document, base_path)?;
+    let candidate = catalog_models_by_id(&candidate_document, candidate_path)?;
     let unknown_allowances = allowed_model_changes
         .iter()
         .filter(|model_id| !base.contains_key(*model_id))
@@ -11308,7 +11331,7 @@ fn validate_catalog_signing_document(catalog_bytes: &[u8]) -> Result<()> {
             "incremental-draft attestation authority output is review-only and cannot be catalog-signed"
         );
     }
-    serde_json::from_value::<catalog::CatalogDocument>(value)
+    catalog::document_for_authoring(value)
         .context("catalog signing input must be a catalog document")?;
     Ok(())
 }
@@ -13578,7 +13601,7 @@ fn catalog_apply_artifact_metadata(args: CatalogApplyArtifactMetadataArgs) -> Re
         .map(|path| absolutize(path.clone()))
         .collect::<Result<Vec<_>>>()?;
     let mut catalog_value = read_json_file(&catalog_path)?;
-    let catalog_doc: catalog::CatalogDocument = serde_json::from_value(catalog_value.clone())
+    let catalog_doc = catalog::document_for_authoring(catalog_value.clone())
         .with_context(|| {
             format!(
                 "parsing catalog {} before applying artifact metadata",
@@ -14161,18 +14184,12 @@ fn apply_artifact_metadata_reports(
     catalog_value: &mut Value,
     report: &CatalogArtifactMetadataApplyReport,
 ) -> Result<usize> {
-    let models = catalog_value
-        .get_mut("models")
-        .and_then(Value::as_array_mut)
-        .context("catalog JSON must contain models array")?;
     let mut applied = 0usize;
     for entry in &report.entries {
         if !entry.ok || !entry.update_needed {
             continue;
         }
-        let model = models
-            .iter_mut()
-            .find(|model| model.get("model_id").and_then(Value::as_str) == Some(&entry.model_id))
+        let model = catalog_model_mut(catalog_value, &entry.model_id)
             .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
         let artifacts = model
             .get_mut("artifacts")
@@ -21995,7 +22012,7 @@ fn catalog_apply_canary_reports(args: CatalogApplyCanaryReportsArgs) -> Result<(
         .map(|path| absolutize(path.clone()))
         .collect::<Result<Vec<_>>>()?;
     let mut catalog_value = read_json_file(&catalog_path)?;
-    let catalog_doc: catalog::CatalogDocument = serde_json::from_value(catalog_value.clone())
+    let catalog_doc = catalog::document_for_authoring(catalog_value.clone())
         .with_context(|| {
             format!(
                 "parsing catalog {} before applying canary reports",
@@ -23862,12 +23879,7 @@ fn apply_canary_report_fingerprints(
             applied += 1;
             continue;
         }
-        let model = catalog_value
-            .get_mut("models")
-            .and_then(Value::as_array_mut)
-            .context("catalog JSON must contain models array")?
-            .iter_mut()
-            .find(|model| model.get("model_id").and_then(Value::as_str) == Some(&entry.model_id))
+        let model = catalog_model_mut(catalog_value, &entry.model_id)
             .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
         let canary = model
             .get_mut("canary")
@@ -24060,11 +24072,13 @@ fn apply_execution_mode_canary_report(
         .as_ref()
         .context("execution mode report has no mode binding")?;
     let root = &entry.expected_artifact_binding.artifact_root;
+    let group = catalog_model_group_mut(catalog_value, &entry.model_id)
+        .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
     let map_names = ["vllm_execution_modes", "managed_execution_modes"];
     let owners = map_names
         .into_iter()
         .filter(|name| {
-            catalog_value
+            group
                 .get(name)
                 .and_then(|modes| modes.get(root))
                 .and_then(|modes| modes.get(&binding.mode_id))
@@ -24075,7 +24089,7 @@ fn apply_execution_mode_canary_report(
         owners.len() == 1,
         "execution mode must have exactly one catalog owner"
     );
-    let mode = catalog_value
+    let mode = group
         .get_mut(owners[0])
         .and_then(Value::as_object_mut)
         .and_then(|modes| modes.get_mut(root))
@@ -35473,7 +35487,7 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         .unwrap_or_else(|| repo_path("catalog/canaries"))?;
     let canaries_dir = absolutize(canaries_dir)?;
 
-    let report = catalog::verify(catalog::VerifyOptions {
+    let report = catalog::verify_for_publication(catalog::VerifyOptions {
         catalog_path: catalog_path.clone(),
         signature_path: signature_path.clone(),
         keys_dir,
@@ -35486,7 +35500,7 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         bail!("catalog verification failed; refusing to publish catalog anchor");
     }
 
-    let catalog_doc = catalog::load_document(&catalog_path)?;
+    let catalog_doc = catalog::document_for_authoring(read_json_file(&catalog_path)?)?;
     let signature = read_json_file(&signature_path)
         .with_context(|| format!("reading {}", signature_path.display()))?;
     let key_id = required_json_string_for(&signature, "key_id", "catalog signature")?;
@@ -75113,6 +75127,12 @@ fn filter_gateway_models_by_app_version(
     let mut allowed = Vec::new();
     let mut blocked = Vec::new();
     for mut model in models {
+        if let Some(version) = catalog_doc.deferred_model_versions.get(&model.id) {
+            if let Some(gate) = model_app_version_gate(&model.id, Some(version))? {
+                blocked.push(gate);
+                continue;
+            }
+        }
         if let Some(catalog_model) = catalog_models.get(model.id.as_str()).copied() {
             model.mayhem.family = catalog_model.family.clone();
             model.mayhem.adapter = gateway_shape_adapter(&catalog_model.adapter);
@@ -139428,6 +139448,41 @@ State initialization...
     }
 
     #[test]
+    fn catalog_extension_signing_guard_rejects_existing_row_and_profile_mutations() {
+        let temp = test_temp_dir("mayhem-catalog-extension-signing");
+        let base_path = temp.join("base.json");
+        let candidate_path = temp.join("candidate.json");
+        let root = "22".repeat(32);
+        let base = json!({"models": [{"model_id":"test/keep","artifacts":{"nvfp4":{"artifact_root":"11".repeat(32)}}}]});
+        write_json_file(&base_path, &base).unwrap();
+        let mut additive = base.clone();
+        additive["model_extensions"] = json!({"schema_version":1,"versions":{"0.2.317":{
+            "models":[{"model_id":"test/new","min_app_version":"0.2.317","artifacts":{"nvfp4":{"artifact_root":root}}}],
+            "generation_execution_profiles": {(root.clone()): {"proof":"new"}}
+        }}});
+        write_json_file(&candidate_path, &additive).unwrap();
+        validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false).unwrap();
+
+        write_json_file(&base_path, &additive).unwrap();
+        let mut candidate = additive.clone();
+        candidate["model_extensions"]["versions"]["0.2.317"]["generation_execution_profiles"][&root]["proof"] = json!("drift");
+        write_json_file(&candidate_path, &candidate).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("unapproved generation execution profile changes"));
+
+        let mut candidate = additive.clone();
+        candidate["model_extensions"]["versions"]["0.2.317"]["models"][0]["artifacts"]["nvfp4"]["revision"] = json!("drift");
+        write_json_file(&candidate_path, &candidate).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("unapproved changes to existing model"));
+
+        write_json_file(&candidate_path, &base).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("refuses to remove existing model"));
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
     fn catalog_signing_guard_binds_vllm_profiles_to_model_review() {
         let temp = test_temp_dir("mayhem-catalog-vllm-profile-signing");
         let base_path = temp.join("base.json");
@@ -143209,6 +143264,7 @@ State initialization...
             vllm_execution_profiles: BTreeMap::new(),
             vllm_execution_modes: BTreeMap::new(),
             managed_execution_modes: BTreeMap::new(),
+            deferred_model_versions: BTreeMap::new(),
             models: vec![catalog::CatalogModel {
                 model_id: "test/model@4bit".to_owned(),
                 model_class: DEFAULT_MODEL_CLASS.to_owned(),

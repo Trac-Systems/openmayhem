@@ -125,6 +125,8 @@ pub(crate) struct CatalogDocument {
     #[serde(default)]
     pub(crate) managed_execution_modes: BTreeMap<String, BTreeMap<String, CatalogExecutionMode>>,
     pub(crate) models: Vec<CatalogModel>,
+    #[serde(skip)]
+    pub(crate) deferred_model_versions: BTreeMap<String, String>,
 }
 
 impl CatalogDocument {
@@ -869,6 +871,18 @@ fn default_canary_verification_method() -> String {
 }
 
 pub fn verify(options: VerifyOptions) -> Result<CatalogVerifyReport> {
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    verify_with_version(options, Some(&version))
+}
+
+pub(crate) fn verify_for_publication(options: VerifyOptions) -> Result<CatalogVerifyReport> {
+    verify_with_version(options, None)
+}
+
+fn verify_with_version(
+    options: VerifyOptions,
+    version: Option<&semver::Version>,
+) -> Result<CatalogVerifyReport> {
     let mut errors = Vec::new();
     let catalog_bytes = fs::read(&options.catalog_path)
         .with_context(|| format!("reading {}", options.catalog_path.display()))?;
@@ -885,7 +899,7 @@ pub fn verify(options: VerifyOptions) -> Result<CatalogVerifyReport> {
         }
     }
 
-    let catalog: CatalogDocument = match serde_json::from_slice(&catalog_bytes)
+    let catalog = match decode_document(&catalog_bytes, version)
         .with_context(|| format!("parsing {}", options.catalog_path.display()))
     {
         Ok(catalog) => catalog,
@@ -1003,7 +1017,7 @@ pub(crate) fn verify_signed_catalog_base(
         }
     }
 
-    let catalog: CatalogDocument = serde_json::from_slice(&catalog_bytes)
+    let catalog = decode_document(&catalog_bytes, None)
         .with_context(|| format!("parsing signed base catalog {}", catalog_path.display()))?;
     let mut model_ids = BTreeSet::new();
     validate_catalog(&catalog, &mut errors);
@@ -1027,7 +1041,28 @@ pub(crate) fn verify_signed_catalog_base(
 
 pub(crate) fn load_document(path: &Path) -> Result<CatalogDocument> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    decode_document(&bytes, Some(&version)).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn decode_document(bytes: &[u8], version: Option<&semver::Version>) -> Result<CatalogDocument> {
+    let legacy = serde_json::from_slice(bytes)?;
+    let raw: Value = serde_json::from_slice(bytes)?;
+    if raw.get("model_extensions").is_none() {
+        return Ok(legacy);
+    }
+    let deferred_model_versions = version
+        .map(|version| mayhem_proto::deferred_catalog_models(&raw, version))
+        .transpose().map_err(anyhow::Error::msg)?.unwrap_or_default();
+    let visible = mayhem_proto::project_catalog_models(raw, version).map_err(anyhow::Error::msg)?;
+    let mut document: CatalogDocument = serde_json::from_value(visible)?;
+    document.deferred_model_versions = deferred_model_versions;
+    Ok(document)
+}
+
+pub(crate) fn document_for_authoring(raw: Value) -> Result<CatalogDocument> {
+    let all_models = mayhem_proto::project_catalog_models(raw, None).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::from_value(all_models)?)
 }
 
 fn failed_report(
@@ -6775,6 +6810,43 @@ mod tests {
         let bytes = fs::read(&path)
             .unwrap_or_else(|err| panic!("reading repository catalog {}: {err}", path.display()));
         serde_json::from_slice(&bytes).expect("repository catalog must parse")
+    }
+
+    #[test]
+    fn catalog_extension_signature_covers_wire_bytes_while_reader_views_differ() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/models.json");
+        let mut wire: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let legacy_count = wire["models"].as_array().unwrap().len();
+        let mut next_model = wire["models"][0].clone();
+        next_model["model_id"] = serde_json::json!("fixture/next");
+        next_model["min_app_version"] = serde_json::json!("0.2.317");
+        for (index, artifact) in next_model["artifacts"].as_object_mut().unwrap().values_mut().enumerate() {
+            artifact["artifact_root"] = serde_json::json!(format!("{index:064x}"));
+        }
+        wire["model_extensions"] = serde_json::json!({"schema_version":1,
+            "versions":{"0.2.317":{"models":[next_model]}}});
+        let raw = serde_json::to_vec_pretty(&wire).unwrap();
+        let fixture_key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+        let signature = CatalogSignature {
+            schema_version: 1,
+            alg: "ed25519".to_owned(),
+            signed_path: "catalog/models.json".to_owned(),
+            key_id: "fixture".to_owned(),
+            public_key: hex_string(&fixture_key.verifying_key().to_bytes()),
+            blake3: blake3::hash(&raw).to_hex().to_string(),
+            sig: hex_string(&fixture_key.sign(&raw).to_bytes()),
+        };
+        verify_signature_bytes(&raw, &signature).unwrap();
+        for version in [semver::Version::new(0, 2, 315), semver::Version::new(0, 2, 316)] {
+            let view = decode_document(&raw, Some(&version)).unwrap();
+            assert_eq!(view.models.len(), legacy_count);
+            assert_eq!(view.deferred_model_versions["fixture/next"], "0.2.317");
+        }
+        let view = decode_document(&raw, Some(&semver::Version::new(0, 2, 317))).unwrap();
+        assert_eq!(view.models.len(), legacy_count + 1);
+        assert!(view.deferred_model_versions.is_empty());
+        let projected = mayhem_proto::project_catalog_models(wire, None).unwrap();
+        assert!(verify_signature_bytes(&serde_json::to_vec_pretty(&projected).unwrap(), &signature).is_err());
     }
 
     #[test]

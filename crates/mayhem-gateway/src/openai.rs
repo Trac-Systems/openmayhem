@@ -5158,7 +5158,7 @@ impl GatewayState {
     }
 
     pub fn from_catalog_json(catalog: &str) -> Result<Self, serde_json::Error> {
-        let root: Value = serde_json::from_str(catalog)?;
+        let root = visible_native_catalog(catalog)?;
         let created = 1_782_950_400;
         let models = root
             .get("models")
@@ -5183,7 +5183,7 @@ impl GatewayState {
     pub fn canary_registry_from_catalog_json(
         catalog: &str,
     ) -> Result<GatewayCanaryRegistry, serde_json::Error> {
-        let root: Value = serde_json::from_str(catalog)?;
+        let root = visible_native_catalog(catalog)?;
         Ok(canary_registry_from_catalog_root(
             &root,
             &embedded_canary_sets(),
@@ -5194,7 +5194,7 @@ impl GatewayState {
         catalog: &str,
         canary_json_by_set: &BTreeMap<String, String>,
     ) -> Result<GatewayCanaryRegistry, String> {
-        let root: Value = serde_json::from_str(catalog).map_err(|err| err.to_string())?;
+        let root = visible_native_catalog(catalog).map_err(|err| err.to_string())?;
         let mut canary_sets = embedded_canary_sets();
         for (set_id, raw) in canary_json_by_set {
             let doc: CanarySetDocument =
@@ -5214,7 +5214,7 @@ impl GatewayState {
         catalog: &str,
         canary_json_by_set: &BTreeMap<String, String>,
     ) -> Result<GatewayExecutionModeRegistry, String> {
-        let root: Value = serde_json::from_str(catalog).map_err(|err| err.to_string())?;
+        let root = visible_native_catalog(catalog).map_err(|err| err.to_string())?;
         let mut canary_sets = BTreeMap::new();
         for (set_id, raw) in canary_json_by_set {
             let doc: CanarySetDocument =
@@ -15049,6 +15049,13 @@ struct ExpectedProviderReceipt<'a> {
     usage: ReceiptUsage,
     au_owed_cum: MoneyAu,
     prompt_hash: String,
+}
+
+fn visible_native_catalog(raw: &str) -> Result<Value, serde_json::Error> {
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .expect("Cargo package version is semantic");
+    mayhem_proto::project_catalog_models(serde_json::from_str(raw)?, Some(&version))
+        .map_err(<serde_json::Error as serde::de::Error>::custom)
 }
 
 fn canary_registry_from_catalog_root(

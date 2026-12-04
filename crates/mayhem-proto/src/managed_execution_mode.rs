@@ -240,4 +240,22 @@ mod tests {
             assert!(managed_execution_mode_binding(&"ab".repeat(32), "arm", &mode).is_err());
         }
     }
+
+    #[test]
+    fn versioned_catalog_retains_the_exact_managed_mode_policy_hash() {
+        let root = "ab".repeat(32);
+        let mode = fixture();
+        let expected = managed_execution_mode_binding(&root, "arm", &mode).unwrap();
+        let raw = json!({
+            "models": [],
+            "model_extensions": {"schema_version":1,"versions":{"0.2.317":{
+                "models":[{"model_id":"test/qwen","min_app_version":"0.2.317",
+                           "artifacts":{"nvfp4":{"artifact_root":root}}}],
+                "managed_execution_modes": {(root.clone()): {"arm":mode}}
+            }}}
+        });
+        let projection = crate::project_catalog_models(raw, Some(&semver::Version::new(0, 2, 317))).unwrap();
+        let projected_mode = &projection["managed_execution_modes"][&root]["arm"];
+        assert_eq!(managed_execution_mode_binding(&root, "arm", projected_mode).unwrap(), expected);
+    }
 }
