@@ -4,6 +4,7 @@
 import argparse
 import base64
 import hashlib
+import secrets
 import ipaddress
 import json
 from pathlib import Path
@@ -99,7 +100,15 @@ class Probes:
                     for line in response:
                         if line.startswith(b"data:"):
                             data = line[5:].strip()
-                            entry["events"].append("[DONE]" if data == b"[DONE]" else json.loads(data))
+                            event = "[DONE]" if data == b"[DONE]" else json.loads(data)
+                            entry["events"].append(event)
+                            if isinstance(event, dict):
+                                deltas = (choice.get("delta") or {} for choice in event.get("choices", []))
+                                if any(delta.get("content") or delta.get("reasoning") or delta.get("reasoning_content")
+                                       or delta.get("tool_calls") for delta in deltas):
+                                    elapsed = time.monotonic() - start
+                                    entry.setdefault("first_output_seconds", elapsed)
+                                    entry["last_output_seconds"] = elapsed
                     return entry["events"]
                 entry["response"] = json.load(response)
                 return entry["response"]
@@ -325,9 +334,10 @@ def media_and_cache(probe, suites):
         def cache():
             prompt = "".join(f"Record {i:04d} consists of unrelated placeholder text.\n" for i in range(240))
             cached = []
+            run_id = secrets.token_hex(16)
             for suffix, salt in (("one", "a"), ("two", "a"), ("three", "b")):
-                result = probe.chat(prompt + f"Reply only OK. Request {suffix}.", temperature=0, max_tokens=8,
-                                    cache_salt=hashlib.sha256(f"qwen4-probe-{salt}".encode()).hexdigest())
+                result = probe.chat(prompt + f"Reply only OK. Request {suffix}.", temperature=0, max_tokens=8, stream=True,
+                                    cache_salt=hashlib.sha256(f"{run_id}-{salt}".encode()).hexdigest())
                 text_is(result, "OK")
                 cached.append((result["usage"].get("prompt_tokens_details") or {}).get("cached_tokens", 0))
             need(cached[0] == 0 and cached[1] > 0 and cached[2] == 0, f"unexpected cold/warm/salt counters {cached}")
