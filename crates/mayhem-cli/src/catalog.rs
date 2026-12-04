@@ -3873,14 +3873,72 @@ fn validate_model_specialities(model: &CatalogModel, errors: &mut Vec<String>) {
                 .iter()
                 .find(|level| level.name == descriptor.default_level)
                 .map(|level| &level.native_value);
+            let native_qwen4_control = model.adapter.chat_template_id
+                == mayhem_proto::CHAT_TEMPLATE_QWEN4
+                && mapping.selector == EndpointSpecialitySelector::Exact
+                && mapping.target == EndpointSpecialityTarget::ChatTemplateKwarg
+                && mapping.request_path == *name
+                && mapping.native_path == *name
+                && matches!(name.as_str(), "reasoning_effort" | "preserve_thinking");
+            let defer_to_descriptor = native_qwen4_control
+                && !contract
+                    .required_request_attributes
+                    .contains(&mapping.request_path);
+            let has_alternate_effort = native_qwen4_control
+                && name == "reasoning_effort"
+                && ["enable_thinking", "reasoning.effort"].iter().any(|path| {
+                    contract
+                        .request_attributes
+                        .iter()
+                        .any(|attribute| attribute == path)
+                });
+            let reasoning_object_sets_effort = contract
+                .request_attribute_specs
+                .get("reasoning")
+                .and_then(|spec| spec.default.as_ref())
+                .is_some_and(|default| default.get("effort").is_some());
+            if has_alternate_effort
+                && (reasoning_object_sets_effort
+                    || ["reasoning_effort", "enable_thinking", "reasoning.effort"]
+                        .iter()
+                        .any(|path| {
+                            contract
+                                .required_request_attributes
+                                .iter()
+                                .any(|attribute| attribute == path)
+                                || contract
+                                    .request_attribute_specs
+                                    .get(*path)
+                                    .is_some_and(|spec| spec.default.is_some())
+                        }))
+            {
+                errors.push(format!(
+                    "{} endpoint family {} must keep native Qwen4 effort controls optional without request defaults when alternate controls are declared",
+                    model.model_id, contract.family
+                ));
+            }
+            // An absent request default lets the Qwen4 encoder normalize explicitly
+            // supplied controls before the signed descriptor resolves omission.
+            let request_default_matches = |expected: Option<&Value>| {
+                (defer_to_descriptor && spec.default.is_none()) || spec.default.as_ref() == expected
+            };
+            let complete_boolean_domain = defer_to_descriptor
+                && name == "preserve_thinking"
+                && descriptor.mechanism == "boolean"
+                && spec.value_types == [EndpointValueType::Boolean]
+                && spec.enum_values.is_empty()
+                && expected_native_values.len() == 2
+                && expected_native_values.contains(&Value::Bool(false))
+                && expected_native_values.contains(&Value::Bool(true));
             let level_name_contract = spec.value_types == [EndpointValueType::String]
                 && spec.enum_values == expected_levels
-                && spec.default.as_ref() == Some(&Value::String(descriptor.default_level.clone()))
+                && request_default_matches(Some(&Value::String(descriptor.default_level.clone())))
                 && expected_levels
                     .iter()
                     .all(|level| spec.calibration_values.contains(level));
-            let native_value_contract = spec.enum_values == expected_native_values
-                && spec.default.as_ref() == default_native_value
+            let native_value_contract = (spec.enum_values == expected_native_values
+                || complete_boolean_domain)
+                && request_default_matches(default_native_value)
                 && expected_native_values
                     .iter()
                     .all(|value| spec.calibration_values.contains(value));
@@ -4234,6 +4292,55 @@ fn validate_speciality_calibrations(
     }
 }
 
+fn endpoint_template_for_model(
+    model: &CatalogModel,
+    family: &str,
+) -> Option<EndpointFamilyContract> {
+    let mut template = endpoint_contract_template(family)?;
+    if model.adapter.chat_template_id != mayhem_proto::CHAT_TEMPLATE_QWEN4 {
+        return Some(template);
+    }
+    let paths: &[&str] = match family {
+        mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS => &["enable_thinking"],
+        mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => {
+            &["repeat_penalty"]
+        }
+        mayhem_proto::ENDPOINT_OPENAI_RESPONSES => &[
+            "enable_thinking",
+            "reasoning.effort",
+            "repeat_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "stop",
+        ],
+        _ => return Some(template),
+    };
+    let chat = endpoint_contract_template(mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS)
+        .expect("OpenAI Chat template is defined");
+    for path in paths {
+        let spec = match *path {
+            "enable_thinking" => {
+                mayhem_proto::EndpointAttributeSpec::new(EndpointValueType::Boolean)
+            }
+            "reasoning.effort" => {
+                let mut spec = mayhem_proto::EndpointAttributeSpec::new(EndpointValueType::String);
+                spec.enum_values = ["off", "low", "high", "xhigh"]
+                    .into_iter()
+                    .map(Value::from)
+                    .collect();
+                spec
+            }
+            path => chat.request_attribute_specs[path].clone(),
+        };
+        template.request_attributes.push((*path).to_owned());
+        template
+            .request_attribute_specs
+            .insert((*path).to_owned(), spec);
+    }
+    Some(template)
+}
+
 fn validate_endpoint_families(model: &CatalogModel, errors: &mut Vec<String>) {
     let contracts = &model.adapter.endpoint_families;
     if contracts.is_empty() || contracts.len() > 12 {
@@ -4254,7 +4361,7 @@ fn validate_endpoint_families(model: &CatalogModel, errors: &mut Vec<String>) {
                 "{} endpoint family {} is not compatible with model_class {} and modalities {:?}",
                 model.model_id, contract.family, model.model_class, model.adapter.modality_set
             ));
-        } else if let Some(template) = endpoint_contract_template(&contract.family) {
+        } else if let Some(template) = endpoint_template_for_model(model, &contract.family) {
             let speciality_paths = contract
                 .speciality_mappings
                 .values()
@@ -4548,7 +4655,7 @@ fn validate_endpoint_attribute_specs(
     contract: &EndpointFamilyContract,
     errors: &mut Vec<String>,
 ) {
-    let Some(template) = endpoint_contract_template(&contract.family) else {
+    let Some(template) = endpoint_template_for_model(model, &contract.family) else {
         return;
     };
     let request_names = contract
@@ -9592,6 +9699,182 @@ mod tests {
                 .any(|error| error.contains("unsupported engine laya")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn qwen4_signer_preserves_the_native_effort_omission_in_the_reviewed_contract() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let mut model = verification_test_model(
+            QWEN4_GB10_MODEL_ID,
+            DEFAULT_MODEL_CLASS,
+            "openai-compatible",
+            serde_json::from_value(surface["canary"].clone()).unwrap(),
+        );
+        model.adapter = serde_json::from_value(surface["adapter"].clone()).unwrap();
+        model.caps = serde_json::from_value(surface["caps"].clone()).unwrap();
+        model.speciality_assessment =
+            serde_json::from_value(surface["speciality_assessment"].clone()).unwrap();
+        // The builder adds an operator output budget after loading the surface.
+        for descriptor in &mut model.adapter.specialities {
+            if descriptor.name == "reasoning_effort" {
+                for level in &mut descriptor.levels {
+                    level.default_max_output_tokens = Some(4096);
+                }
+            }
+        }
+        // This test checks request-contract validation independent of proof availability.
+        model.artifacts.clear();
+        let check = |model: &CatalogModel| {
+            let mut errors = Vec::new();
+            validate_model_specialities(model, &mut errors);
+            errors
+        };
+        assert!(check(&model).is_empty(), "{:?}", check(&model));
+        let endpoint_errors = |model: &CatalogModel| {
+            let mut errors = Vec::new();
+            validate_endpoint_families(model, &mut errors);
+            errors
+        };
+        assert!(
+            endpoint_errors(&model).is_empty(),
+            "{:?}",
+            endpoint_errors(&model)
+        );
+
+        let responses = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .position(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_RESPONSES)
+            .unwrap();
+        let endpoint = &model.adapter.endpoint_families[responses];
+        let mut widened = model.clone();
+        widened.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("repeat_penalty")
+            .unwrap()
+            .maximum = Some(11.0);
+        assert!(endpoint_errors(&widened)
+            .iter()
+            .any(|error| error.contains("repeat_penalty widens the task-standard maximum")));
+        for (fields, expected) in [
+            (serde_json::json!({}), Ok(None)),
+            (
+                serde_json::json!({"enable_thinking":false}),
+                Ok(Some("off")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high"}),
+                Ok(Some("high")),
+            ),
+            (
+                serde_json::json!({"reasoning":{"effort":"low"}}),
+                Ok(Some("low")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"off","enable_thinking":false}),
+                Ok(Some("off")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high","enable_thinking":false}),
+                Err("enable_thinking conflicts with reasoning_effort"),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high","reasoning":{"effort":"low"}}),
+                Err("reasoning_effort conflicts with reasoning.effort"),
+            ),
+        ] {
+            let mut raw = serde_json::json!({"model":QWEN4_GB10_MODEL_ID,"input":"Fixture"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let request =
+                mayhem_proto::materialize_endpoint_request_defaults(endpoint, &raw).unwrap();
+            let effort = mayhem_proto::qwen4_reasoning_effort(
+                request.get("reasoning_effort").and_then(Value::as_str),
+                request.pointer("/reasoning/effort").and_then(Value::as_str),
+                request.get("enable_thinking").and_then(Value::as_bool),
+            );
+            assert_eq!(effort, expected, "{raw}");
+        }
+
+        for (path, default) in [
+            ("reasoning_effort", serde_json::json!("high")),
+            ("reasoning.effort", serde_json::json!("high")),
+            ("enable_thinking", Value::Bool(true)),
+            ("reasoning", serde_json::json!({"effort":"high"})),
+        ] {
+            let mut invalid = model.clone();
+            invalid.adapter.endpoint_families[responses]
+                .request_attribute_specs
+                .get_mut(path)
+                .unwrap()
+                .default = Some(default);
+            assert!(
+                check(&invalid)
+                    .iter()
+                    .any(|error| error.contains("optional without request defaults")),
+                "{path}"
+            );
+        }
+        let mut required = model.clone();
+        required.adapter.endpoint_families[responses]
+            .required_request_attributes
+            .push("reasoning_effort".to_owned());
+        assert!(check(&required)
+            .iter()
+            .any(|error| error.contains("optional without request defaults")));
+
+        let mut explicit = model.clone();
+        let completions = explicit
+            .adapter
+            .endpoint_families
+            .iter_mut()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS)
+            .unwrap();
+        completions
+            .request_attribute_specs
+            .get_mut("reasoning_effort")
+            .unwrap()
+            .default = Some(serde_json::json!("high"));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = Some(Value::Bool(true));
+        assert!(check(&explicit).is_empty(), "{:?}", check(&explicit));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = Some(Value::Bool(false));
+        assert!(check(&explicit)
+            .iter()
+            .any(|error| error.contains("speciality preserve_thinking request spec")));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = None;
+        preserve
+            .calibration_values
+            .retain(|value| *value != Value::Bool(false));
+        assert!(check(&explicit)
+            .iter()
+            .any(|error| error.contains("speciality preserve_thinking request spec")));
+
+        model.adapter.chat_template_id = "qwen3.5-instruct".to_owned();
+        assert!(endpoint_errors(&model).iter().any(|error| error
+            .contains("openai_responses declares unknown request attribute enable_thinking")));
+        let existing_errors = check(&model);
+        for field in ["reasoning_effort", "preserve_thinking"] {
+            assert!(existing_errors
+                .iter()
+                .any(|error| error.contains(&format!("speciality {field} request spec"))));
+        }
     }
 
     #[test]
