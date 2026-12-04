@@ -501,6 +501,14 @@ weights. A green local start is not sufficient proof for a new provider;
 verify its selected rails and payout bindings, route visibility, paid request,
 usage, and final receipt.
 
+## Qwen4 35B-A3B Uncensored NVFP4
+
+Core v0.2.317 supports the native model `KitaniAI/Qwen4-35B-A3B-Uncensored`. The retail API uses `kitaniai/qwen4-35b-a3b-uncensored`. The GB10 recipe serves **one concurrent request with a 262,144-token context**, shared between input and output. The checkpoint's positional limit is larger. Overlapping requests changed greedy output on this runtime, so the signed recipe uses a single slot.
+
+The model accepts text, images and inline H.264 MP4 video, produces text, and supports streaming, tool calls and prefix caching. Its thinking levels are `off`, `low`, `high` (default) and `xhigh`. Explicit output-token limits start at one. See the [request controls, artifact and calibration procedure](catalog/drafts/qwen4-35b-a3b-uncensored/README.md).
+
+In a single-session full-context test on GB10, 262,008 input tokens plus 128 generated tokens completed at 32.3 generation tokens/s. A separate 11,729-token test reached its first token in 2.32 seconds cold and 0.34 seconds with a warm prefix. Prompt contents, media and cache residency affect these timings.
+
 ## Qwen 3.6 35B-A3B uncensored
 
 **Selector and source**

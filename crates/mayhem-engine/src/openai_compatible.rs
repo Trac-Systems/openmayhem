@@ -152,6 +152,13 @@ pub enum OpenAiCompatibleLifecycle {
 }
 
 impl OpenAiCompatibleRuntimeBinding {
+    pub fn allows_verified_attach(&self) -> bool {
+        // The vLLM version endpoint attests a build string only. For this
+        // engine Core must also own the container launched from the signed recipe.
+        self.lifecycle == OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach
+            && self.implementation != "vllm"
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != 1 {
             return Err(invalid("runtime binding schema_version must be 1"));
@@ -205,10 +212,23 @@ impl OpenAiCompatibleRuntimeBinding {
                 "runtime binding served_model must be a non-empty printable value of at most 256 bytes",
             ));
         }
-        if self.native_context == 0 || self.served_context < self.native_context {
-            return Err(invalid(
-                "runtime binding contexts must be positive and served_context must cover native_context",
-            ));
+        if self.implementation == "vllm"
+            && self
+                .server_info_checks
+                .get("/version")
+                .and_then(Value::as_str)
+                != Some(self.implementation_version.as_str())
+        {
+            return Err(invalid("vLLM requires a signed build version check"));
+        }
+        if self.implementation == "vllm" {
+            if self.served_context == 0 || self.served_context > self.native_context {
+                return Err(invalid(
+                    "vLLM served context must be positive and within the checkpoint native context",
+                ));
+            }
+        } else if self.native_context == 0 || self.served_context < self.native_context {
+            return Err(invalid("runtime binding contexts must be positive and served_context must cover native_context"));
         }
         if !(1..=64).contains(&self.max_concurrent) {
             return Err(invalid(
@@ -506,10 +526,15 @@ impl EngineBackend for OpenAiCompatibleBackend {
 
     fn load(&mut self, config: LoadConfig) -> Result<LoadedModelInfo> {
         self.config.runtime.validate()?;
-        if config.ctx_size == 0 || config.ctx_size > self.config.runtime.native_context {
+        let limit = self
+            .config
+            .runtime
+            .native_context
+            .min(self.config.runtime.served_context);
+        if config.ctx_size == 0 || config.ctx_size > limit {
             return Err(invalid(format!(
-                "requested ctx_size {} exceeds signed native context {}",
-                config.ctx_size, self.config.runtime.native_context
+                "requested ctx_size {} exceeds signed context limit {}",
+                config.ctx_size, limit
             )));
         }
         verify_artifact(&config.artifact)?;
@@ -544,6 +569,17 @@ impl EngineBackend for OpenAiCompatibleBackend {
                     }
                 }
                 Err(error) => return Err(error),
+            }
+        }
+        if loaded.runtime.implementation == "vllm" {
+            if let Some(expected) = loaded.runtime.server_info_checks.get("/kv_cache_dtype") {
+                let metrics = read_identity_metrics(&loaded)?;
+                let dtype = vllm_cache_dtype(&metrics)?;
+                if Some(dtype.as_str()) != expected.as_str() {
+                    return Err(invalid(
+                        "initialized vLLM KV cache differs from signed dtype",
+                    ));
+                }
             }
         }
         let proven_capabilities = preflight_capabilities(&loaded)?;
@@ -691,6 +727,10 @@ impl EngineBackend for OpenAiCompatibleBackend {
         tokenize(self.loaded()?, text)
     }
 
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        tokenize_generation_request(self.loaded()?, request)
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -723,6 +763,10 @@ impl ConcurrentGenerationBackend for OpenAiCompatibleConcurrent {
         Ok(tokenization)
     }
 
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        tokenize_generation_request(Arc::clone(&self.loaded), request)
+    }
+
     fn generate(
         &self,
         request: GenerateRequest,
@@ -735,22 +779,92 @@ impl ConcurrentGenerationBackend for OpenAiCompatibleConcurrent {
 
 fn verify_live_identity(loaded: &LoadedBackend) -> std::result::Result<(), IdentityProbeError> {
     verify_models_identity(loaded)?;
-    let server_info = get_identity_json(loaded, "server_info")?;
+    // vLLM exposes its build through a read-only public endpoint. Its development
+    // endpoints also permit mutations and must remain disabled in production.
+    let identity_path = if loaded.runtime.implementation == "vllm" {
+        "version"
+    } else {
+        "server_info"
+    };
+    let server_info = get_identity_json(loaded, identity_path)?;
     for (pointer, expected) in &loaded.runtime.server_info_checks {
+        // A managed container's initialized cache cannot change while it runs.
+        // Check the cache gauge on admission, not on each heartbeat.
+        if identity_path == "version" && pointer == "/kv_cache_dtype" {
+            continue;
+        }
         let actual = server_info
             .pointer(pointer)
             .ok_or_else(|| IdentityProbeError::Mismatch {
-                endpoint: "server_info",
+                endpoint: identity_path,
                 reason: format!("omitted signed identity field {pointer}"),
             })?;
         if actual != expected {
             return Err(IdentityProbeError::Mismatch {
-                endpoint: "server_info",
+                endpoint: identity_path,
                 reason: format!("identity mismatch at {pointer}"),
             });
         }
     }
     Ok(())
+}
+
+// Only called for identity verification, never on a generated token.
+fn read_identity_metrics(loaded: &LoadedBackend) -> Result<String> {
+    let client = loaded.client.clone();
+    let url = endpoint_url(&loaded.base_url, "metrics")?;
+    run_async(move || async move {
+        let mut response = client
+            .get(url)
+            .timeout(IDENTITY_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(map_http_error)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(map_http_error)? {
+            if body.len() + chunk.len() > 8 * 1024 * 1024 {
+                return Err(backend_error("engine identity metrics exceed 8 MiB"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body).map_err(|_| backend_error("engine identity metrics are not UTF-8"))
+    })
+}
+
+fn vllm_cache_dtype(metrics: &str) -> Result<String> {
+    let invalid = || backend_error("invalid vLLM cache configuration gauge");
+    let mut dtype = None;
+    for sample in metrics
+        .lines()
+        .filter_map(|line| line.strip_prefix("vllm:cache_config_info{"))
+    {
+        let (mut labels, value) = sample.rsplit_once('}').ok_or_else(invalid)?;
+        if value.trim().parse::<f64>().ok() != Some(1.0) {
+            return Err(invalid());
+        }
+        let mut current = None;
+        while !labels.is_empty() {
+            let (key, remainder) = labels.split_once('=').ok_or_else(invalid)?;
+            let mut reader = serde_json::Deserializer::from_str(remainder).into_iter::<String>();
+            let value = reader.next().and_then(|v| v.ok()).ok_or_else(invalid)?;
+            if key == "cache_dtype" && current.replace(value).is_some() {
+                return Err(invalid());
+            }
+            let rest = &remainder[reader.byte_offset()..];
+            labels = if rest.is_empty() {
+                rest
+            } else {
+                rest.strip_prefix(',').ok_or_else(invalid)?
+            };
+        }
+        let current = current.ok_or_else(invalid)?;
+        if dtype.as_ref().is_some_and(|existing| existing != &current) {
+            return Err(backend_error("engines report conflicting KV cache types"));
+        }
+        dtype = Some(current);
+    }
+    dtype.ok_or_else(|| backend_error("missing vLLM cache configuration gauge"))
 }
 
 fn verify_models_identity(loaded: &LoadedBackend) -> std::result::Result<(), IdentityProbeError> {
@@ -1191,6 +1305,10 @@ fn generate(
     request.validate_sampling()?;
     cancellation.check()?;
     let _permit = loaded.gate.acquire(cancellation)?;
+    let mut request = request;
+    if loaded.runtime.implementation == "vllm" {
+        normalize_vllm_reasoning_history(&mut request.messages)?;
+    }
     let body = chat_request_body(&loaded.runtime.served_model, request)?;
     let non_reasoning_kwargs = loaded
         .runtime
@@ -1324,6 +1442,10 @@ async fn stream_completion(
             .get("chat_template_kwargs")
             .and_then(|kwargs| kwargs.get("enable_thinking"))
             != Some(&Value::Bool(false))
+        && body.get("reasoning_effort").is_none()
+        && body
+            .pointer("/chat_template_kwargs/reasoning_effort")
+            .is_none()
         && body.get("tool_choice") != Some(&Value::String("none".to_owned()))
         && body.get("response_format").is_none()
     {
@@ -1621,26 +1743,32 @@ impl StreamCollector {
             };
             // Observe native output before buffering tools or adding synthetic tags.
             // Roles, usage-only events and keepalives do not start the decode clock.
-            let has_output = ["content", "reasoning_content"].iter().any(|key| {
+            let reasoning = ["reasoning_content", "reasoning"].iter().find_map(|key| {
                 delta
                     .get(*key)
                     .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+            });
+            let has_output = reasoning.is_some()
+                || delta
+                    .get("content")
+                    .and_then(Value::as_str)
                     .is_some_and(|text| !text.is_empty())
-            }) || delta
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .is_some_and(|calls| {
-                    calls.iter().any(|call| {
-                        call.get("function").is_some_and(|function| {
-                            ["name", "arguments"].iter().any(|key| {
-                                function
-                                    .get(*key)
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|text| !text.is_empty())
+                || delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|calls| {
+                        calls.iter().any(|call| {
+                            call.get("function").is_some_and(|function| {
+                                ["name", "arguments"].iter().any(|key| {
+                                    function
+                                        .get(*key)
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|text| !text.is_empty())
+                                })
                             })
                         })
-                    })
-                });
+                    });
             if has_output {
                 let now = Instant::now();
                 self.generation_timing
@@ -1650,25 +1778,23 @@ impl StreamCollector {
                     })
                     .last_output = now;
             }
-            if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-                if !reasoning.is_empty() {
-                    if !self.reasoning_open {
-                        self.reasoning_open = true;
-                        events
-                            .send(StreamEvent::Text {
-                                kind: StreamTextKind::Synthetic,
-                                text: "<think>".to_owned(),
-                            })
-                            .map_err(|_| EngineError::Cancelled)?;
-                    }
-                    self.reasoning.push_str(reasoning);
+            if let Some(reasoning) = reasoning {
+                if !self.reasoning_open {
+                    self.reasoning_open = true;
                     events
                         .send(StreamEvent::Text {
-                            kind: StreamTextKind::Reasoning,
-                            text: reasoning.to_owned(),
+                            kind: StreamTextKind::Synthetic,
+                            text: "<think>".to_owned(),
                         })
                         .map_err(|_| EngineError::Cancelled)?;
                 }
+                self.reasoning.push_str(reasoning);
+                events
+                    .send(StreamEvent::Text {
+                        kind: StreamTextKind::Reasoning,
+                        text: reasoning.to_owned(),
+                    })
+                    .map_err(|_| EngineError::Cancelled)?;
             }
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
@@ -1761,10 +1887,11 @@ impl StreamCollector {
 }
 
 fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
+    let qwen4 = model == mayhem_proto::QWEN4_NATIVE_MODEL_ID;
     let messages = if request.messages.is_empty() {
         vec![json!({"role": "user", "content": request.prompt})]
     } else {
-        normalize_openai_chat_messages(request.messages)?
+        normalize_openai_chat_messages(request.messages, qwen4)?
     };
     let mut body = Map::from_iter([
         ("model".to_owned(), json!(model)),
@@ -1823,6 +1950,14 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
     }
     let mut template_kwargs = Map::new();
     for parameter in request.speciality_parameters {
+        if qwen4
+            && matches!(
+                parameter.native_path.as_str(),
+                "media_io_kwargs" | "mm_processor_kwargs"
+            )
+        {
+            return Err(invalid("Qwen4 does not accept raw multimodal runtime options"));
+        }
         match parameter.target {
             GenerateSpecialityTarget::ChatTemplateKwarg => {
                 template_kwargs.insert(parameter.native_path, parameter.value);
@@ -1847,23 +1982,33 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
     Ok(Value::Object(body))
 }
 
-fn normalize_openai_chat_messages(mut messages: Vec<Value>) -> Result<Vec<Value>> {
+fn normalize_openai_chat_messages(mut messages: Vec<Value>, qwen4: bool) -> Result<Vec<Value>> {
     for (message_index, message) in messages.iter_mut().enumerate() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for (part_index, part) in parts.iter_mut().enumerate() {
-            if part.get("type").and_then(Value::as_str) != Some("video") {
+            let part_type = part.get("type").and_then(Value::as_str);
+            if qwen4 && matches!(part_type, Some("video_url" | "input_video")) {
+                return Err(invalid(
+                    "Qwen4 accepts video through the inline video content part",
+                ));
+            }
+            if part_type != Some("video") {
                 continue;
             }
             let video = part
                 .get("video")
-                .and_then(Value::as_object)
+                .filter(|video| video.is_object())
                 .ok_or_else(|| {
                     EngineError::InvalidRequest(format!(
                         "message {message_index} content part {part_index} has no video descriptor"
                     ))
                 })?;
+            if qwen4 {
+                mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+                    .map_err(invalid)?;
+            }
             let url = match (
                 video.get("url").and_then(Value::as_str),
                 video.get("data").and_then(Value::as_str),
@@ -1930,18 +2075,97 @@ fn insert_optional<T: Serialize>(body: &mut Map<String, Value>, key: &str, value
 }
 
 fn tokenize(loaded: Arc<LoadedBackend>, text: &str) -> Result<Tokenization> {
+    let path = if loaded.runtime.implementation == "vllm" {
+        "tokenize"
+    } else {
+        "v1/tokenize"
+    };
+    let body = json!({"model": loaded.runtime.served_model, "prompt": text});
+    post_tokenize(&loaded, path, body)
+}
+
+fn tokenize_generation_request(
+    loaded: Arc<LoadedBackend>,
+    request: &GenerateRequest,
+) -> Result<Tokenization> {
+    let tokenization = if loaded.runtime.implementation == "vllm" && !request.messages.is_empty() {
+        let body = vllm_chat_tokenize_body(&loaded.runtime.served_model, request)?;
+        post_tokenize(&loaded, "tokenize", body)?
+    } else {
+        if request.prompt.is_empty() {
+            return Err(invalid("tokenization requires a rendered prompt"));
+        }
+        tokenize(loaded, &request.prompt)?
+    };
+    if tokenization.is_empty() {
+        return Err(backend_error(
+            "engine returned no tokens for the supplied request",
+        ));
+    }
+    Ok(tokenization)
+}
+
+fn normalize_vllm_reasoning_history(messages: &mut [Value]) -> Result<()> {
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        if let Some(alias) = fields.remove("reasoning_content").filter(|v| !v.is_null()) {
+            if !alias.is_string()
+                || fields
+                    .get("reasoning")
+                    .is_some_and(|value| !value.is_null() && value != &alias)
+            {
+                return Err(invalid(
+                    "assistant reasoning history must be a single unambiguous string",
+                ));
+            }
+            // The chat route accepts both aliases but vLLM's tokenizer only
+            // retains reasoning. Canonicalizing both preserves identical input.
+            fields.insert("reasoning".into(), alias);
+        }
+    }
+    Ok(())
+}
+
+fn vllm_chat_tokenize_body(model: &str, request: &GenerateRequest) -> Result<Value> {
+    // vLLM's tokenization and generation paths must see identical renderer inputs.
+    // The pinned TokenizeChatRequest schema does not accept sampling or streaming fields.
+    let mut request = request.clone();
+    normalize_vllm_reasoning_history(&mut request.messages)?;
+    let mut body = chat_request_body(model, request)?;
+    body.as_object_mut().unwrap().retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "model"
+                | "messages"
+                | "tools"
+                | "chat_template_kwargs"
+                | "response_format"
+                | "media_io_kwargs"
+                | "mm_processor_kwargs"
+                | "continue_final_message"
+                | "add_generation_prompt"
+                | "add_special_tokens"
+        )
+    });
+    Ok(body)
+}
+
+fn post_tokenize(loaded: &LoadedBackend, path: &'static str, body: Value) -> Result<Tokenization> {
     let client = loaded.client.clone();
-    let url = endpoint_url(&loaded.base_url, "v1/tokenize")?;
-    let model = loaded.runtime.served_model.clone();
-    let prompt = text.to_owned();
+    let url = endpoint_url(&loaded.base_url, path)?;
     let response = run_async(move || async move {
         let response = client
             .post(url)
-            .json(&json!({"model": model, "prompt": prompt}))
+            .json(&body)
             .send()
             .await
             .map_err(map_http_error)?;
-        json_response(response, "/v1/tokenize").await
+        json_response(response, path).await
     })?;
     let tokens = response
         .get("tokens")
@@ -2294,6 +2518,80 @@ mod tests {
     }
 
     #[test]
+    fn initialized_kv_cache_comes_from_consistent_engine_metrics() {
+        let sample =
+            r#"vllm:cache_config_info{cache_dtype="fp8",ignored="one,two",engine="0"} 1.0"#;
+        assert_eq!(vllm_cache_dtype(sample).unwrap(), "fp8");
+        assert!(vllm_cache_dtype(&format!("{sample}\n{}", sample.replace("fp8", "auto"))).is_err());
+        assert!(vllm_cache_dtype(&sample.replace("1.0", "0.0")).is_err());
+        assert!(vllm_cache_dtype(&sample.replace("cache_dtype", "mamba_cache_dtype")).is_err());
+    }
+
+    #[test]
+    fn vllm_binds_the_same_assistant_reasoning_alias_for_chat_and_tokenize() {
+        let mut request = GenerateRequest::new("unused");
+        request.messages =
+            vec![json!({"role":"assistant","content":null,"reasoning_content":"I will check."})];
+        let counts = vllm_chat_tokenize_body("model", &request).unwrap();
+        normalize_vllm_reasoning_history(&mut request.messages).unwrap();
+        let generate = chat_request_body("model", request).unwrap();
+        assert_eq!(counts["messages"], generate["messages"]);
+        assert_eq!(generate["messages"][0]["reasoning"], "I will check.");
+        assert!(generate["messages"][0].get("reasoning_content").is_none());
+        let mut conflict = [json!({"role":"assistant","reasoning":"a","reasoning_content":"b"})];
+        assert!(normalize_vllm_reasoning_history(&mut conflict).is_err());
+    }
+
+    #[test]
+    fn vllm_tokenizer_receives_generation_renderer_inputs() {
+        let mut request = GenerateRequest::new("unused");
+        request.messages = vec![json!({"role":"user","content":"look up a marker"})];
+        request.grammar = Some(GrammarSpec::ToolCall {
+            tools: vec![ToolSpec::new("lookup", json!({"type":"object"}))],
+        });
+        request
+            .speciality_parameters
+            .push(crate::GenerateSpecialityParameter {
+                name: "reasoning_effort".into(),
+                level: "high".into(),
+                max_reasoning_tokens: None,
+                target: crate::GenerateSpecialityTarget::ChatTemplateKwarg,
+                native_path: "reasoning_effort".to_owned(),
+                value: json!("high"),
+            });
+        let generation = chat_request_body("org/qwen4", request.clone()).unwrap();
+        let tokenizer = vllm_chat_tokenize_body("org/qwen4", &request).unwrap();
+        for field in ["model", "messages", "tools", "chat_template_kwargs"] {
+            assert_eq!(tokenizer[field], generation[field]);
+            assert!(!tokenizer[field].is_null());
+        }
+        for field in [
+            "stream",
+            "stream_options",
+            "max_tokens",
+            "temperature",
+            "prompt",
+        ] {
+            assert!(tokenizer.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn vllm_requires_owned_engine_and_exact_build() {
+        let mut binding = runtime();
+        binding.implementation = "vllm".into();
+        binding.native_context = 1_048_576;
+        binding.served_context = 262_144;
+        assert!(binding.validate().is_err());
+        assert!(!binding.allows_verified_attach());
+        assert!(runtime().allows_verified_attach());
+        binding
+            .server_info_checks
+            .insert("/version".into(), json!(binding.implementation_version));
+        binding.validate().unwrap();
+    }
+
+    #[test]
     fn request_maps_native_tools_json_and_reasoning_controls() {
         let mut request = GenerateRequest::new("hello");
         request.grammar = Some(GrammarSpec::ToolCall {
@@ -2371,6 +2669,73 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_video_uses_the_same_runtime_sampling_for_generation_and_counting() {
+        use mayhem_proto::QWEN4_NATIVE_MODEL_ID;
+
+        let canary: Value = serde_json::from_str(include_str!(
+            "../../../catalog/canaries/canary-qwen4-35b-a3b-uncensored-nvfp4-v1.json"
+        ))
+        .unwrap();
+        let video = canary["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|prompt| prompt["id"] == "qwen4-video-understanding")
+            .unwrap()["messages"][0]["content"][1]["video"]
+            .clone();
+        let source = video["data"].as_str().unwrap();
+        let mut request = GenerateRequest::new("unused");
+        request.messages = vec![json!({"role":"user","content":[{"type":"video","video":video}]})];
+        let generation = chat_request_body(QWEN4_NATIVE_MODEL_ID, request.clone()).unwrap();
+        let tokenization = vllm_chat_tokenize_body(QWEN4_NATIVE_MODEL_ID, &request).unwrap();
+        assert_eq!(generation["messages"], tokenization["messages"]);
+        assert_eq!(generation["messages"][0]["content"][0], json!({
+            "type":"video_url","video_url":{"url":format!("data:video/mp4;base64,{source}")}
+        }));
+        for body in [generation, tokenization] {
+            assert!(body.get("media_io_kwargs").is_none());
+            assert!(body.get("mm_processor_kwargs").is_none());
+        }
+
+        for (field, value) in [("fps", json!(1.0)), ("fps", json!(8.0)), ("num_frames", json!(4)), ("num_frames", json!(12))] {
+            request.messages[0]["content"][0]["video"][field] = value;
+            let generation_error = chat_request_body(QWEN4_NATIVE_MODEL_ID, request.clone())
+                .unwrap_err().to_string();
+            let tokenization_error = vllm_chat_tokenize_body(QWEN4_NATIVE_MODEL_ID, &request)
+                .unwrap_err().to_string();
+            assert_eq!(generation_error, tokenization_error);
+            assert!(generation_error.contains("does not accept video.fps or video.num_frames"));
+            request.messages[0]["content"][0]["video"].as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
+    fn qwen4_video_catalog_accepts_inline_data_and_rejects_sampling_overrides() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let contract = surface["adapter"]["endpoint_families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["family"] == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+            .unwrap();
+        let contract = serde_json::from_value(contract.clone()).unwrap();
+        let mut request = json!({"model":mayhem_proto::QWEN4_NATIVE_MODEL_ID,"messages":[{"role":"user","content":[{
+            "type":"video","video":{"data":"dmlkZW8=","content_type":"video/mp4"}
+        }]}]});
+        mayhem_proto::validate_endpoint_request(&contract, &request).unwrap();
+        for (field, value) in [("fps", 8), ("num_frames", 16)] {
+            let video = request["messages"][0]["content"][0]["video"].as_object_mut().unwrap();
+            video.insert(field.into(), json!(value));
+            let errors = mayhem_proto::validate_endpoint_request(&contract, &request).unwrap_err();
+            assert!(errors.iter().any(|err| err.path == format!("messages.content.video.{field}")));
+            request["messages"][0]["content"][0]["video"].as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
     fn canonical_canary_units_ignore_sse_segmentation_and_bind_content() {
         let fingerprint = |tokens: &[i32]| {
             let mut hasher = blake3::Hasher::new();
@@ -2394,7 +2759,7 @@ mod tests {
             json!({"choices":[{"delta":{"content":"α"}}]}),
         ]);
         let joined = collect(&[
-            json!({"choices":[{"delta":{"reasoning_content":"inspect alpha"}}]}),
+            json!({"choices":[{"delta":{"reasoning":"inspect alpha","reasoning_content":null}}]}),
             json!({"choices":[{"delta":{"content":"answer α"}}]}),
         ]);
         let different = collect(&[

@@ -10379,7 +10379,7 @@ fn catalog_apply_attestation_authority_report(
         catalog_value.get("models") == Some(&models_before),
         "attestation authority apply changed catalog model semantics"
     );
-    serde_json::from_value::<catalog::CatalogDocument>(catalog_value.clone())
+    catalog::document_for_authoring(catalog_value.clone())
         .context("validating catalog document after attestation authority apply")?;
     let output_bytes = serde_json::to_vec_pretty(&catalog_value)?;
     catalog::validate_catalog_attestation_authority_bytes(&output_bytes)?;
@@ -10545,7 +10545,7 @@ fn catalog_apply_native_attestation_authority_report(
         catalog_value.get("models") == Some(&models_before),
         "attestation authority apply changed catalog model semantics"
     );
-    serde_json::from_value::<catalog::CatalogDocument>(catalog_value.clone())
+    catalog::document_for_authoring(catalog_value.clone())
         .context("validating catalog document after native attestation authority apply")?;
     let output_bytes = serde_json::to_vec_pretty(&catalog_value)?;
     catalog::validate_catalog_attestation_authority_bytes(&output_bytes)?;
@@ -11019,8 +11019,7 @@ fn catalog_sign(args: CatalogSignArgs) -> Result<()> {
     Ok(())
 }
 
-fn catalog_models_by_id(path: &Path) -> Result<BTreeMap<String, Value>> {
-    let document = read_json_file(path)?;
+fn catalog_models_by_id(document: &Value, path: &Path) -> Result<BTreeMap<String, Value>> {
     let models = document
         .get("models")
         .and_then(Value::as_array)
@@ -11043,6 +11042,24 @@ fn catalog_models_by_id(path: &Path) -> Result<BTreeMap<String, Value>> {
         );
     }
     Ok(by_id)
+}
+
+fn catalog_model_group_mut<'a>(document: &'a mut Value, model_id: &str) -> Option<&'a mut Value> {
+    let has_model = |group: &Value| {
+        group.get("models").and_then(Value::as_array).is_some_and(|models| {
+            models.iter().any(|model| model.get("model_id").and_then(Value::as_str) == Some(model_id))
+        })
+    };
+    if has_model(document) {
+        return Some(document);
+    }
+    document.get_mut("model_extensions")?.get_mut("versions")?.as_object_mut()?
+        .values_mut().find(|group| has_model(group))
+}
+
+fn catalog_model_mut<'a>(document: &'a mut Value, model_id: &str) -> Option<&'a mut Value> {
+    catalog_model_group_mut(document, model_id)?.get_mut("models")?.as_array_mut()?
+        .iter_mut().find(|model| model.get("model_id").and_then(Value::as_str) == Some(model_id))
 }
 
 fn catalog_artifact_root_owners(document: &Value) -> BTreeMap<String, BTreeSet<String>> {
@@ -11094,8 +11111,14 @@ fn validate_additive_catalog_update(
 ) -> Result<()> {
     let base_document = read_json_file(base_path)?;
     let candidate_document = read_json_file(candidate_path)?;
-    let base = catalog_models_by_id(base_path)?;
-    let candidate = catalog_models_by_id(candidate_path)?;
+    mayhem_proto::validate_catalog_extension_placement(&base_document, &candidate_document)
+        .map_err(anyhow::Error::msg)?;
+    let base_document = mayhem_proto::project_catalog_models(base_document, None)
+        .map_err(anyhow::Error::msg)?;
+    let candidate_document = mayhem_proto::project_catalog_models(candidate_document, None)
+        .map_err(anyhow::Error::msg)?;
+    let base = catalog_models_by_id(&base_document, base_path)?;
+    let candidate = catalog_models_by_id(&candidate_document, candidate_path)?;
     let unknown_allowances = allowed_model_changes
         .iter()
         .filter(|model_id| !base.contains_key(*model_id))
@@ -11308,7 +11331,7 @@ fn validate_catalog_signing_document(catalog_bytes: &[u8]) -> Result<()> {
             "incremental-draft attestation authority output is review-only and cannot be catalog-signed"
         );
     }
-    serde_json::from_value::<catalog::CatalogDocument>(value)
+    catalog::document_for_authoring(value)
         .context("catalog signing input must be a catalog document")?;
     Ok(())
 }
@@ -13578,7 +13601,7 @@ fn catalog_apply_artifact_metadata(args: CatalogApplyArtifactMetadataArgs) -> Re
         .map(|path| absolutize(path.clone()))
         .collect::<Result<Vec<_>>>()?;
     let mut catalog_value = read_json_file(&catalog_path)?;
-    let catalog_doc: catalog::CatalogDocument = serde_json::from_value(catalog_value.clone())
+    let catalog_doc = catalog::document_for_authoring(catalog_value.clone())
         .with_context(|| {
             format!(
                 "parsing catalog {} before applying artifact metadata",
@@ -14161,18 +14184,12 @@ fn apply_artifact_metadata_reports(
     catalog_value: &mut Value,
     report: &CatalogArtifactMetadataApplyReport,
 ) -> Result<usize> {
-    let models = catalog_value
-        .get_mut("models")
-        .and_then(Value::as_array_mut)
-        .context("catalog JSON must contain models array")?;
     let mut applied = 0usize;
     for entry in &report.entries {
         if !entry.ok || !entry.update_needed {
             continue;
         }
-        let model = models
-            .iter_mut()
-            .find(|model| model.get("model_id").and_then(Value::as_str) == Some(&entry.model_id))
+        let model = catalog_model_mut(catalog_value, &entry.model_id)
             .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
         let artifacts = model
             .get_mut("artifacts")
@@ -15707,14 +15724,27 @@ fn catalog_artifact_stage_mirror_command(
         artifact.path.clone(),
         primary_source_dir.clone(),
     )];
-    files.extend(artifact.sidecars.iter().map(|(name, sidecar)| {
+    for (name, sidecar) in &artifact.sidecars {
         let source = sidecar.upstream_source.as_ref().unwrap_or(primary_source);
-        (
+        // A managed Hugging Face snapshot uses its manifest as both the primary download
+        // descriptor and a verified sidecar. Stage the identical bytes once.
+        if artifact.openai_compatible.as_ref().is_some_and(|binding| {
+            name == &binding.snapshot_manifest_sidecar
+                && sidecar.path == artifact.path
+                && source == primary_source
+                && sidecar.source == artifact.source
+                && is_lowercase_hex_len(&sidecar.source_sha256, 64)
+                && sidecar.source_sha256 == binding.snapshot_manifest_sha256
+                && artifact.source_sha256.as_ref() == Some(&sidecar.source_sha256)
+        }) {
+            continue;
+        }
+        files.push((
             name.clone(),
             sidecar.path.clone(),
             catalog_artifact_stage_source_dir(source_cache_dir, source),
-        )
-    }));
+        ));
+    }
     let mut seen_paths = BTreeSet::new();
     let mut steps = Vec::new();
     for (label, relative, source_dir) in files {
@@ -18299,6 +18329,38 @@ fn catalog_endpoint_calibration_materialize_hf_video_request(
     mut request: Value,
     fixtures: &CatalogEndpointCalibrationFixtures,
 ) -> Result<Value> {
+    if !case.expect_accept {
+        return Ok(request);
+    }
+    let specs = &contract.request_attribute_specs;
+    let frame_array_only = specs.contains_key("messages.content.video.frames")
+        && !specs.contains_key("messages.content.video.data")
+        && !specs.contains_key("messages.content.video.content_type")
+        && !specs.contains_key("messages.content.video.url");
+    if frame_array_only {
+        // The case generator already supplies the signed frame-array companions.
+        // Validate that native representation without adding unsigned container fields.
+        for part in request
+            .get("messages")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("video"))
+        {
+            let video = part
+                .get("video")
+                .context("frame-array calibration is missing video")?;
+            ensure!(
+                video.get("frames").is_some(),
+                "frame-array calibration is missing video.frames"
+            );
+            validate_provider_chat_video_input(video)
+                .with_context(|| format!("invalid frame-array calibration case {}", case.case_id))?;
+        }
+        return Ok(request);
+    }
     let mutates_parent = case.mutations.iter().any(|mutation| {
         matches!(
             mutation.path.as_str(),
@@ -18306,7 +18368,7 @@ fn catalog_endpoint_calibration_materialize_hf_video_request(
         )
     });
     let mutates = |path: &str| case.mutations.iter().any(|mutation| mutation.path == path);
-    if !case.expect_accept || mutates_parent {
+    if mutates_parent {
         return Ok(request);
     }
     let data_mutated = mutates("messages.content.video.data");
@@ -18458,7 +18520,7 @@ fn catalog_endpoint_calibration_materialize_tool_request(
                 .map(str::to_owned);
             if let Some(selected) = selected {
                 catalog_endpoint_calibration_strengthen_tool_request(
-                    &contract.family,
+                    contract,
                     case,
                     &mut request,
                     &selected,
@@ -18529,7 +18591,7 @@ fn catalog_endpoint_calibration_materialize_tool_request(
         })
         .context("forced-tool calibration fixture has no named function")?;
     catalog_endpoint_calibration_strengthen_tool_request(
-        &contract.family,
+        contract,
         case,
         &mut request,
         selected_tool,
@@ -18539,12 +18601,13 @@ fn catalog_endpoint_calibration_materialize_tool_request(
 }
 
 fn catalog_endpoint_calibration_strengthen_tool_request(
-    endpoint_family: &str,
+    contract: &mayhem_proto::EndpointFamilyContract,
     case: &mayhem_proto::EndpointCalibrationCase,
     request: &mut Value,
     selected_tool: &str,
     forced_tool_max_output_tokens: u32,
 ) -> Result<()> {
+    let endpoint_family = contract.family.as_str();
     let instruction = format!(
         "Call the {selected_tool} function now with arguments that satisfy its schema. Return the function call immediately; do not answer in prose."
     );
@@ -18559,11 +18622,43 @@ fn catalog_endpoint_calibration_strengthen_tool_request(
     }) {
         match endpoint_family {
             mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS
-            | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => request
-                .get_mut("messages")
-                .and_then(Value::as_array_mut)
-                .context("forced-tool calibration request has no messages array")?
-                .push(json!({"role": "user", "content": instruction})),
+            | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => {
+                let messages = request
+                    .get_mut("messages")
+                    .and_then(Value::as_array_mut)
+                    .context("forced-tool calibration request has no messages array")?;
+                let at_limit = contract
+                    .request_attribute_specs
+                    .get("messages")
+                    .and_then(|spec| spec.max_items)
+                    .is_some_and(|max_items| messages.len() as u64 >= max_items);
+                if at_limit {
+                    let content = messages
+                        .iter_mut()
+                        .rev()
+                        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+                        .and_then(|message| message.get_mut("content"))
+                        .context("bounded tool calibration has no user prompt")?;
+                    let text = match content {
+                        Value::String(text) => Some(text),
+                        Value::Array(parts) => parts.iter_mut().rev().find_map(|part| {
+                            if part.get("type").and_then(Value::as_str) != Some("text") {
+                                return None;
+                            }
+                            match part.get_mut("text") {
+                                Some(Value::String(text)) => Some(text),
+                                _ => None,
+                            }
+                        }),
+                        _ => None,
+                    }
+                    .context("bounded tool calibration has no user text")?;
+                    text.push_str("\n\n");
+                    text.push_str(&instruction);
+                } else {
+                    messages.push(json!({"role": "user", "content": instruction}));
+                }
+            }
             mayhem_proto::ENDPOINT_OPENAI_RESPONSES => match request.get_mut("input") {
                 Some(Value::String(input)) => {
                     input.push_str("\n\n");
@@ -19161,8 +19256,11 @@ fn catalog_endpoint_calibration_translation(
         .request_attributes
         .iter()
         .filter(|path| {
+            let qwen4_effort_alias = model.adapter.chat_template_id == "qwen4"
+                && matches!(path.as_str(), "enable_thinking" | "reasoning.effort");
             calibration_value_has_path(request, path)
-                && calibration_endpoint_attribute_is_handled(contract, path, request)
+                && (qwen4_effort_alias
+                    || calibration_endpoint_attribute_is_handled(contract, path, request))
         })
         .cloned()
         .collect();
@@ -19226,6 +19324,7 @@ fn calibration_endpoint_attribute_is_handled(
                 | "top_p"
                 | "top_k"
                 | "min_p"
+                | "repeat_penalty"
                 | "frequency_penalty"
                 | "presence_penalty"
                 | "seed"
@@ -19242,6 +19341,11 @@ fn calibration_endpoint_attribute_is_handled(
             | "top_p"
             | "top_k"
             | "min_p"
+            | "repeat_penalty"
+            | "frequency_penalty"
+            | "presence_penalty"
+            | "seed"
+            | "stop"
             | "tools"
             | "tool_choice"
             | "text"
@@ -19277,6 +19381,7 @@ fn calibration_endpoint_attribute_is_handled(
                 | "top_p"
                 | "top_k"
                 | "min_p"
+                | "repeat_penalty"
                 | "seed"
                 | "tools"
                 | "tool_choice"
@@ -21985,7 +22090,7 @@ fn catalog_apply_canary_reports(args: CatalogApplyCanaryReportsArgs) -> Result<(
         .map(|path| absolutize(path.clone()))
         .collect::<Result<Vec<_>>>()?;
     let mut catalog_value = read_json_file(&catalog_path)?;
-    let catalog_doc: catalog::CatalogDocument = serde_json::from_value(catalog_value.clone())
+    let catalog_doc = catalog::document_for_authoring(catalog_value.clone())
         .with_context(|| {
             format!(
                 "parsing catalog {} before applying canary reports",
@@ -23852,12 +23957,7 @@ fn apply_canary_report_fingerprints(
             applied += 1;
             continue;
         }
-        let model = catalog_value
-            .get_mut("models")
-            .and_then(Value::as_array_mut)
-            .context("catalog JSON must contain models array")?
-            .iter_mut()
-            .find(|model| model.get("model_id").and_then(Value::as_str) == Some(&entry.model_id))
+        let model = catalog_model_mut(catalog_value, &entry.model_id)
             .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
         let canary = model
             .get_mut("canary")
@@ -24050,11 +24150,13 @@ fn apply_execution_mode_canary_report(
         .as_ref()
         .context("execution mode report has no mode binding")?;
     let root = &entry.expected_artifact_binding.artifact_root;
+    let group = catalog_model_group_mut(catalog_value, &entry.model_id)
+        .with_context(|| format!("model {} disappeared from catalog JSON", entry.model_id))?;
     let map_names = ["vllm_execution_modes", "managed_execution_modes"];
     let owners = map_names
         .into_iter()
         .filter(|name| {
-            catalog_value
+            group
                 .get(name)
                 .and_then(|modes| modes.get(root))
                 .and_then(|modes| modes.get(&binding.mode_id))
@@ -24065,7 +24167,7 @@ fn apply_execution_mode_canary_report(
         owners.len() == 1,
         "execution mode must have exactly one catalog owner"
     );
-    let mode = catalog_value
+    let mode = group
         .get_mut(owners[0])
         .and_then(Value::as_object_mut)
         .and_then(|modes| modes.get_mut(root))
@@ -25913,6 +26015,7 @@ fn catalog_calibration_backend(
                         snapshot_manifest_sha256: &binding.snapshot_manifest_sha256,
                         snapshot_file_count: binding.model_snapshot_file_count,
                         snapshot_total_bytes: artifact.weights_bytes,
+                        runtime_id: &binding.runtime_id,
                         runtime_revision: &binding.runtime_revision,
                         container_image_digest: &binding.container_image_digest,
                         max_concurrent: binding.max_concurrent,
@@ -27397,6 +27500,8 @@ fn calibration_chat_resource_items(
     body: &Value,
 ) -> Result<BTreeMap<String, CanaryCalibrationResourceItem>> {
     let mut resources = BTreeMap::new();
+    let qwen4 =
+        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -27462,6 +27567,13 @@ fn calibration_chat_resource_items(
                         .or_else(|| part.get("video_url"))
                         .or_else(|| part.get("input_video"))
                         .unwrap_or(part);
+                    if qwen4 {
+                        let (bytes, frames) =
+                            mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+                                .map_err(anyhow::Error::msg)?;
+                        add_calibration_resource_item(&mut resources, "video", "frame", bytes, frames)?;
+                        continue;
+                    }
                     let decoded_frames = video.get("frames").and_then(Value::as_array);
                     let (bytes, frames) = if let Some(decoded_frames) = decoded_frames {
                         ensure!(
@@ -35462,7 +35574,7 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         .unwrap_or_else(|| repo_path("catalog/canaries"))?;
     let canaries_dir = absolutize(canaries_dir)?;
 
-    let report = catalog::verify(catalog::VerifyOptions {
+    let report = catalog::verify_for_publication(catalog::VerifyOptions {
         catalog_path: catalog_path.clone(),
         signature_path: signature_path.clone(),
         keys_dir,
@@ -35475,7 +35587,7 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         bail!("catalog verification failed; refusing to publish catalog anchor");
     }
 
-    let catalog_doc = catalog::load_document(&catalog_path)?;
+    let catalog_doc = catalog::document_for_authoring(read_json_file(&catalog_path)?)?;
     let signature = read_json_file(&signature_path)
         .with_context(|| format!("reading {}", signature_path.display()))?;
     let key_id = required_json_string_for(&signature, "key_id", "catalog signature")?;
@@ -35525,8 +35637,8 @@ fn admin_publish_catalog_payload(args: &AdminPublishCatalogArgs) -> Result<Value
         "signature_hash": signature_hash,
         "key_id": key_id,
         "public_key": public_key,
-        "model_count": report.model_count,
-        "artifact_count": report.artifact_count,
+        "model_count": report.anchor_counts.0,
+        "artifact_count": report.anchor_counts.1,
         "canaries": canaries,
     });
     if let Some(parts_anchor) = admin_publish_catalog_parts_anchor_payload(args)? {
@@ -49805,8 +49917,7 @@ async fn fetch_catalog_release_files(
     }
     if report.catalog_hash != release.catalog_hash
         || report.key_id != release.key_id
-        || report.model_count != release.model_count
-        || report.artifact_count != release.artifact_count
+        || report.anchor_counts != (release.model_count, release.artifact_count)
     {
         bail!("ledger catalog release metadata does not match fetched catalog");
     }
@@ -51175,6 +51286,7 @@ fn inferred_opencode_sampling(model: &TestModel) -> catalog::CatalogSamplingProf
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         }
     } else {
         catalog::CatalogSamplingProfile {
@@ -51185,6 +51297,7 @@ fn inferred_opencode_sampling(model: &TestModel) -> catalog::CatalogSamplingProf
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         }
     }
 }
@@ -64064,11 +64177,11 @@ impl ProviderSessionResponder for EngineProviderSessionResponder {
     }
 
     fn tokenize(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<Tokenization> {
-        let prompt = provider_engine_tokenize_prompt(terms, body)?;
+        let request = provider_engine_tokenize_request(terms, body)?;
         if let Some(backend) = self.backend.concurrent_generation_backend() {
-            return backend.tokenize(&prompt).map_err(Into::into);
+            return backend.tokenize_request(&request).map_err(Into::into);
         }
-        self.backend.tokenize(&prompt).map_err(Into::into)
+        self.backend.tokenize_request(&request).map_err(Into::into)
     }
 
     fn respond(
@@ -64154,6 +64267,15 @@ impl EngineBackend for ConcurrentEngineBackend {
         }
     }
 
+    fn tokenize_request(&self, request: &GenerateRequest) -> mayhem_engine::Result<Tokenization> {
+        match &self.backend {
+            ProviderConcurrentEngine::Generation(backend) => backend.tokenize_request(request),
+            ProviderConcurrentEngine::Embedding(_) => Err(EngineError::InvalidConfig(
+                "concurrent embedding handles do not expose text tokenization".to_owned(),
+            )),
+        }
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -64212,8 +64334,8 @@ impl ProviderSessionResponder for ConcurrentEngineProviderSessionResponder {
     }
 
     fn tokenize(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<Tokenization> {
-        let prompt = provider_engine_tokenize_prompt(terms, body)?;
-        self.backend.tokenize(&prompt).map_err(Into::into)
+        let request = provider_engine_tokenize_request(terms, body)?;
+        self.backend.tokenize_request(&request).map_err(Into::into)
     }
 
     fn respond(
@@ -65885,6 +66007,10 @@ fn provider_backend_runtime_preflight_for_backend(
                 .context("openai-compatible artifact is missing its signed runtime binding")?;
             validate_managed_openai_hardware(hardware, binding)?;
             if let Ok(url) = env::var("MAYHEM_OPENAI_COMPATIBLE_URL") {
+                ensure!(
+                    binding.allows_verified_attach(),
+                    "the selected native profile requires Core to launch its verified runtime"
+                );
                 mayhem_engine::OpenAiCompatibleBackend::new(
                     mayhem_engine::OpenAiCompatibleBackendConfig {
                         base_url: url.clone(),
@@ -65911,7 +66037,7 @@ fn validate_managed_openai_hardware(
     hardware: &HardwareReport,
     runtime: &mayhem_engine::OpenAiCompatibleRuntimeBinding,
 ) -> Result<()> {
-    if runtime.runtime_id == managed_openai_compatible::GB10_RUNTIME_ID {
+    if matches!(runtime.runtime_id.as_str(), managed_openai_compatible::GB10_RUNTIME_ID | managed_openai_compatible::QWEN4_GB10_RUNTIME_ID) {
         ensure!(
             hardware.host.os == "linux"
                 && matches!(hardware.host.arch.as_str(), "aarch64" | "arm64"),
@@ -66104,6 +66230,7 @@ fn activate_provider_managed_openai_runtime(
             snapshot_manifest_sha256: &binding.snapshot_manifest_sha256,
             snapshot_file_count: binding.model_snapshot_file_count,
             snapshot_total_bytes: selected.artifact.weights_bytes,
+            runtime_id: &binding.runtime_id,
             runtime_revision: &binding.runtime_revision,
             container_image_digest: &binding.container_image_digest,
             max_concurrent: binding.max_concurrent,
@@ -75086,6 +75213,12 @@ fn filter_gateway_models_by_app_version(
     let mut allowed = Vec::new();
     let mut blocked = Vec::new();
     for mut model in models {
+        if let Some(version) = catalog_doc.deferred_model_versions.get(&model.id) {
+            if let Some(gate) = model_app_version_gate(&model.id, Some(version))? {
+                blocked.push(gate);
+                continue;
+            }
+        }
         if let Some(catalog_model) = catalog_models.get(model.id.as_str()).copied() {
             model.mayhem.family = catalog_model.family.clone();
             model.mayhem.adapter = gateway_shape_adapter(&catalog_model.adapter);
@@ -75128,6 +75261,12 @@ fn gateway_sampling_profile(sampling: &catalog::CatalogSamplingProfile) -> Sampl
         repeat_penalty: sampling.repeat_penalty,
         frequency_penalty: sampling.frequency_penalty,
         presence_penalty: sampling.presence_penalty,
+        reasoning_effort_overrides: sampling
+            .reasoning_effort_overrides
+            .iter()
+            .map(|(level, overrides)| (level.clone(), gateway_sampling_profile(overrides)))
+            .collect(),
+        repeat_penalty_adjustable: sampling.repeat_penalty_adjustable,
     }
 }
 
@@ -79620,10 +79759,6 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
     manifest: &OpenAiCompatibleSnapshotManifest,
 ) -> Result<()> {
     ensure!(manifest.schema == 1, "snapshot manifest schema must be 1");
-    ensure!(
-        manifest.source == "modelscope",
-        "snapshot manifest source must preserve the calibrated modelscope identity"
-    );
     let upstream = artifact
         .upstream_source
         .as_ref()
@@ -79632,12 +79767,21 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
         manifest.repo == upstream.repo && manifest.canonical_hf_revision == upstream.revision,
         "snapshot manifest upstream identity does not match the signed catalog source"
     );
-    ensure!(
-        !manifest.source_revision.trim().is_empty()
-            && manifest.source_revision.len() <= 128
-            && !manifest.source_revision.chars().any(char::is_control),
-        "snapshot manifest source_revision is invalid"
-    );
+    match manifest.source.as_str() {
+        "modelscope" => ensure!(
+            !manifest.source_revision.trim().is_empty()
+                && manifest.source_revision.len() <= 128
+                && !manifest.source_revision.chars().any(char::is_control),
+            "snapshot manifest source_revision is invalid"
+        ),
+        "huggingface" => ensure!(
+            upstream.kind == "huggingface"
+                && is_lowercase_hex_len(&manifest.source_revision, 40)
+                && manifest.source_revision == upstream.revision,
+            "Hugging Face snapshot source_revision must equal the signed upstream commit"
+        ),
+        source => bail!("unsupported snapshot manifest source {source}"),
+    }
     ensure!(
         manifest.files.len() == binding.model_snapshot_file_count as usize,
         "snapshot manifest contains {} files; signed runtime binding requires {}",
@@ -79672,11 +79816,20 @@ fn validate_openai_compatible_snapshot_manifest_for_artifact(
                 "snapshot file {} has invalid git blob oid",
                 file.path
             ),
-            "sha256" => ensure!(
-                is_lowercase_hex_len(&file.hf_oid, 64),
-                "snapshot file {} has invalid LFS oid",
-                file.path
-            ),
+            "sha256" => {
+                ensure!(
+                    is_lowercase_hex_len(&file.hf_oid, 64),
+                    "snapshot file {} has invalid LFS oid",
+                    file.path
+                );
+                if manifest.source == "huggingface" {
+                    ensure!(
+                        file.hf_oid == file.sha256,
+                        "Hugging Face snapshot file {} LFS oid does not match its sha256",
+                        file.path
+                    );
+                }
+            }
             other => bail!(
                 "snapshot file {} has unsupported hf_oid_kind {other}",
                 file.path
@@ -84220,6 +84373,7 @@ fn provider_request_speciality_selection(
         .find(|contract| contract.family == endpoint_family)
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let mut selected = BTreeMap::new();
+    let qwen4_effort = provider_qwen4_effort(adapter, body)?;
     for descriptor in &adapter.specialities {
         let mapping = contract
             .speciality_mappings
@@ -84230,7 +84384,13 @@ fn provider_request_speciality_selection(
                     descriptor.name
                 )
             })?;
-        let submitted = provider_request_path_value(body, &mapping.request_path);
+        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+            && descriptor.name == "reasoning_effort"
+        {
+            qwen4_effort.as_ref()
+        } else {
+            provider_request_path_value(body, &mapping.request_path)
+        };
         let selection =
             mayhem_proto::endpoint_speciality_level_for_request(descriptor, mapping, submitted)
                 .with_context(|| {
@@ -84250,6 +84410,19 @@ fn provider_request_speciality_selection(
         selected.insert(descriptor.name.clone(), level.name.clone());
     }
     Ok(selected)
+}
+
+fn provider_qwen4_effort(adapter: &catalog::CatalogAdapter, body: &Value) -> Result<Option<Value>> {
+    if adapter.chat_template_id != mayhem_proto::CHAT_TEMPLATE_QWEN4 {
+        return Ok(None);
+    }
+    mayhem_proto::qwen4_reasoning_effort(
+        body.get("reasoning_effort").and_then(Value::as_str),
+        body.pointer("/reasoning/effort").and_then(Value::as_str),
+        body.get("enable_thinking").and_then(Value::as_bool),
+    )
+    .map(|effort| effort.map(Value::from))
+    .map_err(provider_session_request_error)
 }
 
 fn provider_request_path_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -84337,6 +84510,8 @@ struct ProviderChatMediaStats {
 fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
     let mut stats = ProviderChatMediaStats::default();
     let mut media_parts = 0_u64;
+    let qwen4 =
+        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -84377,7 +84552,16 @@ fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
                     let video = part
                         .get("video")
                         .context("video content is missing video")?;
-                    let (bytes, frames) = validate_provider_chat_video_input(video)?;
+                    let (bytes, frames) = if qwen4 {
+                        mayhem_proto::validated_qwen4_inline_video(
+                            video,
+                            MAX_PROVIDER_MODALITY_ITEM_BYTES,
+                            MAX_PROVIDER_MODALITY_ITEM_UNITS,
+                        )
+                        .map_err(anyhow::Error::msg)?
+                    } else {
+                        validate_provider_chat_video_input(video)?
+                    };
                     stats.video_count = stats.video_count.saturating_add(1);
                     stats.video_max_bytes = stats.video_max_bytes.max(bytes);
                     stats.video_max_frames = stats.video_max_frames.max(frames);
@@ -89070,10 +89254,23 @@ fn provider_session_prompt_text(body: &Value, adapter: &catalog::CatalogAdapter)
         .and_then(|family| provider_endpoint_messages(family, body).ok())
         .or_else(|| body.get("messages").and_then(Value::as_array).cloned())
         .map(|messages| {
+            let qwen4 = adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4;
+            let start = if qwen4 && !preserve_reasoning_content {
+                messages.iter().rposition(|message| {
+                    message.get("role").and_then(Value::as_str) == Some("user")
+                })
+            } else {
+                None
+            };
             messages
                 .iter()
-                .map(|message| {
-                    provider_accounting_message_text(message, preserve_reasoning_content)
+                .enumerate()
+                .map(|(index, message)| {
+                    provider_accounting_message_text(
+                        message,
+                        preserve_reasoning_content
+                            || (qwen4 && start.is_none_or(|start| index >= start)),
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -89086,11 +89283,18 @@ fn provider_engine_preserves_reasoning_history(
     body: &Value,
     adapter: &catalog::CatalogAdapter,
 ) -> Result<bool> {
-    if adapter.chat_template_id != "qwen3.5-instruct" {
+    if !matches!(
+        adapter.chat_template_id.as_str(),
+        "qwen3.5-instruct" | mayhem_proto::CHAT_TEMPLATE_QWEN4
+    ) {
         return Ok(false);
     }
     let (specialities, _) = provider_engine_speciality_parameters(endpoint_family, body, adapter)?;
-    provider_engine_speciality_bool(&specialities, "preserve_thinking", false)
+    provider_engine_speciality_bool(
+        &specialities,
+        "preserve_thinking",
+        adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4,
+    )
 }
 
 fn provider_accounting_message_text(message: &Value, preserve_reasoning_content: bool) -> String {
@@ -89957,7 +90161,30 @@ fn provider_canary_self_test_body(
                 object.insert("tools".to_owned(), json!(tools));
             }
             for (name, level) in &prompt.specialities {
-                object.insert(name.clone(), json!(level));
+                let value = model
+                    .adapter
+                    .specialities
+                    .iter()
+                    .find(|descriptor| descriptor.name == *name)
+                    .and_then(|descriptor| {
+                        descriptor
+                            .levels
+                            .iter()
+                            .find(|candidate| candidate.name == *level)
+                    })
+                    .filter(|candidate| candidate.native_value.is_boolean())
+                    .filter(|_| {
+                        model.adapter.endpoint_families.iter().any(|contract| {
+                            contract
+                                .request_attribute_specs
+                                .get(name)
+                                .is_some_and(|spec| {
+                                    spec.value_types == [mayhem_proto::EndpointValueType::Boolean]
+                                })
+                        })
+                    })
+                    .map_or_else(|| json!(level), |candidate| candidate.native_value.clone());
+                object.insert(name.clone(), value);
             }
             provider_canary_self_test_disable_reasoning(model, object);
             for (name, value) in [
@@ -94903,7 +95130,10 @@ fn provider_protocol_prompt_tokens(
     Ok(Some(prompt_tokens))
 }
 
-fn provider_engine_tokenize_prompt(terms: &ProviderSessionTerms, body: &Value) -> Result<String> {
+fn provider_engine_tokenize_request(
+    terms: &ProviderSessionTerms,
+    body: &Value,
+) -> Result<GenerateRequest> {
     let verified = provider_verify_endpoint_request(body, Some(&terms.model_id), &terms.adapter)?;
     ensure!(
         matches!(
@@ -94916,17 +95146,12 @@ fn provider_engine_tokenize_prompt(terms: &ProviderSessionTerms, body: &Value) -
         "exact tokenization is unsupported for endpoint family {}",
         verified.family
     );
-    let request = provider_engine_request_from_endpoint_body_with_sampling(
+    provider_engine_request_from_endpoint_body_with_sampling(
         verified.family,
         verified.request,
         &terms.adapter,
         &terms.sampling,
-    )?;
-    ensure!(
-        !request.prompt.is_empty(),
-        "provider tokenizer received an empty rendered prompt"
-    );
-    Ok(request.prompt)
+    )
 }
 
 fn provider_engine_session_response_with_sampling_bounded(
@@ -96575,6 +96800,11 @@ fn provider_engine_request_from_endpoint_body_with_sampling(
     ))?;
     let (speciality_parameters, speciality_output_cap) =
         provider_engine_speciality_parameters(endpoint_family, body, adapter)?;
+    let effective_effort = speciality_parameters
+        .iter()
+        .find(|parameter| parameter.name == "reasoning_effort")
+        .map(|parameter| parameter.level.as_str());
+    let sampling = gateway_sampling_profile(sampling).for_reasoning_effort(effective_effort);
     let tool_request = provider_engine_tool_request(body, adapter)?;
     ensure!(
         !(tool_request
@@ -96617,7 +96847,7 @@ fn provider_engine_request_from_endpoint_body_with_sampling(
         .or(sampling.min_p)
         .map(|value| value as f32);
     request.repeat_penalty =
-        provider_session_request_result(provider_repeat_penalty(body, sampling))?
+        provider_session_request_result(provider_repeat_penalty(body, &sampling))?
             .map(|value| value as f32);
     request.frequency_penalty =
         provider_session_request_result(provider_optional_f64(body, "frequency_penalty"))?
@@ -96768,12 +96998,21 @@ fn provider_engine_speciality_parameters(
         .find(|contract| contract.family == endpoint_family)
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let selected = body.get("specialities").and_then(Value::as_object);
+    let qwen4_effort = provider_qwen4_effort(adapter, body)?;
     let mut parameters = Vec::new();
     let mut reasoning_output_cap = None;
     for descriptor in &adapter.specialities {
-        let submitted = selected
-            .and_then(|values| values.get(&descriptor.name))
-            .or_else(|| body.get(&descriptor.name));
+        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+            && descriptor.name == "reasoning_effort"
+        {
+            qwen4_effort
+                .as_ref()
+                .or_else(|| selected.and_then(|values| values.get(&descriptor.name)))
+        } else {
+            selected
+                .and_then(|values| values.get(&descriptor.name))
+                .or_else(|| body.get(&descriptor.name))
+        };
         let selection = provider_speciality_level(descriptor, submitted).with_context(|| {
             format!(
                 "model speciality {} does not support value {}",
@@ -96937,13 +97176,11 @@ fn provider_optional_u32(body: &Value, field: &str) -> Result<Option<u32>> {
     }
 }
 
-fn provider_repeat_penalty(
-    body: &Value,
-    sampling: &catalog::CatalogSamplingProfile,
-) -> Result<Option<f64>> {
+fn provider_repeat_penalty(body: &Value, sampling: &SamplingProfile) -> Result<Option<f64>> {
     let submitted = provider_optional_f64(body, "repeat_penalty")?;
     match (submitted, sampling.repeat_penalty) {
         (None, expected) => Ok(expected),
+        (Some(submitted), _) if sampling.repeat_penalty_adjustable => Ok(Some(submitted)),
         (Some(submitted), Some(expected))
             if (submitted - expected).abs()
                 <= f64::EPSILON * submitted.abs().max(expected.abs()).max(1.0) =>
@@ -97087,6 +97324,9 @@ fn provider_engine_prompt(
     adapter: &catalog::CatalogAdapter,
 ) -> Result<String> {
     match adapter.chat_template_id.as_str() {
+        // The signed openai-compatible runtime tokenizes structured messages
+        // with Qwen4's native segment encoder. There is no flat prompt here.
+        mayhem_proto::CHAT_TEMPLATE_QWEN4 => Ok(String::new()),
         "generic_chatml" | "qwen2.5-instruct" => {
             Ok(provider_engine_generic_chatml_prompt(messages, adapter))
         }
@@ -99766,6 +100006,83 @@ mod tests {
 
     static TEST_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    #[test]
+    fn openai_compatible_snapshots_bind_huggingface_revision_and_lfs_identity() {
+        let revision = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let mut artifact: catalog::CatalogArtifact = serde_json::from_value(json!({
+            "engine": "openai-compatible",
+            "source": {
+                "kind": "huggingface", "repo": "TracNetwork/mayhem-catalog-test",
+                "revision": "c".repeat(40)
+            },
+            "upstream_source": {
+                "kind": "huggingface", "repo": "publisher/checkpoint", "revision": revision
+            },
+            "path": "snapshot-manifest.json",
+            "artifact_root_kind": "blake3_merkle_v1",
+            "artifact_root": "d".repeat(64),
+            "weights_bytes": 5
+        }))
+        .unwrap();
+        let mut binding: mayhem_engine::OpenAiCompatibleRuntimeBinding = serde_json::from_value(
+            serde_json::from_str::<Value>(include_str!(
+                "../../../catalog/drafts/qwen3.8-flash-next-nvfp4/runtime-binding.template.json"
+            ))
+            .unwrap()["openai_compatible"]
+                .clone(),
+        )
+        .unwrap();
+        binding.model_snapshot_file_count = 1;
+        let mut manifest = OpenAiCompatibleSnapshotManifest {
+            schema: 1,
+            source: "huggingface".to_owned(),
+            repo: "publisher/checkpoint".to_owned(),
+            source_revision: revision.clone(),
+            canonical_hf_revision: revision.clone(),
+            total_bytes: 5,
+            files: vec![OpenAiCompatibleSnapshotFile {
+                path: "model.safetensors".to_owned(),
+                size: 5,
+                sha256: sha256.clone(),
+                hf_oid: sha256,
+                hf_oid_kind: "sha256".to_owned(),
+            }],
+        };
+        validate_openai_compatible_snapshot_manifest_for_artifact(&artifact, &binding, &manifest)
+            .unwrap();
+
+        manifest.source_revision = artifact.source.revision.clone();
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("must equal the signed upstream commit"));
+
+        manifest.source_revision = revision;
+        manifest.files[0].hf_oid = "e".repeat(64);
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("LFS oid does not match"));
+
+        manifest.source = "modelscope".to_owned();
+        manifest.source_revision = "legacy-source-revision".to_owned();
+        validate_openai_compatible_snapshot_manifest_for_artifact(&artifact, &binding, &manifest)
+            .unwrap();
+
+        // A manifest must bind the catalog's upstream, never silently fall back to the mirror.
+        artifact.upstream_source = None;
+        assert!(validate_openai_compatible_snapshot_manifest_for_artifact(
+            &artifact, &binding, &manifest
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("upstream identity does not match"));
+    }
     fn hydrated_intercom_runtime_available_for_test() -> bool {
         let node_modules = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -116257,9 +116574,9 @@ esac
         });
         let sealed =
             provider_seal_local_contract_request(&body, &terms.adapter, &terms.model_id).unwrap();
-        let prompt = provider_engine_tokenize_prompt(&terms, &sealed).unwrap();
-        assert!(prompt.contains("exact tokenizer marker"));
-        assert_ne!(prompt, "exact tokenizer marker");
+        let request = provider_engine_tokenize_request(&terms, &sealed).unwrap();
+        assert!(request.prompt.contains("exact tokenizer marker"));
+        assert_ne!(request.prompt, "exact tokenizer marker");
     }
 
     #[test]
@@ -119583,6 +119900,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let body = json!({
             "messages": [{ "role": "user", "content": "sample" }],
@@ -119608,6 +119926,68 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert_eq!(request.frequency_penalty, Some(-0.5));
         assert_eq!(request.presence_penalty, Some(1.5));
         assert_eq!(request.seed, Some(77));
+    }
+
+    #[test]
+    fn qwen4_provider_keeps_native_message_rendering_and_agrees_on_effective_effort() {
+        let family = mayhem_proto::ENDPOINT_OPENAI_RESPONSES;
+        let mut adapter = catalog::CatalogAdapter::default();
+        adapter.chat_template_id = mayhem_proto::CHAT_TEMPLATE_QWEN4.to_owned();
+        adapter.specialities = serde_json::from_value(json!([
+            {"name":"reasoning_effort","mechanism":"enum","default_level":"high",
+             "levels":[{"name":"off","rank":0,"native_value":"off"},{"name":"high","rank":1,"native_value":"high"}],
+             "research_evidence":["Qwen4 low/high/xhigh/off"]},
+            {"name":"preserve_thinking","mechanism":"boolean","default_level":"preserve",
+             "levels":[{"name":"latest_only","rank":0,"native_value":false},{"name":"preserve","rank":1,"native_value":true}],
+             "research_evidence":["Qwen4 thinking history"]}
+        ])).unwrap();
+        let mut contract = mayhem_proto::endpoint_family_contract_template(family).unwrap();
+        for name in ["reasoning_effort", "preserve_thinking"] {
+            contract.speciality_mappings.insert(
+                name.to_owned(),
+                mayhem_proto::EndpointSpecialityMapping {
+                    request_path: name.to_owned(),
+                    native_path: name.to_owned(),
+                    target: mayhem_proto::EndpointSpecialityTarget::ChatTemplateKwarg,
+                    selector: Default::default(),
+                },
+            );
+        }
+        adapter.endpoint_families = vec![contract];
+        let sampling = serde_json::from_value(json!({"temperature":1.0,"repeat_penalty":1.0,
+            "repeat_penalty_adjustable":true,"reasoning_effort_overrides":{"off":{"temperature":0.7}}})).unwrap();
+        let body = json!({"enable_thinking":false,"preserve_thinking":false,"repeat_penalty":1.2,"input":[
+            {"role":"user","content":"first task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"older hidden text"}]},
+            {"role":"assistant","content":"old answer"},
+            {"role":"user","content":"new task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"current tool reasoning"}]},
+            {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_a","output":"tool result"}
+        ]});
+        let selected = provider_request_speciality_selection(family, &body, &adapter).unwrap();
+        assert_eq!(selected["reasoning_effort"], "off");
+        assert_eq!(selected["preserve_thinking"], "latest_only");
+        let request = provider_engine_request_from_endpoint_body_with_sampling(
+            family, &body, &adapter, &sampling,
+        )
+        .unwrap();
+        assert!(request.prompt.is_empty());
+        assert_eq!(
+            request.messages[3]["reasoning_content"],
+            "current tool reasoning"
+        );
+        assert_eq!(request.messages[3]["tool_calls"][0]["id"], "call_a");
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.repeat_penalty, Some(1.2));
+        assert_eq!(request.speciality_parameters[0].value, "off");
+        let sealed = json!({"mayhem_contract":{"endpoint_family":family},"contract_request":body});
+        let accounting_text = provider_session_prompt_text(&sealed, &adapter);
+        assert!(!accounting_text.contains("older hidden text"));
+        assert!(accounting_text.contains("current tool reasoning"));
+        let mut conflicting = sealed["contract_request"].clone();
+        conflicting["reasoning"] = json!({"effort":"high"});
+        assert!(provider_request_speciality_selection(family, &conflicting, &adapter).is_err());
     }
 
     #[test]
@@ -121329,6 +121709,143 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
+    fn gemma_endpoint_calibration_validates_signed_frame_arrays() {
+        let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.model_id == "google/gemma-4-E4B-it")
+            .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts =
+            load_canary_prompts_checked(Some(&canaries_dir), &model.canary.set_id, None, false)
+                .unwrap();
+        let contract = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+            .unwrap();
+        let (substitutions, fixtures) = catalog_endpoint_calibration_fixtures(model, &prompts);
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+        let (case, raw) = cases
+            .iter()
+            .filter(|case| case.expect_accept)
+            .find_map(|case| {
+                let raw = mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions)
+                    .unwrap();
+                raw.pointer("/messages/0/content/0/video/frames")?;
+                Some((case, raw))
+            })
+            .unwrap();
+        assert_eq!(
+            catalog_endpoint_calibration_materialize_request(contract, case, raw.clone(), &fixtures)
+                .unwrap(),
+            raw
+        );
+        mayhem_proto::validate_endpoint_request(contract, &raw).unwrap();
+        assert_eq!(provider_chat_media_stats(&raw).unwrap().video_count, 1);
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
+
+        for invalid_video in [
+            json!({"fps": 1, "num_frames": 1}),
+            json!({"fps": 1, "num_frames": 2, "frames": [substitutions["$IMAGE_DATA_URL"]]}),
+            json!({"fps": 1, "num_frames": 1, "frames": ["https://example.invalid/frame.png"]}),
+            json!({"fps": 1, "num_frames": 1, "frames": [substitutions["$IMAGE_DATA_URL"]],
+                   "content_type": "video/mp4", "data": "aGVsbG8="}),
+        ] {
+            let mut invalid = raw.clone();
+            invalid["messages"][0]["content"][0]["video"] = invalid_video;
+            assert!(catalog_endpoint_calibration_materialize_request(
+                contract, case, invalid.clone(), &fixtures,
+            )
+            .is_err());
+            let mut rejected = case.clone();
+            rejected.expect_accept = false;
+            assert_eq!(
+                catalog_endpoint_calibration_materialize_request(
+                    contract, &rejected, invalid.clone(), &fixtures,
+                )
+                .unwrap(),
+                invalid
+            );
+            assert!(provider_chat_media_stats(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen4_endpoint_calibration_preserves_bounded_inline_video() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let contract: mayhem_proto::EndpointFamilyContract = serde_json::from_value(
+            surface["adapter"]["endpoint_families"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|contract| contract["family"] == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT)
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts = load_canary_prompts_checked(
+            Some(&canaries_dir),
+            surface["canary"]["set_id"].as_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut substitutions = BTreeMap::from([(
+            "$MODEL".to_owned(),
+            json!(mayhem_proto::QWEN4_NATIVE_MODEL_ID),
+        )]);
+        for prompt in &prompts {
+            for message in &prompt.messages {
+                collect_endpoint_media_fixture_substitutions(message, &mut substitutions);
+            }
+        }
+        let fixtures = CatalogEndpointCalibrationFixtures {
+            video_base64: substitutions["$VIDEO_BASE64"].as_str().map(str::to_owned),
+            audio: None,
+            workflow_input_files: None,
+            audio_by_content_type: BTreeMap::new(),
+        };
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(&contract).unwrap();
+        let case = cases
+            .iter()
+            .find(|case| {
+                case.expect_accept
+                    && case.case_kind.starts_with("accepted_value_")
+                    && case.mutations.first().is_some_and(|mutation| {
+                        mutation.path == "messages.content.video.content_type"
+                    })
+            })
+            .unwrap();
+        let raw =
+            mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions).unwrap();
+        let request =
+            catalog_endpoint_calibration_materialize_request(&contract, case, raw, &fixtures)
+                .unwrap();
+        mayhem_proto::validate_endpoint_request(&contract, &request).unwrap();
+        let video = &request["messages"][0]["content"][0]["video"];
+        assert_eq!(video["data"], substitutions["$VIDEO_BASE64"]);
+        assert_eq!(video["content_type"], "video/mp4");
+        assert_eq!(video.as_object().unwrap().len(), 2);
+        assert!(provider_chat_media_stats(&request).unwrap().video_max_frames > 0);
+
+        for invalid_video in [
+            json!({"content_type": "video/mp4", "data": "aGVsbG8="}),
+            json!({"frames": [substitutions["$IMAGE_DATA_URL"]]}),
+        ] {
+            let mut invalid = request.clone();
+            invalid["messages"][0]["content"][0]["video"] = invalid_video;
+            assert!(provider_chat_media_stats(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn qwen_endpoint_calibration_materializes_partial_hf_video_rows() {
         fn video_descriptor(request: &Value) -> &Map<String, Value> {
             request["messages"]
@@ -121503,6 +122020,73 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             .unwrap();
             assert_eq!(video_descriptor(&materialized)[key], explicit);
         }
+    }
+
+    #[test]
+    fn needle_endpoint_calibration_keeps_tool_instructions_in_one_message() {
+        let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.model_id == "Cactus-Compute/needle")
+            .unwrap();
+        let contract = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS)
+            .unwrap();
+        let canaries_dir = repo_path("catalog/canaries").unwrap();
+        let prompts =
+            load_canary_prompts_checked(Some(&canaries_dir), &model.canary.set_id, None, false)
+                .unwrap();
+        let (substitutions, fixtures) = catalog_endpoint_calibration_fixtures(model, &prompts);
+        let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+        let (case, mut raw) = cases
+            .iter()
+            .filter(|case| case.expect_accept && case.attributes == ["tools"])
+            .find_map(|case| {
+                let raw = mayhem_proto::materialize_endpoint_calibration_request(case, &substitutions)
+                    .unwrap();
+                (!raw["tools"].as_array()?.is_empty()).then_some((case, raw))
+            })
+            .unwrap();
+        for content in [
+            json!("What is the weather in Berlin?"),
+            json!([{"type": "text", "text": "What is the weather in Berlin?"}]),
+        ] {
+            raw["messages"][0]["content"] = content;
+            let request = catalog_endpoint_calibration_materialize_request(
+                contract, case, raw.clone(), &fixtures,
+            )
+            .unwrap();
+            mayhem_proto::validate_endpoint_request(contract, &request).unwrap();
+            assert_eq!(request["messages"].as_array().unwrap().len(), 1);
+            assert_eq!(request["tools"], raw["tools"]);
+            assert_eq!(request.get("tool_choice"), raw.get("tool_choice"));
+            assert!(request["messages"][0]["content"]
+                .to_string()
+                .contains("What is the weather in Berlin?"));
+            assert!(request["messages"][0]["content"]
+                .to_string()
+                .contains("Return the function call immediately"));
+        }
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
+
+        let mut rejected = case.clone();
+        rejected.expect_accept = false;
+        raw["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role": "user", "content": "Unapproved second message"}));
+        assert_eq!(
+            catalog_endpoint_calibration_materialize_request(
+                contract, &rejected, raw.clone(), &fixtures,
+            )
+            .unwrap(),
+            raw
+        );
+        assert!(mayhem_proto::validate_endpoint_request(contract, &raw).is_err());
     }
 
     #[test]
@@ -122106,28 +122690,21 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
-    fn candidate_z_image_reference_endpoint_calibration_is_complete() {
+    fn z_image_reference_endpoint_calibration_is_complete() {
         let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
-        let mut model = catalog
+        let model = catalog
             .models
             .iter()
             .find(|model| model.model_id == "tongyi/z-image-turbo")
-            .unwrap()
-            .clone();
-        let family = mayhem_proto::ENDPOINT_OPENAI_IMAGE_GENERATIONS;
-        let template = mayhem_proto::endpoint_family_contract_template(family).unwrap();
+            .unwrap();
         let contract = model
             .adapter
             .endpoint_families
-            .iter_mut()
-            .find(|contract| contract.family == family)
+            .iter()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_IMAGE_GENERATIONS)
             .unwrap();
         for name in ["input_reference", "strength"] {
-            contract.request_attributes.push(name.to_owned());
-            contract.request_attribute_specs.insert(
-                name.to_owned(),
-                template.request_attribute_specs[name].clone(),
-            );
+            assert!(contract.request_attributes.iter().any(|path| path == name));
         }
         let reference = format!(
             "data:image/png;base64,{}",
@@ -122140,7 +122717,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             "strength": 0.6, "size": "1024x1024", "steps": 9, "cfg_scale": 0.0,
         }))
         .unwrap()];
-        catalog_endpoint_calibration_preflight(&model, &prompts).unwrap();
+        catalog_endpoint_calibration_preflight(model, &prompts).unwrap();
         let mut backend = FakeEngineBackend::new("")
             .with_artifact_chunks(vec![ArtifactChunk {
                 artifact_id: "image-1".to_owned(),
@@ -122153,7 +122730,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         let (artifact_name, artifact) = model.artifacts.iter().next().unwrap();
         let report = catalog_endpoint_calibration_report(
             &mut backend,
-            &model,
+            model,
             artifact_name,
             artifact,
             &prompts,
@@ -125620,6 +126197,37 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             .expect("engine request")
             .grammar
             .is_none());
+    }
+
+    #[test]
+    fn provider_engine_session_response_normalizes_qwen4_named_tool_stop() {
+        let adapter = catalog::CatalogAdapter {
+            chat_template_id: "qwen4".to_owned(),
+            tool_call_strategy: "openai_tool_calls".to_owned(),
+            ..catalog::CatalogAdapter::default()
+        };
+        let body = json!({
+            "model": mayhem_proto::QWEN4_NATIVE_MODEL_ID,
+            "messages": [{"role":"user","content":"Look up spruce."}],
+            "tools": [{"type":"function","function":{"name":"lookup_fixture","strict":true,
+                "parameters":{"type":"object","properties":{"slug":{"type":"string"}},
+                    "required":["slug"],"additionalProperties":false}}}],
+            "tool_choice": {"type":"function","function":{"name":"lookup_fixture"}}
+        });
+        let mut backend = FakeEngineBackend::new(
+            r#"{"tool_calls":[{"id":"call-qwen4","type":"function","function":{"name":"lookup_fixture","arguments":"{\"slug\": \"spruce\"}"}}]}"#,
+        )
+        .with_backend_id("openai-compatible");
+        assert_eq!(backend.output.finish_reason, mayhem_engine::FinishReason::Stop);
+        let output = provider_engine_session_response(&mut backend, &adapter, &body, None).unwrap();
+        assert_eq!(output.finish_reason, "tool_calls");
+        assert_eq!(output.tools.len(), 1);
+        assert_eq!(output.tools[0]["id"], "call-qwen4");
+        assert_eq!(output.tools[0]["name"], "lookup_fixture");
+
+        backend.output.text = "No call was returned.".to_owned();
+        let error = provider_engine_session_response(&mut backend, &adapter, &body, None).unwrap_err();
+        assert!(format!("{error:#}").contains("valid required tool call"));
     }
 
     #[test]
@@ -133746,6 +134354,7 @@ State initialization...
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let canaries_dir = test_canary_dir_with_prompts(
             &model.canary.set_id,
@@ -133803,6 +134412,7 @@ State initialization...
             repeat_penalty: Some(1.0),
             frequency_penalty: Some(0.0),
             presence_penalty: Some(0.0),
+            ..Default::default()
         };
         for contract in &mut model.adapter.endpoint_families {
             let top_k = contract
@@ -133938,6 +134548,7 @@ State initialization...
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            ..Default::default()
         };
         let canaries_dir = test_canary_dir_with_prompts(
             &model.canary.set_id,
@@ -136886,6 +137497,41 @@ State initialization...
     }
 
     #[test]
+    fn artifact_stage_plan_allows_only_an_identical_shared_download_manifest() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../mayhem-proto/test-data/managed-execution-mode.json"
+        )).unwrap();
+        let runtime: mayhem_engine::OpenAiCompatibleRuntimeBinding =
+            serde_json::from_value(fixture["profile"]["runtime"].clone()).unwrap();
+        let mut catalog = test_catalog(&"aa".repeat(32));
+        let artifact = catalog.models[0].artifacts.get_mut("gguf-q4_k_m").unwrap();
+        artifact.engine = "openai-compatible".into();
+        artifact.path = "download-manifest.json".into();
+        artifact.source_sha256 = Some(runtime.snapshot_manifest_sha256.clone());
+        let name = runtime.snapshot_manifest_sidecar.clone();
+        let sidecar = catalog::CatalogArtifactSidecar {
+            source: artifact.source.clone(), upstream_source: None, path: artifact.path.clone(),
+            artifact_root: "12".repeat(32), artifact_root_kind: "blake3_merkle_v1".into(),
+            weights_bytes: 125, source_sha256: runtime.snapshot_manifest_sha256.clone(),
+        };
+        artifact.sidecars.insert(name.clone(), sidecar);
+        artifact.openai_compatible = Some(runtime);
+        let stage = |artifact: &catalog::CatalogArtifact| catalog_artifact_stage_mirror_command(
+            Path::new("/source"), &artifact.source, artifact, Path::new("/stage/download-manifest.json")
+        );
+        let plan = stage(artifact).unwrap();
+        assert_eq!(plan.shell.matches("prebuilt weights source").count(), 1);
+        assert!(!plan.shell.contains("prebuilt snapshot_manifest source"));
+        artifact.sidecars.get_mut(&name).unwrap().source_sha256 = "77".repeat(32);
+        assert!(stage(artifact).is_err());
+        artifact.sidecars.get_mut(&name).unwrap().source_sha256 = artifact.source_sha256.clone().unwrap();
+        artifact.sidecars.get_mut(&name).unwrap().upstream_source = Some(catalog::SourceRef {
+            repo: "other/source".into(), ..artifact.source.clone()
+        });
+        assert!(stage(artifact).is_err());
+    }
+
+    #[test]
     fn artifact_stage_plan_mirrors_prebuilt_gguf_and_declared_mmproj() {
         let mut catalog = test_catalog(&"aa".repeat(32));
         catalog.models[0].tier = "launch".to_owned();
@@ -139158,6 +139804,41 @@ State initialization...
         )
         .unwrap();
 
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn catalog_extension_signing_guard_rejects_existing_row_and_profile_mutations() {
+        let temp = test_temp_dir("mayhem-catalog-extension-signing");
+        let base_path = temp.join("base.json");
+        let candidate_path = temp.join("candidate.json");
+        let root = "22".repeat(32);
+        let base = json!({"models": [{"model_id":"test/keep","artifacts":{"nvfp4":{"artifact_root":"11".repeat(32)}}}]});
+        write_json_file(&base_path, &base).unwrap();
+        let mut additive = base.clone();
+        additive["model_extensions"] = json!({"schema_version":1,"versions":{"0.2.317":{
+            "models":[{"model_id":"test/new","min_app_version":"0.2.317","artifacts":{"nvfp4":{"artifact_root":root}}}],
+            "generation_execution_profiles": {(root.clone()): {"proof":"new"}}
+        }}});
+        write_json_file(&candidate_path, &additive).unwrap();
+        validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false).unwrap();
+
+        write_json_file(&base_path, &additive).unwrap();
+        let mut candidate = additive.clone();
+        candidate["model_extensions"]["versions"]["0.2.317"]["generation_execution_profiles"][&root]["proof"] = json!("drift");
+        write_json_file(&candidate_path, &candidate).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("unapproved generation execution profile changes"));
+
+        let mut candidate = additive.clone();
+        candidate["model_extensions"]["versions"]["0.2.317"]["models"][0]["artifacts"]["nvfp4"]["revision"] = json!("drift");
+        write_json_file(&candidate_path, &candidate).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("unapproved changes to existing model"));
+
+        write_json_file(&candidate_path, &base).unwrap();
+        assert!(validate_additive_catalog_update(&base_path, &candidate_path, &BTreeSet::new(), false)
+            .unwrap_err().to_string().contains("refuses to remove existing model"));
         let _ = fs::remove_dir_all(temp);
     }
 
@@ -142943,6 +143624,7 @@ State initialization...
             vllm_execution_profiles: BTreeMap::new(),
             vllm_execution_modes: BTreeMap::new(),
             managed_execution_modes: BTreeMap::new(),
+            deferred_model_versions: BTreeMap::new(),
             models: vec![catalog::CatalogModel {
                 model_id: "test/model@4bit".to_owned(),
                 model_class: DEFAULT_MODEL_CLASS.to_owned(),

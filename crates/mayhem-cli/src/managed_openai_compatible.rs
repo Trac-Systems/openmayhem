@@ -15,7 +15,12 @@ const IMAGE: &str =
     "lmsysorg/sglang@sha256:12d3392bdc8be8d35e9a95f191df6aef99c5114bdbefd41bfdc7e760e6d25ec1";
 pub(crate) const GB10_RUNTIME_ID: &str = "sglang-gb10";
 pub(crate) const GB10_CONTAINER_MEMORY_BYTES: u64 = 112 * 1024 * 1024 * 1024;
+pub(crate) const QWEN4_GB10_RUNTIME_ID: &str = "vllm-qwen4-gb10";
+pub(crate) const QWEN4_GB10_SLOT_COUNT: u32 = 1;
+pub(crate) const QWEN4_GB10_RECIPE_SHA256: &str =
+    "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5";
 mod gb10;
+mod qwen4;
 mod recovery;
 pub(crate) use recovery::recover_abandoned_runtime;
 const SOURCE_FORMAT: &str = "pennyroyal_source_bundle_tar_gzip_v1";
@@ -45,6 +50,7 @@ const PLE_READER_WHEEL_SHA256: &str =
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum ManagedRuntimeRecipeV1 {
     Gb10SglangV1(gb10::Recipe),
+    Gb10Qwen4VllmV1(qwen4::Recipe),
     PennyroyalFlashNextFrspecV1 {
         schema_version: u32,
         profile_version: u32,
@@ -159,6 +165,7 @@ pub(crate) struct ManagedRuntimeInputs<'a> {
     pub snapshot_manifest_sha256: &'a str,
     pub snapshot_file_count: u32,
     pub snapshot_total_bytes: u64,
+    pub runtime_id: &'a str,
     pub runtime_revision: &'a str,
     pub container_image_digest: &'a str,
     pub max_concurrent: u32,
@@ -275,6 +282,7 @@ pub(crate) fn prepare_managed_runtime(
         serde_json::from_slice(&recipe_bytes).context("parsing strict managed runtime recipe")?;
     let recipe = match recipe {
         ManagedRuntimeRecipeV1::Gb10SglangV1(recipe) => return gb10::prepare(inputs, recipe),
+        ManagedRuntimeRecipeV1::Gb10Qwen4VllmV1(recipe) => return qwen4::prepare(inputs, recipe),
         legacy => legacy,
     };
     platform_preflight()?;

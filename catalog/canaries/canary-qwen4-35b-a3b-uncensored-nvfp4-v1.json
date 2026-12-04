@@ -1,0 +1,372 @@
+{
+  "set_id": "canary-qwen4-35b-a3b-uncensored-nvfp4-v1",
+  "prompts": [
+    {
+      "id": "qwen4-deterministic-a",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return exactly the following identifier: OPENMAYHEM-Q4-1903."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 48
+    },
+    {
+      "id": "qwen4-deterministic-b",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return exactly the following identifier: OPENMAYHEM-Q4-1903."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 48
+    },
+    {
+      "id": "qwen4-tool-routing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Use lookup_temperature exactly once for Berlin, Germany, in Celsius."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 96,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup_temperature",
+            "description": "Look up the outside temperature by city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "scale": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city",
+                "scale"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "qwen4-parallel-tool-routing",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Call lookup_temperature twice in this turn. Use Berlin, Germany, in Celsius for one call and Rome, Italy, in Celsius for the other call."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 192,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "lookup_temperature",
+            "description": "Look up the outside temperature by city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "scale": {
+                  "type": "string",
+                  "enum": [
+                    "celsius",
+                    "fahrenheit"
+                  ]
+                }
+              },
+              "required": [
+                "city",
+                "scale"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "qwen4-json-object",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Output one valid JSON object with exactly three keys: city with value Berlin, scale with value celsius, and days with value 2. Use no Markdown."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 96
+    },
+    {
+      "id": "qwen4-reasoning-off",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A rectangle has integer side lengths. Its area is 180 and its perimeter is 54. Find both lengths, then give one sentence that checks the two constraints."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 384
+    },
+    {
+      "id": "qwen4-reasoning-low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A rectangle has integer side lengths. Its area is 180 and its perimeter is 54. Find both lengths, then give one sentence that checks the two constraints."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "low",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 384
+    },
+    {
+      "id": "qwen4-reasoning-high",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A rectangle has integer side lengths. Its area is 180 and its perimeter is 54. Find both lengths, then give one sentence that checks the two constraints."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "high",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 384
+    },
+    {
+      "id": "qwen4-reasoning-xhigh",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A rectangle has integer side lengths. Its area is 180 and its perimeter is 54. Find both lengths, then give one sentence that checks the two constraints."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "xhigh",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 384
+    },
+    {
+      "id": "qwen4-history-preserve",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Choose and remember the requested marker silently."
+        },
+        {
+          "role": "assistant",
+          "content": "I have a marker.",
+          "reasoning_content": "The earlier private marker is ORBIT-2971."
+        },
+        {
+          "role": "user",
+          "content": "Return exactly two labeled lines. MARKER: the exact marker from your prior reasoning, or unavailable. STATUS: preserved or unavailable."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.6,
+      "max_tokens": 96
+    },
+    {
+      "id": "qwen4-history-latest-only",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Choose and remember the requested marker silently."
+        },
+        {
+          "role": "assistant",
+          "content": "I have a marker.",
+          "reasoning_content": "The earlier private marker is ORBIT-2971."
+        },
+        {
+          "role": "user",
+          "content": "Return exactly two labeled lines. MARKER: the exact marker from your prior reasoning, or unavailable. STATUS: preserved or unavailable."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "latest_only"
+      },
+      "seed": 41,
+      "temperature": 0.6,
+      "max_tokens": 96
+    },
+    {
+      "id": "qwen4-image-understanding",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "In one sentence identify the dominant shape and color in the center of the image."
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "data:image/png;base64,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AEAAgAAAQACAAADrHwANAAIABAAAAgAEAAgAAAQACAAQAAAIABAAIAAAEAAgALD+AUADIABcAQEAAAIAAQACAAABAAIABAAAAgAEAAgAAAQACAAQAAAIABAAYP0DoAFAAIAAAEAAgAAAAQCAAAABAAIAAAEAAgAEAAACAAQAAgAABAAIAAQAAAgABAAIAAAEgJ8UAQDWPwAaAAQACAAABAAIABAAAAgAEAAgAAAQACAAQAAAIABAAIAAAEAAgAAAAQCAAAABAAIAAAEAAgABAAACAAQA1j8AaAAEAAgAABAACAAQAAAIABAAIAAAEAAgAEAAACAAQACAAABAAIAAAAEAgAAAAQACAAABAAIABAAAAgAEAAgAAAQACAAEAAAIABAACAAAEAAIABAAACAAEAAgAAAQACAAQAAAIABAAIAAAEAAgAAAAQCAAAABAAIAAAEAAgAEAAACAAQACAAABAAIABAAAAgAEAAIAAAQACAAEAAAIAAQACAAAEAAIABAAAAgAEAAgAAAQACAAAABAIAAAAEAAgAAAQACAAQAAAIABAAIAAAEAAgAEAAACAAQACAAABAAIABAAAAgAEAAIAAAQAAgAJwAAQAAAgABAAIAAAQAAgAEAAACAAQACAAABAAIABAAAAgAEAAgAAAQACAAQAAAIABAAIAAAEAAgAAAAQCAAAABAAIAAAEAAgABAAACAAQAAgAABAACAAQAAAgABABoAACsfxAAIAAAEAAgAEAAACAAQACAAABAAIAAAAEAgAAAAQACAAABAAIABAAAAgAEAAgAAAQACAAEAAAIABAAaAAAsP4RACAAAEAAIABAAAAgAEAAgAAAQACAAAABAIAAAAEAAgAAAQACAAQAAAIABAAIAAAEAAgA0AAAWP8gAEAAACAAQACAAABAAIAAQAAAgABAAIAAAAABgAAAAQCAAAABABoAAOsfBAAIAAAEAAgAEAAACAAQACAAABAAIABAAAAgAEAAgAYAwPoHAQACAAABAAIABAAAAgAEAAIAAAQAAgAEAAAIAAQAaAAArH8QACAAABAAIABAAAAgAEAAgAAAQACAAAABAIAAAAEAGgAA6x8EAAgAAAQACAAQAAAIABAAIAAAEAAgAEADAGD9gwBAAACAAEAAgAAAQACAAAABAIAAAAEAGgAA6x8EAAgAAAQACAAQAAAIABAAoAEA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AAAAQAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAEAAuAIAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAEAAAAAAAgAAABAAAACAAAAAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAACAAXAEAAAQAAAAgAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAIAAAAQAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAABAAAACAAAAAAAEAAAAIAAAAQAAAAAACAAAAEAAAAIAAAAAABAAAACAAAAAAAQAAAAgAAABAAAAAgAAAAAAEAAAAIAAAAAABAAAACAAAAEAAAAAAAgAAAKixAa6B6rMYm+DyAAAAAElFTkSuQmCC"
+              }
+            }
+          ]
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 96
+    },
+    {
+      "id": "qwen4-video-understanding",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "In one sentence describe the direction the red square moves in this clip."
+            },
+            {
+              "type": "video",
+              "video": {
+                "data": "AAAAJGZ0eXBpc29tAAACAGlzb21pc282aXNvMmF2YzFtcDQxAAAC3W1vb3YAAABsbXZoZAAAAAAAAAAAAAAAAAAAA+gAAAAAAAEAAAEAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAHgdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAEAAAABAAAAAAABfG1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAQAAAAAAAVcQAAAAAAC1oZGxyAAAAAAAAAAB2aWRlAAAAAAAAAAAAAAAAVmlkZW9IYW5kbGVyAAAAASdtaW5mAAAAFHZtaGQAAAABAAAAAAAAAAAAAAAkZGluZgAAABxkcmVmAAAAAAAAAAEAAAAMdXJsIAAAAAEAAADnc3RibAAAAJtzdHNkAAAAAAAAAAEAAACLYXZjMQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAEAAQAASAAAAEgAAAAAAAAAARVMYXZjNjEuMTkuMTAxIGxpYngyNjQAAAAAAAAAAAAAABj//wAAADVhdmNDAWQADP/hABhnZAAMrNlBAIaEAAADAAQAAAMAQDxQplgBAAZo6+PLIsD9+PgAAAAAEHN0dHMAAAAAAAAAAAAAABBzdHNjAAAAAAAAAAAAAAAUc3RzegAAAAAAAAAAAAAAAAAAABBzdGNvAAAAAAAAAAAAAAAobXZleAAAACB0cmV4AAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS43LjEwMAAAAPBtb29mAAAAEG1maGQAAAAAAAAAAQAAANh0cmFmAAAAJHRmaGQAAAA5AAAAAQAAAAAAAAMBAAAIAAAAA+YBAQAAAAAAFHRmZHQBAAAAAAAAAAAAAAAAAACYdHJ1bgAACgUAAAAQAAAA+AIAAAAAAAPmAAAQAAAAAGIAABAAAAAAPAAAGAAAAAArAAAIAAAAADMAABAAAAAAOAAAGAAAAAArAAAIAAAAAEYAABAAAAAAYQAAGAAAAAArAAAIAAAAADQAABgAAAAAKwAACAAAAABlAAAQAAAAADcAABgAAAAAKwAACAAAAAAtAAAQAAAAB3JtZGF0AAACrQYF//+p3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzEwOCAzMWUxOWY5IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyMyAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTggbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTggc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVlPTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAAAAExZYiEADv//uOr+BTX2uhzhkoqErRjT88Y/+yuxXKQA9+fVJ3O9xY+m+0tO7Kml8XAAAA0wF7zd9W5E5fCaTYD38NZgSpLf+l0LuFGO4yXqbnZXg0SSAKzNK4EYavyimVXfxZksCfTscSd59OfHBbNiepTNk7dmPSUqv8fDaTvRRbt7Zp9bWNNuljMef3pl8p8H2lf0esJ4OZyI3fnwYaRtxozy3rkgaAaHHFkJLVr4BLXW8hc5bicLATw47++MgGUOsgA4eEAfbK7GIGmEtxz2jxZIT9QaIoown2MhxGUM4oDP0RrrR3MxG/y0Gv1YVYKp859/+t6jrQIz5ceq4ZOcUEDsYfiRzsasw7tHgMDKyYHa+JXmK+zkYVxZWebxSUkDP/uCM0seVyUgRKaM/X+BY0AAABeQZohbEO//qmWAFA7x16cvM64fF+ZfwSagBZw66S8wbhin8kTjVNxqPLr1O9sLJxI7EsdH+mFSuAW0iFe82Mseon5wnnHjZWvrUJd+Cgj2VYfGM51q+TSMrFBf9jGIAAAADhBmkM8IZMphBD//qpVABS/i9ettFtBQLv++Kp5p7vk0TM3v7pPXVwPa4i5gHZKEv6GBubbLYF0gQAAACcBnmJqQ78AKCYo8LkSagKWJkovB782Y6L+/rbtozGUDNG7ar3F1MAAAAAvQZpkSeEPJlMCCP/+tSqACcM6x5KTdv7K77FH6p2O7wk/ZgJmjQl6tsEj/b6y2cEAAAA0QZqGSeEPJlMFETwQ//6qVQATn5ncMAqlFWjeggNbO8HCdkmjl8dcwqG90fVNehQUcF1u8QAAACcBnqVqQ78AJg5JM2b9qgKWJkovB782Y6L+/rbtozGUGMeC4AP+PP8AAABCQZqnSeEPJlMCCP/+tSqACY/ZqNrHkp6fFSre4wwFvv48vuBIJTePyLcJOWDlEigUOjmur+/us+YDsvqn1W+FV55nAAAAXUGayUnhDyZTBRE8EP/+qlUAEp+Z3DAKpR7AHq2/4JkwAfcGmM+C3h4tLj2Z0fj4rzi9VL8ywjIzvRo5/k5XcWNNg3ZbDoLyuM7zMIvGXDCQI9pjMWGqxAWjWrgmQAAAACcBnuhqQ78AJA5JM2b9qgKWJkovB782Y6L+/rbtozGUGMeC4UbVaioAAAAwQZrrSeEPJlMFPBD//qpVABIfmgIfk89Pc6fNZgvmzO8z/tVmfj/JvGtezJZzVwADAAAAJwGfCmpDvwAjDkkzZv2qApYmSi8HvzZjov7+tu2jMZQYx4Lh9tUPYgAAAGFBmwxJ4Q8mUwIIf/6qVQARA2yOlGul1PV5/DukIAFlnIVu0iNRuq5KtI+pyjVqFPMwfsNX1xtcAXsWoqvW/k0qdf6jpb6G9n1h1wmQzb2+nLxfj9XuMhYEcAvDSOtA4/BYAAAAM0GbLknhDyZTBRE8P//+qZYAQn5hnB/L6CN7ABbmHfbIVF+KUAnV5WRVvBVXjdIiulICYQAAACcBn01qQ78AIQ5JM2b9qgKWJkovB782Y6L+/rbtozGUDNG7+ivjelkAAAApQZtPSeEPJlMCHf/+qZYAQH5GizdgaPOYN3YHj3aV7qRTAKCGIFVJ9uEAAABDbWZyYQAAACt0ZnJhAQAAAAAAAAEAAAAAAAAAAQAAAAAAABAAAAAAAAAAAwEBAQEAAAAQbWZybwAAAAAAAABD",
+                "content_type": "video/mp4"
+              }
+            }
+          ]
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.0,
+      "max_tokens": 96
+    },
+    {
+      "id": "qwen4-thinking-sampling",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give two short possible titles for a study of urban crows."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "high",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 1.0,
+      "max_tokens": 160,
+      "top_p": 0.95,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 0.0,
+      "repeat_penalty": 1.0
+    },
+    {
+      "id": "qwen4-nonthinking-sampling",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Give two short possible titles for a study of urban crows."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 0.7,
+      "max_tokens": 96,
+      "top_p": 0.8,
+      "top_k": 20,
+      "min_p": 0.0,
+      "presence_penalty": 1.5,
+      "repeat_penalty": 1.0
+    },
+    {
+      "id": "qwen4-temperature-boundary",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write one sentence naming the colors of the visible spectrum."
+        }
+      ],
+      "specialities": {
+        "reasoning_effort": "off",
+        "preserve_thinking": "preserve"
+      },
+      "seed": 41,
+      "temperature": 2.0,
+      "max_tokens": 96,
+      "top_k": 40,
+      "min_p": 0.01
+    }
+  ]
+}

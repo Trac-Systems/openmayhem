@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::managed_openai_compatible::{
+    QWEN4_GB10_RECIPE_SHA256, QWEN4_GB10_RUNTIME_ID, QWEN4_GB10_SLOT_COUNT,
+};
+
 const VERIFICATION_TOKEN_FINGERPRINT: &str = "token_fingerprint";
 const VERIFICATION_SEED_PERCEPTUAL_HASH: &str = "seed_perceptual_hash";
 const VERIFICATION_EMBEDDING_COSINE: &str = "embedding_cosine";
@@ -40,6 +44,11 @@ const MODEL_CLASS_DECISION: &str = "decision";
 const MAX_CATALOG_MODALITY_INFLIGHT_ITEMS: u32 = 1_024;
 const MAX_CATALOG_MODALITY_ITEMS_PER_REQUEST: u32 = 1_024;
 const MAX_VLLM_SPECULATIVE_TOKENS: u32 = 32;
+const QWEN4_GB10_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
+const QWEN4_GB10_RUNTIME_REVISION: &str = "f247de72ba79b767ef778ec3b8ae042f77f56c13";
+const QWEN4_GB10_RUNTIME_BUILD: &str = "0.1.dev26393+gf247de72b";
+const QWEN4_GB10_IMAGE_DIGEST: &str =
+    "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67";
 
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
@@ -60,6 +69,9 @@ pub struct CatalogVerifyReport {
     pub catalog_hash: String,
     pub key_id: String,
     pub model_count: usize,
+    // Existing ledger readers count the top-level rows, regardless of optional extensions.
+    #[serde(skip_serializing)]
+    pub(crate) anchor_counts: (usize, usize),
     pub dev_model_count: usize,
     pub launch_model_count: usize,
     pub artifact_count: usize,
@@ -119,6 +131,8 @@ pub(crate) struct CatalogDocument {
     #[serde(default)]
     pub(crate) managed_execution_modes: BTreeMap<String, BTreeMap<String, CatalogExecutionMode>>,
     pub(crate) models: Vec<CatalogModel>,
+    #[serde(skip)]
+    pub(crate) deferred_model_versions: BTreeMap<String, String>,
 }
 
 impl CatalogDocument {
@@ -474,6 +488,10 @@ pub(crate) struct CatalogSamplingProfile {
     pub(crate) frequency_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) reasoning_effort_overrides: BTreeMap<String, CatalogSamplingProfile>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) repeat_penalty_adjustable: bool,
 }
 
 impl CatalogSamplingProfile {
@@ -485,6 +503,8 @@ impl CatalogSamplingProfile {
             && self.repeat_penalty.is_none()
             && self.frequency_penalty.is_none()
             && self.presence_penalty.is_none()
+            && self.reasoning_effort_overrides.is_empty()
+            && !self.repeat_penalty_adjustable
     }
 }
 
@@ -857,6 +877,18 @@ fn default_canary_verification_method() -> String {
 }
 
 pub fn verify(options: VerifyOptions) -> Result<CatalogVerifyReport> {
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    verify_with_version(options, Some(&version))
+}
+
+pub(crate) fn verify_for_publication(options: VerifyOptions) -> Result<CatalogVerifyReport> {
+    verify_with_version(options, None)
+}
+
+fn verify_with_version(
+    options: VerifyOptions,
+    version: Option<&semver::Version>,
+) -> Result<CatalogVerifyReport> {
     let mut errors = Vec::new();
     let catalog_bytes = fs::read(&options.catalog_path)
         .with_context(|| format!("reading {}", options.catalog_path.display()))?;
@@ -873,7 +905,7 @@ pub fn verify(options: VerifyOptions) -> Result<CatalogVerifyReport> {
         }
     }
 
-    let catalog: CatalogDocument = match serde_json::from_slice(&catalog_bytes)
+    let (catalog, anchor_counts) = match decode_document_with_anchor_counts(&catalog_bytes, version)
         .with_context(|| format!("parsing {}", options.catalog_path.display()))
     {
         Ok(catalog) => catalog,
@@ -937,6 +969,7 @@ pub fn verify(options: VerifyOptions) -> Result<CatalogVerifyReport> {
         catalog_hash,
         key_id: signature.key_id,
         model_count: catalog.models.len(),
+        anchor_counts,
         dev_model_count,
         launch_model_count,
         artifact_count,
@@ -991,7 +1024,7 @@ pub(crate) fn verify_signed_catalog_base(
         }
     }
 
-    let catalog: CatalogDocument = serde_json::from_slice(&catalog_bytes)
+    let catalog = decode_document(&catalog_bytes, None)
         .with_context(|| format!("parsing signed base catalog {}", catalog_path.display()))?;
     let mut model_ids = BTreeSet::new();
     validate_catalog(&catalog, &mut errors);
@@ -1015,7 +1048,39 @@ pub(crate) fn verify_signed_catalog_base(
 
 pub(crate) fn load_document(path: &Path) -> Result<CatalogDocument> {
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    decode_document(&bytes, Some(&version)).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn decode_document(bytes: &[u8], version: Option<&semver::Version>) -> Result<CatalogDocument> {
+    Ok(decode_document_with_anchor_counts(bytes, version)?.0)
+}
+
+fn decode_document_with_anchor_counts(
+    bytes: &[u8],
+    version: Option<&semver::Version>,
+) -> Result<(CatalogDocument, (usize, usize))> {
+    let legacy: CatalogDocument = serde_json::from_slice(bytes)?;
+    let counts = (
+        legacy.models.len(),
+        legacy.models.iter().map(|model| model.artifacts.len()).sum(),
+    );
+    let raw: Value = serde_json::from_slice(bytes)?;
+    if raw.get("model_extensions").is_none() {
+        return Ok((legacy, counts));
+    }
+    let deferred_model_versions = version
+        .map(|version| mayhem_proto::deferred_catalog_models(&raw, version))
+        .transpose().map_err(anyhow::Error::msg)?.unwrap_or_default();
+    let visible = mayhem_proto::project_catalog_models(raw, version).map_err(anyhow::Error::msg)?;
+    let mut document: CatalogDocument = serde_json::from_value(visible)?;
+    document.deferred_model_versions = deferred_model_versions;
+    Ok((document, counts))
+}
+
+pub(crate) fn document_for_authoring(raw: Value) -> Result<CatalogDocument> {
+    let all_models = mayhem_proto::project_catalog_models(raw, None).map_err(anyhow::Error::msg)?;
+    Ok(serde_json::from_value(all_models)?)
 }
 
 fn failed_report(
@@ -1031,6 +1096,7 @@ fn failed_report(
         catalog_hash,
         key_id: signature.key_id,
         model_count: 0,
+        anchor_counts: (0, 0),
         dev_model_count: 0,
         launch_model_count: 0,
         artifact_count: 0,
@@ -1208,6 +1274,11 @@ fn validate_generation_execution_profile_values(
     bound_model: Option<&CatalogModel>,
     errors: &mut Vec<String>,
 ) {
+    if bound_model.is_some_and(|model| model.model_id == QWEN4_GB10_MODEL_ID) {
+        errors.push(format!(
+            "{label} Qwen4 GB10 uses single-slot execution without independent dispatch"
+        ));
+    }
     if profile.schema_version != 1 {
         errors.push(format!("{label}.schema_version must be 1"));
     }
@@ -2539,14 +2610,40 @@ fn validate_stable_diffusion_mapped_range(
 }
 
 fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
-    let sampling = &model.sampling;
+    validate_sampling_fields(&model.model_id, &model.sampling, errors);
+    for (effort, sampling) in &model.sampling.reasoning_effort_overrides {
+        if !model.adapter.specialities.iter().any(|descriptor| {
+            descriptor.name == "reasoning_effort"
+                && descriptor.levels.iter().any(|level| level.name == *effort)
+        }) || sampling.is_empty()
+            || !sampling.reasoning_effort_overrides.is_empty()
+            || sampling.repeat_penalty_adjustable
+        {
+            errors.push(format!(
+                "{} invalid sampling.reasoning_effort_overrides.{effort}",
+                model.model_id
+            ));
+        }
+        validate_sampling_fields(
+            &format!("{} reasoning effort {effort}", model.model_id),
+            sampling,
+            errors,
+        );
+    }
+}
+
+fn validate_sampling_fields(
+    model_id: &str,
+    sampling: &CatalogSamplingProfile,
+    errors: &mut Vec<String>,
+) {
     if sampling
         .temperature
         .is_some_and(|value| !value.is_finite() || !(0.0..=2.0).contains(&value))
     {
         errors.push(format!(
             "{} sampling.temperature must be finite and between 0 and 2",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2555,7 +2652,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.top_p must be finite and in (0, 1]",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2564,7 +2661,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.top_k must be between 0 and 1000000",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2573,7 +2670,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.min_p must be finite and between 0 and 1",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2582,7 +2679,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.repeat_penalty must be finite and in (0, 10]",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2591,7 +2688,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.frequency_penalty must be finite and between -2 and 2",
-            model.model_id
+            model_id
         ));
     }
     if sampling
@@ -2600,7 +2697,7 @@ fn validate_model_sampling(model: &CatalogModel, errors: &mut Vec<String>) {
     {
         errors.push(format!(
             "{} sampling.presence_penalty must be finite and between -2 and 2",
-            model.model_id
+            model_id
         ));
     }
 }
@@ -3657,12 +3754,24 @@ fn validate_model_adapter(model: &CatalogModel, errors: &mut Vec<String>) {
             | "llama3-instruct"
             | "qwen2.5-instruct"
             | "qwen3.5-instruct"
+            | mayhem_proto::CHAT_TEMPLATE_QWEN4
             | "smolvlm2-instruct"
             | "gemma4-instruct"
     ) {
         errors.push(format!(
             "{} adapter.chat_template_id is unsupported: {}",
             model.model_id, adapter.chat_template_id
+        ));
+    }
+    if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
+        && model
+            .artifacts
+            .values()
+            .any(|artifact| artifact.engine != "openai-compatible")
+    {
+        errors.push(format!(
+            "{} native Qwen4 needs an openai-compatible runtime",
+            model.model_id
         ));
     }
     if !matches!(
@@ -3823,14 +3932,72 @@ fn validate_model_specialities(model: &CatalogModel, errors: &mut Vec<String>) {
                 .iter()
                 .find(|level| level.name == descriptor.default_level)
                 .map(|level| &level.native_value);
+            let native_qwen4_control = model.adapter.chat_template_id
+                == mayhem_proto::CHAT_TEMPLATE_QWEN4
+                && mapping.selector == EndpointSpecialitySelector::Exact
+                && mapping.target == EndpointSpecialityTarget::ChatTemplateKwarg
+                && mapping.request_path == *name
+                && mapping.native_path == *name
+                && matches!(name.as_str(), "reasoning_effort" | "preserve_thinking");
+            let defer_to_descriptor = native_qwen4_control
+                && !contract
+                    .required_request_attributes
+                    .contains(&mapping.request_path);
+            let has_alternate_effort = native_qwen4_control
+                && name == "reasoning_effort"
+                && ["enable_thinking", "reasoning.effort"].iter().any(|path| {
+                    contract
+                        .request_attributes
+                        .iter()
+                        .any(|attribute| attribute == path)
+                });
+            let reasoning_object_sets_effort = contract
+                .request_attribute_specs
+                .get("reasoning")
+                .and_then(|spec| spec.default.as_ref())
+                .is_some_and(|default| default.get("effort").is_some());
+            if has_alternate_effort
+                && (reasoning_object_sets_effort
+                    || ["reasoning_effort", "enable_thinking", "reasoning.effort"]
+                        .iter()
+                        .any(|path| {
+                            contract
+                                .required_request_attributes
+                                .iter()
+                                .any(|attribute| attribute == path)
+                                || contract
+                                    .request_attribute_specs
+                                    .get(*path)
+                                    .is_some_and(|spec| spec.default.is_some())
+                        }))
+            {
+                errors.push(format!(
+                    "{} endpoint family {} must keep native Qwen4 effort controls optional without request defaults when alternate controls are declared",
+                    model.model_id, contract.family
+                ));
+            }
+            // An absent request default lets the Qwen4 encoder normalize explicitly
+            // supplied controls before the signed descriptor resolves omission.
+            let request_default_matches = |expected: Option<&Value>| {
+                (defer_to_descriptor && spec.default.is_none()) || spec.default.as_ref() == expected
+            };
+            let complete_boolean_domain = defer_to_descriptor
+                && name == "preserve_thinking"
+                && descriptor.mechanism == "boolean"
+                && spec.value_types == [EndpointValueType::Boolean]
+                && spec.enum_values.is_empty()
+                && expected_native_values.len() == 2
+                && expected_native_values.contains(&Value::Bool(false))
+                && expected_native_values.contains(&Value::Bool(true));
             let level_name_contract = spec.value_types == [EndpointValueType::String]
                 && spec.enum_values == expected_levels
-                && spec.default.as_ref() == Some(&Value::String(descriptor.default_level.clone()))
+                && request_default_matches(Some(&Value::String(descriptor.default_level.clone())))
                 && expected_levels
                     .iter()
                     .all(|level| spec.calibration_values.contains(level));
-            let native_value_contract = spec.enum_values == expected_native_values
-                && spec.default.as_ref() == default_native_value
+            let native_value_contract = (spec.enum_values == expected_native_values
+                || complete_boolean_domain)
+                && request_default_matches(default_native_value)
                 && expected_native_values
                     .iter()
                     .all(|value| spec.calibration_values.contains(value));
@@ -4184,6 +4351,55 @@ fn validate_speciality_calibrations(
     }
 }
 
+fn endpoint_template_for_model(
+    model: &CatalogModel,
+    family: &str,
+) -> Option<EndpointFamilyContract> {
+    let mut template = endpoint_contract_template(family)?;
+    if model.adapter.chat_template_id != mayhem_proto::CHAT_TEMPLATE_QWEN4 {
+        return Some(template);
+    }
+    let paths: &[&str] = match family {
+        mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS => &["enable_thinking"],
+        mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT => {
+            &["repeat_penalty"]
+        }
+        mayhem_proto::ENDPOINT_OPENAI_RESPONSES => &[
+            "enable_thinking",
+            "reasoning.effort",
+            "repeat_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "stop",
+        ],
+        _ => return Some(template),
+    };
+    let chat = endpoint_contract_template(mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS)
+        .expect("OpenAI Chat template is defined");
+    for path in paths {
+        let spec = match *path {
+            "enable_thinking" => {
+                mayhem_proto::EndpointAttributeSpec::new(EndpointValueType::Boolean)
+            }
+            "reasoning.effort" => {
+                let mut spec = mayhem_proto::EndpointAttributeSpec::new(EndpointValueType::String);
+                spec.enum_values = ["off", "low", "high", "xhigh"]
+                    .into_iter()
+                    .map(Value::from)
+                    .collect();
+                spec
+            }
+            path => chat.request_attribute_specs[path].clone(),
+        };
+        template.request_attributes.push((*path).to_owned());
+        template
+            .request_attribute_specs
+            .insert((*path).to_owned(), spec);
+    }
+    Some(template)
+}
+
 fn validate_endpoint_families(model: &CatalogModel, errors: &mut Vec<String>) {
     let contracts = &model.adapter.endpoint_families;
     if contracts.is_empty() || contracts.len() > 12 {
@@ -4204,7 +4420,7 @@ fn validate_endpoint_families(model: &CatalogModel, errors: &mut Vec<String>) {
                 "{} endpoint family {} is not compatible with model_class {} and modalities {:?}",
                 model.model_id, contract.family, model.model_class, model.adapter.modality_set
             ));
-        } else if let Some(template) = endpoint_contract_template(&contract.family) {
+        } else if let Some(template) = endpoint_template_for_model(model, &contract.family) {
             let speciality_paths = contract
                 .speciality_mappings
                 .values()
@@ -4498,7 +4714,7 @@ fn validate_endpoint_attribute_specs(
     contract: &EndpointFamilyContract,
     errors: &mut Vec<String>,
 ) {
-    let Some(template) = endpoint_contract_template(&contract.family) else {
+    let Some(template) = endpoint_template_for_model(model, &contract.family) else {
         return;
     };
     let request_names = contract
@@ -5008,6 +5224,44 @@ fn validate_artifact_with_engine_policy(
     require_known_engine: bool,
     errors: &mut Vec<String>,
 ) {
+    let qwen4_runtime = artifact.openai_compatible.as_ref();
+    let is_qwen4_model = model_id.eq_ignore_ascii_case(QWEN4_GB10_MODEL_ID);
+    if is_qwen4_model
+        || qwen4_runtime.is_some_and(|binding| binding.runtime_id == QWEN4_GB10_RUNTIME_ID)
+    {
+        // The managed vLLM adapter validates the build and fills /kv_cache_dtype
+        // from the owned process's initialized CacheConfig metric.
+        let matches_qwen4_recipe = qwen4_runtime.is_some_and(|binding| {
+            binding.runtime_id == QWEN4_GB10_RUNTIME_ID
+                && binding.implementation == "vllm"
+                && binding.runtime_revision == QWEN4_GB10_RUNTIME_REVISION
+                && binding.implementation_version == QWEN4_GB10_RUNTIME_BUILD
+                && binding.container_image_digest == QWEN4_GB10_IMAGE_DIGEST
+                && binding.served_model == QWEN4_GB10_MODEL_ID
+                && binding.max_concurrent == QWEN4_GB10_SLOT_COUNT
+                && binding.runtime_recipe_sha256 == QWEN4_GB10_RECIPE_SHA256
+                && binding.capabilities.contains("prefix_cache")
+                && binding
+                    .server_info_checks
+                    .get("/version")
+                    .and_then(Value::as_str)
+                    == Some(QWEN4_GB10_RUNTIME_BUILD)
+                && binding
+                    .server_info_checks
+                    .get("/kv_cache_dtype")
+                    .and_then(Value::as_str)
+                    == Some("fp8")
+        });
+        if model_id != QWEN4_GB10_MODEL_ID
+            || name != "nvfp4"
+            || artifact.engine != "openai-compatible"
+            || !matches_qwen4_recipe
+        {
+            errors.push(format!(
+                "{model_id}/{name} Qwen4 GB10 requires its exact single-slot managed vLLM recipe, FP8 cache check and prefix caching"
+            ));
+        }
+    }
     if require_known_engine
         && !matches!(
             artifact.engine.as_str(),
@@ -6582,6 +6836,49 @@ mod tests {
         let bytes = fs::read(&path)
             .unwrap_or_else(|err| panic!("reading repository catalog {}: {err}", path.display()));
         serde_json::from_slice(&bytes).expect("repository catalog must parse")
+    }
+
+    #[test]
+    fn catalog_extension_signature_covers_wire_bytes_while_reader_views_differ() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/models.json");
+        let mut wire: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let legacy_count = wire["models"].as_array().unwrap().len();
+        let mut next_model = wire["models"][0].clone();
+        next_model["model_id"] = serde_json::json!("fixture/next");
+        next_model["min_app_version"] = serde_json::json!("0.2.317");
+        for (index, artifact) in next_model["artifacts"].as_object_mut().unwrap().values_mut().enumerate() {
+            artifact["artifact_root"] = serde_json::json!(format!("{index:064x}"));
+        }
+        wire["model_extensions"] = serde_json::json!({"schema_version":1,
+            "versions":{"0.2.317":{"models":[next_model]}}});
+        let raw = serde_json::to_vec_pretty(&wire).unwrap();
+        let fixture_key = ed25519_dalek::SigningKey::from_bytes(&[0x51; 32]);
+        let signature = CatalogSignature {
+            schema_version: 1,
+            alg: "ed25519".to_owned(),
+            signed_path: "catalog/models.json".to_owned(),
+            key_id: "fixture".to_owned(),
+            public_key: hex_string(&fixture_key.verifying_key().to_bytes()),
+            blake3: blake3::hash(&raw).to_hex().to_string(),
+            sig: hex_string(&fixture_key.sign(&raw).to_bytes()),
+        };
+        verify_signature_bytes(&raw, &signature).unwrap();
+        for version in [semver::Version::new(0, 2, 315), semver::Version::new(0, 2, 316)] {
+            let view = decode_document(&raw, Some(&version)).unwrap();
+            assert_eq!(view.models.len(), legacy_count);
+            assert_eq!(view.deferred_model_versions["fixture/next"], "0.2.317");
+        }
+        let legacy: CatalogDocument = serde_json::from_slice(&raw).unwrap();
+        let legacy_artifacts: usize = legacy.models.iter().map(|model| model.artifacts.len()).sum();
+        let (view, counts) = decode_document_with_anchor_counts(
+            &raw, Some(&semver::Version::new(0, 2, 317)),
+        ).unwrap();
+        assert_eq!(counts, (legacy_count, legacy_artifacts));
+        assert_eq!(decode_document_with_anchor_counts(&raw, None).unwrap().1, counts);
+        assert_eq!(view.models.len(), legacy_count + 1);
+        assert!(view.deferred_model_versions.is_empty());
+        let projected = mayhem_proto::project_catalog_models(wire, None).unwrap();
+        assert!(verify_signature_bytes(&serde_json::to_vec_pretty(&projected).unwrap(), &signature).is_err());
     }
 
     #[test]
@@ -9509,6 +9806,182 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_signer_preserves_the_native_effort_omission_in_the_reviewed_contract() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen4-35b-a3b-uncensored/model-surface.json"
+        ))
+        .unwrap();
+        let mut model = verification_test_model(
+            QWEN4_GB10_MODEL_ID,
+            DEFAULT_MODEL_CLASS,
+            "openai-compatible",
+            serde_json::from_value(surface["canary"].clone()).unwrap(),
+        );
+        model.adapter = serde_json::from_value(surface["adapter"].clone()).unwrap();
+        model.caps = serde_json::from_value(surface["caps"].clone()).unwrap();
+        model.speciality_assessment =
+            serde_json::from_value(surface["speciality_assessment"].clone()).unwrap();
+        // The builder adds an operator output budget after loading the surface.
+        for descriptor in &mut model.adapter.specialities {
+            if descriptor.name == "reasoning_effort" {
+                for level in &mut descriptor.levels {
+                    level.default_max_output_tokens = Some(4096);
+                }
+            }
+        }
+        // This test checks request-contract validation independent of proof availability.
+        model.artifacts.clear();
+        let check = |model: &CatalogModel| {
+            let mut errors = Vec::new();
+            validate_model_specialities(model, &mut errors);
+            errors
+        };
+        assert!(check(&model).is_empty(), "{:?}", check(&model));
+        let endpoint_errors = |model: &CatalogModel| {
+            let mut errors = Vec::new();
+            validate_endpoint_families(model, &mut errors);
+            errors
+        };
+        assert!(
+            endpoint_errors(&model).is_empty(),
+            "{:?}",
+            endpoint_errors(&model)
+        );
+
+        let responses = model
+            .adapter
+            .endpoint_families
+            .iter()
+            .position(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_RESPONSES)
+            .unwrap();
+        let endpoint = &model.adapter.endpoint_families[responses];
+        let mut widened = model.clone();
+        widened.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("repeat_penalty")
+            .unwrap()
+            .maximum = Some(11.0);
+        assert!(endpoint_errors(&widened)
+            .iter()
+            .any(|error| error.contains("repeat_penalty widens the task-standard maximum")));
+        for (fields, expected) in [
+            (serde_json::json!({}), Ok(None)),
+            (
+                serde_json::json!({"enable_thinking":false}),
+                Ok(Some("off")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high"}),
+                Ok(Some("high")),
+            ),
+            (
+                serde_json::json!({"reasoning":{"effort":"low"}}),
+                Ok(Some("low")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"off","enable_thinking":false}),
+                Ok(Some("off")),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high","enable_thinking":false}),
+                Err("enable_thinking conflicts with reasoning_effort"),
+            ),
+            (
+                serde_json::json!({"reasoning_effort":"high","reasoning":{"effort":"low"}}),
+                Err("reasoning_effort conflicts with reasoning.effort"),
+            ),
+        ] {
+            let mut raw = serde_json::json!({"model":QWEN4_GB10_MODEL_ID,"input":"Fixture"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let request =
+                mayhem_proto::materialize_endpoint_request_defaults(endpoint, &raw).unwrap();
+            let effort = mayhem_proto::qwen4_reasoning_effort(
+                request.get("reasoning_effort").and_then(Value::as_str),
+                request.pointer("/reasoning/effort").and_then(Value::as_str),
+                request.get("enable_thinking").and_then(Value::as_bool),
+            );
+            assert_eq!(effort, expected, "{raw}");
+        }
+
+        for (path, default) in [
+            ("reasoning_effort", serde_json::json!("high")),
+            ("reasoning.effort", serde_json::json!("high")),
+            ("enable_thinking", Value::Bool(true)),
+            ("reasoning", serde_json::json!({"effort":"high"})),
+        ] {
+            let mut invalid = model.clone();
+            invalid.adapter.endpoint_families[responses]
+                .request_attribute_specs
+                .get_mut(path)
+                .unwrap()
+                .default = Some(default);
+            assert!(
+                check(&invalid)
+                    .iter()
+                    .any(|error| error.contains("optional without request defaults")),
+                "{path}"
+            );
+        }
+        let mut required = model.clone();
+        required.adapter.endpoint_families[responses]
+            .required_request_attributes
+            .push("reasoning_effort".to_owned());
+        assert!(check(&required)
+            .iter()
+            .any(|error| error.contains("optional without request defaults")));
+
+        let mut explicit = model.clone();
+        let completions = explicit
+            .adapter
+            .endpoint_families
+            .iter_mut()
+            .find(|contract| contract.family == mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS)
+            .unwrap();
+        completions
+            .request_attribute_specs
+            .get_mut("reasoning_effort")
+            .unwrap()
+            .default = Some(serde_json::json!("high"));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = Some(Value::Bool(true));
+        assert!(check(&explicit).is_empty(), "{:?}", check(&explicit));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = Some(Value::Bool(false));
+        assert!(check(&explicit)
+            .iter()
+            .any(|error| error.contains("speciality preserve_thinking request spec")));
+        let preserve = explicit.adapter.endpoint_families[responses]
+            .request_attribute_specs
+            .get_mut("preserve_thinking")
+            .unwrap();
+        preserve.default = None;
+        preserve
+            .calibration_values
+            .retain(|value| *value != Value::Bool(false));
+        assert!(check(&explicit)
+            .iter()
+            .any(|error| error.contains("speciality preserve_thinking request spec")));
+
+        model.adapter.chat_template_id = "qwen3.5-instruct".to_owned();
+        assert!(endpoint_errors(&model).iter().any(|error| error
+            .contains("openai_responses declares unknown request attribute enable_thinking")));
+        let existing_errors = check(&model);
+        for field in ["reasoning_effort", "preserve_thinking"] {
+            assert!(existing_errors
+                .iter()
+                .any(|error| error.contains(&format!("speciality {field} request spec"))));
+        }
+    }
+
+    #[test]
     fn speciality_catalog_validation_requires_complete_per_artifact_levels() {
         let mut model = verification_test_model(
             "admin/model@4bit",
@@ -11527,6 +12000,81 @@ mod tests {
         assert!(model_errors.iter().any(|error| {
             error.contains("openai_compatible capability video must match model caps")
         }));
+    }
+
+    #[test]
+    fn qwen4_gb10_requires_its_exact_vllm_cache_evidence_binding() {
+        let draft: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/qwen3.8-flash-next-nvfp4/artifact-binding.values.json"
+        ))
+        .unwrap();
+        let mut artifact: CatalogArtifact =
+            serde_json::from_value(draft["artifact"].clone()).unwrap();
+        let runtime = artifact.openai_compatible.as_mut().unwrap();
+        runtime.runtime_id = QWEN4_GB10_RUNTIME_ID.to_owned();
+        runtime.runtime_revision = QWEN4_GB10_RUNTIME_REVISION.to_owned();
+        runtime.implementation = "vllm".to_owned();
+        runtime.implementation_version = QWEN4_GB10_RUNTIME_BUILD.to_owned();
+        runtime.container_image_digest = QWEN4_GB10_IMAGE_DIGEST.to_owned();
+        runtime.served_model = QWEN4_GB10_MODEL_ID.to_owned();
+        runtime.max_concurrent = QWEN4_GB10_SLOT_COUNT;
+        runtime.runtime_recipe_sha256 = QWEN4_GB10_RECIPE_SHA256.to_owned();
+        runtime.server_info_checks.insert(
+            "/version".to_owned(),
+            Value::String(QWEN4_GB10_RUNTIME_BUILD.to_owned()),
+        );
+        runtime
+            .server_info_checks
+            .insert("/kv_cache_dtype".to_owned(), Value::String("fp8".to_owned()));
+        artifact.kv_cache.as_mut().unwrap().dtype = "fp8".to_owned();
+
+        let qwen4_policy_rejects = |model_id, artifact: &CatalogArtifact| {
+            let mut errors = Vec::new();
+            validate_artifact(model_id, "launch", "nvfp4", artifact, &mut errors);
+            errors.iter().any(|error| error.contains("Qwen4 GB10 requires"))
+        };
+        assert!(!qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &artifact));
+        assert!(qwen4_policy_rejects("different/model", &artifact));
+
+        let mut mismatched = artifact.clone();
+        mismatched
+            .openai_compatible
+            .as_mut()
+            .unwrap()
+            .server_info_checks
+            .remove("/kv_cache_dtype");
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
+
+        let mut stale = artifact.clone();
+        stale.openai_compatible.as_mut().unwrap().max_concurrent = 2;
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &stale));
+        let runtime = stale.openai_compatible.as_mut().unwrap();
+        runtime.max_concurrent = QWEN4_GB10_SLOT_COUNT;
+        runtime.runtime_recipe_sha256 = "a".repeat(64);
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &stale));
+
+        let mut mismatched = artifact.clone();
+        mismatched
+            .openai_compatible
+            .as_mut()
+            .unwrap()
+            .container_image_digest = format!("sha256:{}", "a".repeat(64));
+        assert!(qwen4_policy_rejects(QWEN4_GB10_MODEL_ID, &mismatched));
+    }
+
+    #[test]
+    fn qwen4_gb10_rejects_independent_dispatch_profiles() {
+        let (catalog, artifact_root) = catalog_with_valid_generation_execution_profile();
+        let profile = catalog.generation_execution_profiles.get(&artifact_root).unwrap();
+        let mut model = catalog
+            .models
+            .into_iter()
+            .find(|model| model.artifacts.values().any(|artifact| artifact.artifact_root == artifact_root))
+            .unwrap();
+        model.model_id = QWEN4_GB10_MODEL_ID.to_owned();
+        let mut errors = Vec::new();
+        validate_generation_execution_profile_values("fixture", profile, Some(&model), &mut errors);
+        assert!(errors.iter().any(|error| error.contains("single-slot execution without independent dispatch")));
     }
 
     fn hex_string(bytes: &[u8]) -> String {

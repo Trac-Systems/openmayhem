@@ -8,6 +8,8 @@ import { blake3 } from '../intercom/node_modules/@tracsystems/blake3/dist/wasm/b
 import { keccak256 } from '../intercom/node_modules/ethereum-cryptography/keccak.js';
 import { secp256k1 } from '../intercom/node_modules/ethereum-cryptography/secp256k1.js';
 import PeerWallet from '../intercom/node_modules/trac-wallet/index.js';
+import { catalogEnclaveId } from './catalog-enclave-id.mjs';
+import { catalogModelRows } from './lib/catalog-model-rows.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaultOut = 'config/beta/canonical-service-audit.json';
@@ -446,8 +448,11 @@ async function readCatalogProof(args) {
   } else {
     if (sig.schema_version !== 1) errors.push('catalog signature schema_version must be 1');
     if (sig.alg !== 'ed25519') errors.push('catalog signature alg must be ed25519');
-    if (sig.signed_path !== relativePosix(catalog.path)) {
-      errors.push(`catalog signature signed_path must be ${relativePosix(catalog.path)}`);
+    const canonicalPath = `catalog/${path.basename(catalog.path)}`;
+    const legacyPath = !Object.hasOwn(catalog.value ?? {}, 'model_extensions') &&
+      sig.signed_path === relativePosix(catalog.path);
+    if (sig.signed_path !== canonicalPath && !legacyPath) {
+      errors.push(`catalog signature signed_path must be ${canonicalPath}`);
     }
     if (!pubkey64.test(sig.public_key || '')) errors.push('catalog signature public_key must be 64 hex chars');
     if (typeof sig.sig !== 'string' || !/^[0-9a-fA-F]{128}$/.test(sig.sig)) {
@@ -492,10 +497,11 @@ async function readCatalogProof(args) {
   const modelIds = new Set();
   const models = new Map();
   let artifactCount = 0;
-  if (!Array.isArray(catalog.value?.models)) {
-    errors.push('catalog.models must be an array');
-  } else {
-    for (const [index, model] of catalog.value.models.entries()) {
+  let extensionModelIds = new Set();
+  try {
+    const rows = catalogModelRows(catalog.value);
+    extensionModelIds = rows.extensionModelIds;
+    for (const [index, model] of rows.models.entries()) {
       if (!isRecord(model) || typeof model.model_id !== 'string' || model.model_id.length === 0) {
         errors.push(`catalog.models[${index}].model_id is required`);
         continue;
@@ -521,6 +527,8 @@ async function readCatalogProof(args) {
         }
       }
     }
+  } catch (error) {
+    errors.push(error.message);
   }
 
   return {
@@ -528,6 +536,7 @@ async function readCatalogProof(args) {
     errors,
     modelIds,
     models,
+    extensionModelIds,
     artifactCount,
     catalog_path: relativePosix(catalog.path),
     signature_path: relativePosix(signature.path),
@@ -595,6 +604,8 @@ function catalogArtifactForEnclave(catalogProof, enclave) {
       && artifact.artifact_root_kind === enclave.artifact_root_kind
       && artifactSourceMatches(enclave, artifact)
       && (artifact.source_sha256 ?? null) === (enclave.source_sha256 ?? null)
+      && (!catalogProof.extensionModelIds.has(enclave.model_id) ||
+        catalogSidecarsMatch(enclave.artifact_sidecars, artifact.sidecars))
     ) {
       return { artifactName, artifact };
     }
@@ -602,7 +613,21 @@ function catalogArtifactForEnclave(catalogProof, enclave) {
   return null;
 }
 
-async function deriveCatalogEnclaveId(admin, enclave) {
+function catalogSidecarsMatch(enclaveSidecars = {}, catalogSidecars = {}) {
+  if (!isRecord(enclaveSidecars) || !isRecord(catalogSidecars) ||
+      Object.keys(enclaveSidecars).length !== Object.keys(catalogSidecars).length) return false;
+  return Object.entries(catalogSidecars).every(([name, signed]) => {
+    const actual = enclaveSidecars[name];
+    return Object.hasOwn(enclaveSidecars, name) && isRecord(actual) &&
+      artifactSourceMatches({ artifact_source: { ...actual.source, path: actual.path } }, signed) &&
+      hex64.test(signed.artifact_root ?? '') &&
+      actual.artifact_root === signed.artifact_root &&
+      actual.artifact_root_kind === signed.artifact_root_kind &&
+      actual.source_sha256 === signed.source_sha256 && actual.weights_bytes === signed.weights_bytes;
+  });
+}
+
+async function deriveLegacyCatalogEnclaveId(admin, enclave) {
   const sidecarBinding = Object.entries(enclave.artifact_sidecars || {})
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, sidecar]) => `${name}${sidecar.artifact_root}`)
@@ -1269,13 +1294,15 @@ async function auditCanonicalService({ records, sourceEvidence, adminOverride, c
       if (typeof enclave.binary_hash !== 'string' || !hex64.test(enclave.binary_hash)) {
         fail(`enclave/${enclaveId}.binary_hash must be 64 hex chars`);
       }
+      const signedArtifact = catalogArtifactForEnclave(catalogProof, enclave);
+      const extensionModel = catalogProof.extensionModelIds.has(enclave.model_id);
       if (
         typeof enclave.backend === 'string'
         && typeof enclave.artifact_root === 'string'
         && hex64.test(enclave.artifact_root)
-        && !catalogArtifactForEnclave(catalogProof, enclave)
+        && !signedArtifact
       ) {
-        fail(`enclave/${enclaveId}.backend/artifact_root/source is not present in the signed admin catalog for ${enclave.model_id}`);
+        fail(`enclave/${enclaveId}.backend/artifact_root/source or sidecars are not present in the signed admin catalog for ${enclave.model_id}`);
       }
       if (
         pubkey64.test(admin || '')
@@ -1286,9 +1313,22 @@ async function auditCanonicalService({ records, sourceEvidence, adminOverride, c
         && hex64.test(enclave.manifest_hash)
         && typeof enclave.binary_hash === 'string'
         && hex64.test(enclave.binary_hash)
+        && (!extensionModel || signedArtifact)
       ) {
-        const expectedEnclaveId = await deriveCatalogEnclaveId(admin, enclave);
-        if (enclaveId !== expectedEnclaveId) {
+        const sidecars = extensionModel ? signedArtifact.artifact.sidecars : enclave.artifact_sidecars;
+        const sidecarRoots = Object.fromEntries(Object.entries(sidecars || {}).map(([name, sidecar]) =>
+          [name, sidecar?.artifact_root]));
+        if (Object.values(sidecarRoots).some((root) => typeof root !== 'string' || !hex64.test(root))) {
+          fail(`enclave/${enclaveId}.artifact_sidecars must have valid artifact roots`);
+          continue;
+        }
+        const expectedEnclaveId = catalogEnclaveId({
+          adminPubkey: admin, modelId: enclave.model_id, artifactRoot: enclave.artifact_root,
+          artifactSidecarRoots: sidecarRoots, manifestHash: enclave.manifest_hash,
+        });
+        const legacyId = !extensionModel && enclaveId !== expectedEnclaveId
+          ? await deriveLegacyCatalogEnclaveId(admin, enclave) : null;
+        if (enclaveId !== expectedEnclaveId && enclaveId !== legacyId) {
           fail(`enclave/${enclaveId}.enclave_id must equal derived catalog enclave id ${expectedEnclaveId}`);
         }
       }

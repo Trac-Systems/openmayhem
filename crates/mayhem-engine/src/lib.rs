@@ -1640,6 +1640,15 @@ impl ArtifactSink for NoopArtifactSink {
     }
 }
 
+fn rendered_tokenization_prompt(request: &GenerateRequest) -> Result<&str> {
+    if request.prompt.is_empty() {
+        return Err(EngineError::InvalidRequest(
+            "provider tokenizer received an empty rendered prompt".to_owned(),
+        ));
+    }
+    Ok(&request.prompt)
+}
+
 pub trait ConcurrentGenerationBackend: Send + Sync {
     fn backend_id(&self) -> &'static str {
         "unknown"
@@ -1649,6 +1658,9 @@ pub trait ConcurrentGenerationBackend: Send + Sync {
         Err(EngineError::InvalidConfig(
             "concurrent backend does not expose exact tokenization".to_owned(),
         ))
+    }
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        self.tokenize(rendered_tokenization_prompt(request)?)
     }
     fn generate(
         &self,
@@ -1723,6 +1735,9 @@ pub trait EngineBackend {
         None
     }
     fn tokenize(&self, text: &str) -> Result<Tokenization>;
+    fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
+        self.tokenize(rendered_tokenization_prompt(request)?)
+    }
     fn generate(
         &mut self,
         request: GenerateRequest,

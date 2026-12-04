@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "lifecycle": "managed_or_verified_attach",
+  "runtime_id": "vllm-qwen4-gb10",
+  "runtime_version": "1.0.0",
+  "runtime_revision": "f247de72ba79b767ef778ec3b8ae042f77f56c13",
+  "implementation": "vllm",
+  "implementation_version": "0.1.dev26393+gf247de72b",
+  "container_image_digest": "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
+  "served_model": "KitaniAI/Qwen4-35B-A3B-Uncensored",
+  "native_context": 1048576,
+  "served_context": 262144,
+  "max_concurrent": 1,
+  "model_snapshot_file_count": 32,
+  "snapshot_manifest_sidecar": "snapshot_manifest",
+  "snapshot_manifest_sha256": "3efe157eb8f06d5a597f94fe242a0d0955c0f8f681780b123951a69de4bc5adc",
+  "runtime_recipe_sidecar": "runtime_recipe",
+  "runtime_recipe_sha256": "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5",
+  "capabilities": ["cancellation", "image", "json", "prefix_cache", "reasoning", "streaming", "tools", "video"],
+  "server_info_checks": {
+    "/kv_cache_dtype": "fp8",
+    "/version": "0.1.dev26393+gf247de72b"
+  },
+  "preflight": {
+    "non_reasoning_chat_template_kwargs": { "enable_thinking": false, "reasoning_effort": "off", "preserve_thinking": true },
+    "reasoning_chat_template_kwargs": { "enable_thinking": true, "reasoning_effort": "high", "preserve_thinking": true },
+    "streaming_max_tokens": 32,
+    "tools_max_tokens": 384,
+    "json_max_tokens": 256,
+    "reasoning_max_tokens": 1024,
+    "cache_max_tokens": 32,
+    "cancellation_max_tokens": 4096,
+    "concurrency_max_tokens": 4096,
+    "cancellation_idle_metrics": ["vllm:num_requests_running", "vllm:num_requests_waiting"],
+    "concurrency_active_metric": "vllm:num_requests_running"
+  },
+  "prefix_cache_metric": "vllm:prefix_cache_hits_total"
+}

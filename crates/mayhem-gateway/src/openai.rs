@@ -1006,6 +1006,10 @@ pub struct SamplingProfile {
     pub frequency_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning_effort_overrides: BTreeMap<String, SamplingProfile>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat_penalty_adjustable: bool,
 }
 
 impl SamplingProfile {
@@ -1017,6 +1021,28 @@ impl SamplingProfile {
             && self.repeat_penalty.is_none()
             && self.frequency_penalty.is_none()
             && self.presence_penalty.is_none()
+            && self.reasoning_effort_overrides.is_empty()
+            && !self.repeat_penalty_adjustable
+    }
+
+    pub fn for_reasoning_effort(&self, effort: Option<&str>) -> Self {
+        if let Some(overrides) =
+            effort.and_then(|effort| self.reasoning_effort_overrides.get(effort))
+        {
+            Self {
+                temperature: overrides.temperature.or(self.temperature),
+                top_p: overrides.top_p.or(self.top_p),
+                top_k: overrides.top_k.or(self.top_k),
+                min_p: overrides.min_p.or(self.min_p),
+                repeat_penalty: overrides.repeat_penalty.or(self.repeat_penalty),
+                frequency_penalty: overrides.frequency_penalty.or(self.frequency_penalty),
+                presence_penalty: overrides.presence_penalty.or(self.presence_penalty),
+                repeat_penalty_adjustable: self.repeat_penalty_adjustable,
+                reasoning_effort_overrides: BTreeMap::new(),
+            }
+        } else {
+            self.clone()
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -2773,6 +2799,8 @@ pub struct ChatCompletionRequest {
     #[serde(skip)]
     pub preserve_reasoning_content: bool,
     #[serde(skip)]
+    pub reasoning_history_start: Option<usize>,
+    #[serde(skip)]
     pub endpoint_family: Option<String>,
     #[serde(skip)]
     pub endpoint_request: Option<Value>,
@@ -2845,6 +2873,16 @@ pub struct ResponsesRequest {
     pub top_k: Option<i32>,
     #[serde(default)]
     pub min_p: Option<f64>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f64>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default)]
+    pub presence_penalty: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub stop: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
@@ -5120,7 +5158,7 @@ impl GatewayState {
     }
 
     pub fn from_catalog_json(catalog: &str) -> Result<Self, serde_json::Error> {
-        let root: Value = serde_json::from_str(catalog)?;
+        let root = visible_native_catalog(catalog)?;
         let created = 1_782_950_400;
         let models = root
             .get("models")
@@ -5145,7 +5183,7 @@ impl GatewayState {
     pub fn canary_registry_from_catalog_json(
         catalog: &str,
     ) -> Result<GatewayCanaryRegistry, serde_json::Error> {
-        let root: Value = serde_json::from_str(catalog)?;
+        let root = visible_native_catalog(catalog)?;
         Ok(canary_registry_from_catalog_root(
             &root,
             &embedded_canary_sets(),
@@ -5156,7 +5194,7 @@ impl GatewayState {
         catalog: &str,
         canary_json_by_set: &BTreeMap<String, String>,
     ) -> Result<GatewayCanaryRegistry, String> {
-        let root: Value = serde_json::from_str(catalog).map_err(|err| err.to_string())?;
+        let root = visible_native_catalog(catalog).map_err(|err| err.to_string())?;
         let mut canary_sets = embedded_canary_sets();
         for (set_id, raw) in canary_json_by_set {
             let doc: CanarySetDocument =
@@ -5176,7 +5214,7 @@ impl GatewayState {
         catalog: &str,
         canary_json_by_set: &BTreeMap<String, String>,
     ) -> Result<GatewayExecutionModeRegistry, String> {
-        let root: Value = serde_json::from_str(catalog).map_err(|err| err.to_string())?;
+        let root = visible_native_catalog(catalog).map_err(|err| err.to_string())?;
         let mut canary_sets = BTreeMap::new();
         for (set_id, raw) in canary_json_by_set {
             let doc: CanarySetDocument =
@@ -10806,8 +10844,8 @@ async fn build_tokenize_response(
     request.endpoint_family = Some(endpoint_family);
     request.endpoint_request = Some(normalized_request);
     let model = require_model(state, model_id)?;
-    apply_model_sampling_defaults(&model, &mut request)?;
     apply_model_speciality_defaults(&model, &mut request)?;
+    apply_model_sampling_defaults(&model, &mut request)?;
     synchronize_effective_chat_contract_request(&model, &mut request)?;
     if request.messages.is_empty() {
         return Err(ApiError::bad_request(
@@ -15011,6 +15049,13 @@ struct ExpectedProviderReceipt<'a> {
     usage: ReceiptUsage,
     au_owed_cum: MoneyAu,
     prompt_hash: String,
+}
+
+fn visible_native_catalog(raw: &str) -> Result<Value, serde_json::Error> {
+    let version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .expect("Cargo package version is semantic");
+    mayhem_proto::project_catalog_models(serde_json::from_str(raw)?, Some(&version))
+        .map_err(<serde_json::Error as serde::de::Error>::custom)
 }
 
 fn canary_registry_from_catalog_root(
@@ -23832,7 +23877,7 @@ fn expected_chat_usage_for_provider(
         locked_rate_map,
         protocol_prompt_tokens,
     )?;
-    chat_media_stats(&request.messages, &GatewayMediaLimits::schema_ceiling())
+    chat_media_stats(request, &GatewayMediaLimits::schema_ceiling())
         .map_err(|err| GatewaySessionError::new(err.message))?;
     if let Some(provider_usage) = provider_usage {
         if provider_usage.get(USAGE_IMAGE) != 0 {
@@ -27102,25 +27147,31 @@ fn apply_model_sampling_defaults(
     model: &GatewayModel,
     request: &mut ChatCompletionRequest,
 ) -> Result<(), ApiError> {
+    let defaults = model.mayhem.sampling.for_reasoning_effort(
+        request
+            .effective_specialities
+            .get("reasoning_effort")
+            .map(String::as_str),
+    );
     validate_sampling_values(
         request.temperature,
         request.top_p,
         request.top_k,
         request.min_p,
-        None,
+        request.repeat_penalty,
         request.frequency_penalty,
         request.presence_penalty,
     )
     .map_err(|message| ApiError::bad_request(message, Some("sampling")))?;
-    model.mayhem.sampling.validate().map_err(|message| {
+    defaults.validate().map_err(|message| {
         ApiError::bad_gateway(
             format!("invalid catalog sampling profile: {message}"),
             Some("model"),
         )
     })?;
 
-    let defaults = &model.mayhem.sampling;
     match (request.repeat_penalty, defaults.repeat_penalty) {
+        (Some(_), _) if defaults.repeat_penalty_adjustable => {}
         (Some(requested), Some(expected))
             if (requested - expected).abs()
                 <= f64::EPSILON * requested.abs().max(expected.abs()).max(1.0) => {}
@@ -27142,7 +27193,7 @@ fn apply_model_sampling_defaults(
     request.top_p = request.top_p.or(defaults.top_p);
     request.top_k = request.top_k.or(defaults.top_k);
     request.min_p = request.min_p.or(defaults.min_p);
-    request.repeat_penalty = defaults.repeat_penalty;
+    request.repeat_penalty = request.repeat_penalty.or(defaults.repeat_penalty);
     request.frequency_penalty = request.frequency_penalty.or(defaults.frequency_penalty);
     request.presence_penalty = request.presence_penalty.or(defaults.presence_penalty);
     Ok(())
@@ -27229,6 +27280,7 @@ fn apply_model_speciality_defaults(
 ) -> Result<(), ApiError> {
     let mut effective = BTreeMap::new();
     request.preserve_reasoning_content = false;
+    request.reasoning_history_start = None;
     let endpoint_family = request
         .endpoint_family
         .as_deref()
@@ -27248,6 +27300,20 @@ fn apply_model_speciality_defaults(
                 Some("model"),
             )
         })?;
+    let qwen4 = model.mayhem.adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4;
+    if qwen4 {
+        let enable_thinking = request
+            .speciality_values
+            .get("enable_thinking")
+            .and_then(Value::as_bool);
+        request.reasoning_effort = mayhem_proto::qwen4_reasoning_effort(
+            request.reasoning_effort.as_deref(),
+            None,
+            enable_thinking,
+        )
+        .map_err(|message| ApiError::bad_request(message, Some("reasoning_effort")))?
+        .map(str::to_owned);
+    }
     for descriptor in &model.mayhem.adapter.specialities {
         let mapping = contract
             .speciality_mappings
@@ -27294,11 +27360,19 @@ fn apply_model_speciality_defaults(
                 Some("speciality"),
             )
         })?;
-        if model.mayhem.adapter.chat_template_id == "qwen3.5-instruct"
-            && mapping.native_path == "preserve_thinking"
-            && level.native_value == Value::Bool(true)
-        {
-            request.preserve_reasoning_content = true;
+        if mapping.native_path == "preserve_thinking" {
+            let preserve_all = level.native_value == Value::Bool(true);
+            if qwen4 {
+                request.preserve_reasoning_content = true;
+                if !preserve_all {
+                    request.reasoning_history_start = request
+                        .messages
+                        .iter()
+                        .rposition(|message| message.role == "user");
+                }
+            } else if model.mayhem.adapter.chat_template_id == "qwen3.5-instruct" && preserve_all {
+                request.preserve_reasoning_content = true;
+            }
         }
         if descriptor.name == "reasoning_effort" {
             request.reasoning_effort = Some(level.name.clone());
@@ -27397,8 +27471,8 @@ async fn build_chat_completion(
     let model = require_model(&state, &request.model)?;
     let mut request = request;
     validate_requested_response_schema(request.response_format.as_ref())?;
-    apply_model_sampling_defaults(&model, &mut request)?;
     apply_model_speciality_defaults(&model, &mut request)?;
+    apply_model_sampling_defaults(&model, &mut request)?;
     fit_chat_output_budget_to_context(&state, &model, &mut request, &options);
     synchronize_effective_chat_contract_request(&model, &mut request)?;
     if request.messages.is_empty() {
@@ -31428,7 +31502,7 @@ fn request_requirements_for_chat(
     let output_tokens = chat_output_headroom_tokens(request);
     let chat_modalities = chat_input_modalities(&request.messages);
     let usage = chat_receipt_usage(request, input_tokens, output_tokens, &state.media_limits);
-    let modality_load = chat_modality_load(&request.messages, &state.media_limits);
+    let modality_load = chat_modality_load(request, &state.media_limits);
     RequestRequirements {
         current_rules_ver: state.receipt_config.rules_ver,
         requires_transport_peer: !state.dev_session_shim,
@@ -31471,7 +31545,7 @@ fn chat_receipt_usage(
     output_tokens: u64,
     limits: &GatewayMediaLimits,
 ) -> ReceiptUsage {
-    let _ = chat_media_stats(&request.messages, limits);
+    let _ = chat_media_stats(request, limits);
     ReceiptUsage::from_units([
         (USAGE_INPUT_TOKEN, input_tokens),
         (USAGE_OUTPUT_TOKEN, output_tokens),
@@ -31479,11 +31553,11 @@ fn chat_receipt_usage(
 }
 
 fn chat_modality_load(
-    messages: &[ChatMessage],
+    request: &ChatCompletionRequest,
     limits: &GatewayMediaLimits,
 ) -> BTreeMap<String, ModalityRequestLoad> {
-    let modalities = chat_input_modalities(messages);
-    let Ok(media) = chat_media_stats(messages, limits) else {
+    let modalities = chat_input_modalities(&request.messages);
+    let Ok(media) = chat_media_stats(request, limits) else {
         let mut rejected = BTreeMap::new();
         if modalities.image {
             rejected.insert(
@@ -31562,7 +31636,7 @@ fn chat_context_input_tokens(request: &ChatCompletionRequest) -> u64 {
         rough_tokens(text).max((text.len() as u64).div_ceil(4))
     }
     let mut tokens = 8_u64; // generation prefix
-    for message in &request.messages {
+    for (index, message) in request.messages.iter().enumerate() {
         let mut context_message = message.clone();
         if let Some(parts) = context_message.content.as_array_mut() {
             for part in parts {
@@ -31576,7 +31650,7 @@ fn chat_context_input_tokens(request: &ChatCompletionRequest) -> u64 {
                 .saturating_add(6)
                 .saturating_add(text_tokens(&chat_accounting_message_text(
                     &context_message,
-                    request.preserve_reasoning_content,
+                    chat_preserves_message_reasoning(request, index),
                 )));
         if let Some(calls) = message.extra.get("tool_calls") {
             tokens = tokens.saturating_add(text_tokens(&calls.to_string()));
@@ -31587,7 +31661,7 @@ fn chat_context_input_tokens(request: &ChatCompletionRequest) -> u64 {
             .saturating_add(128)
             .saturating_add(text_tokens(&json!(tools).to_string()));
     }
-    if let Ok(media) = chat_media_stats(&request.messages, &GatewayMediaLimits::schema_ceiling()) {
+    if let Ok(media) = chat_media_stats(request, &GatewayMediaLimits::schema_ceiling()) {
         // Approximate visual patches and audio frames; actual processor expansion
         // remains authoritative. Never tokenize inline base64 transport payloads.
         tokens = tokens.saturating_add(
@@ -32881,6 +32955,7 @@ fn completion_chat_request(
         speciality_values: request.speciality_values,
         effective_specialities: BTreeMap::new(),
         preserve_reasoning_content: false,
+        reasoning_history_start: None,
         endpoint_family: Some(mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS.to_owned()),
         endpoint_request: Some(raw_request),
     })
@@ -32951,8 +33026,13 @@ fn responses_chat_request(
         .reasoning
         .as_ref()
         .and_then(|reasoning| reasoning.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                ApiError::bad_request("reasoning.effort must be a string", Some("reasoning"))
+            })
+        })
+        .transpose()?;
     if request.reasoning_effort.is_some()
         && nested_reasoning_effort.is_some()
         && request.reasoning_effort != nested_reasoning_effort
@@ -32985,17 +33065,18 @@ fn responses_chat_request(
         top_p: request.top_p,
         top_k: request.top_k,
         min_p: request.min_p,
-        repeat_penalty: None,
-        frequency_penalty: None,
-        presence_penalty: None,
-        seed: None,
-        stop: None,
+        repeat_penalty: request.repeat_penalty,
+        frequency_penalty: request.frequency_penalty,
+        presence_penalty: request.presence_penalty,
+        seed: request.seed,
+        stop: request.stop,
         max_tokens: request.max_output_tokens,
         max_completion_tokens: None,
         reasoning_effort,
         speciality_values: request.speciality_values,
         effective_specialities: BTreeMap::new(),
         preserve_reasoning_content: false,
+        reasoning_history_start: None,
         endpoint_family: Some(mayhem_proto::ENDPOINT_OPENAI_RESPONSES.to_owned()),
         endpoint_request: Some(raw_request),
     })
@@ -33123,6 +33204,7 @@ fn responses_value_from_chat(response: Value) -> Result<Value, ApiError> {
             "input_tokens": usage.get("prompt_tokens").cloned().unwrap_or_else(|| json!(0)),
             "output_tokens": usage.get("completion_tokens").cloned().unwrap_or_else(|| json!(0)),
             "total_tokens": usage.get("total_tokens").cloned().unwrap_or_else(|| json!(0)),
+            "output_tokens_details": {"reasoning_tokens": usage.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0)},
         },
         "mayhem": response.get("mayhem").cloned().unwrap_or_else(|| json!({})),
     }))
@@ -33164,6 +33246,7 @@ fn decision_chat_request(request: &DecisionRequest) -> Result<ChatCompletionRequ
         speciality_values: BTreeMap::new(),
         effective_specialities: BTreeMap::new(),
         preserve_reasoning_content: false,
+        reasoning_history_start: None,
         endpoint_family: Some(mayhem_proto::ENDPOINT_MAYHEM_DECISIONS.to_owned()),
         endpoint_request: Some(contract_request),
     })
@@ -34389,17 +34472,17 @@ fn validate_chat_modalities(
             Some("messages"),
         ));
     }
-    chat_media_stats(&request.messages, limits)?;
+    chat_media_stats(request, limits)?;
     Ok(())
 }
 
 fn chat_media_stats(
-    messages: &[ChatMessage],
+    request: &ChatCompletionRequest,
     limits: &GatewayMediaLimits,
 ) -> Result<ChatMediaStats, ApiError> {
     let mut stats = ChatMediaStats::default();
     let mut media_parts = 0_u64;
-    for message in messages {
+    for message in &request.messages {
         let Value::Array(parts) = &message.content else {
             continue;
         };
@@ -34442,7 +34525,16 @@ fn chat_media_stats(
                     let video = part.get("video").ok_or_else(|| {
                         ApiError::bad_request("video content is missing video", Some("messages"))
                     })?;
-                    let (bytes, frames) = validate_chat_video_input(video, limits)?;
+                    let (bytes, frames) = if request.model == mayhem_proto::QWEN4_NATIVE_MODEL_ID {
+                        mayhem_proto::validated_qwen4_inline_video(
+                            video,
+                            limits.max_video_bytes,
+                            limits.max_video_frames,
+                        )
+                        .map_err(|error| ApiError::bad_request(error, Some("messages")))?
+                    } else {
+                        validate_chat_video_input(video, limits)?
+                    };
                     stats.video_count = stats.video_count.saturating_add(1);
                     stats.video_max_bytes = stats.video_max_bytes.max(bytes);
                     stats.video_max_frames = stats.video_max_frames.max(frames);
@@ -39226,6 +39318,7 @@ fn context_needle_chat_request(model_id: &str, spec: &ContextNeedleSpec) -> Chat
         speciality_values: BTreeMap::new(),
         effective_specialities: BTreeMap::new(),
         preserve_reasoning_content: false,
+        reasoning_history_start: None,
         endpoint_family: None,
         endpoint_request: None,
     }
@@ -39275,11 +39368,12 @@ fn canary_chat_request(
             .collect(),
         effective_specialities: BTreeMap::new(),
         preserve_reasoning_content: false,
+        reasoning_history_start: None,
         endpoint_family: None,
         endpoint_request: None,
     };
-    apply_model_sampling_defaults(model, &mut request)?;
     apply_model_speciality_defaults(model, &mut request)?;
+    apply_model_sampling_defaults(model, &mut request)?;
     normalize_canary_chat_request(model, &mut request)?;
     Ok(request)
 }
@@ -40522,7 +40616,7 @@ fn model_from_catalog_value(model: &Value, created: u64) -> Option<GatewayModel>
             },
             adapter: shape_adapter_from_catalog_value(model)?,
             speciality_calibrations: speciality_calibrations_from_catalog_value(model),
-            sampling: sampling_profile_from_catalog_value(model),
+            sampling: sampling_profile_from_catalog_value(model).ok()?,
             failover: failover_policy_from_catalog_value(model),
             workflow,
             workflow_media,
@@ -40561,9 +40655,9 @@ fn comfy_workflow_policy_from_catalog_value(
     Ok(Some(policy))
 }
 
-fn sampling_profile_from_catalog_value(model: &Value) -> SamplingProfile {
+fn sampling_profile_from_catalog_value(model: &Value) -> Result<SamplingProfile, String> {
     let sampling = model.get("sampling").unwrap_or(&Value::Null);
-    SamplingProfile {
+    Ok(SamplingProfile {
         temperature: sampling.get("temperature").and_then(Value::as_f64),
         top_p: sampling.get("top_p").and_then(Value::as_f64),
         top_k: sampling
@@ -40574,7 +40668,20 @@ fn sampling_profile_from_catalog_value(model: &Value) -> SamplingProfile {
         repeat_penalty: sampling.get("repeat_penalty").and_then(Value::as_f64),
         frequency_penalty: sampling.get("frequency_penalty").and_then(Value::as_f64),
         presence_penalty: sampling.get("presence_penalty").and_then(Value::as_f64),
-    }
+        reasoning_effort_overrides: sampling
+            .get("reasoning_effort_overrides")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| {
+                format!("invalid signed reasoning effort sampling overrides: {error}")
+            })?
+            .unwrap_or_default(),
+        repeat_penalty_adjustable: sampling
+            .get("repeat_penalty_adjustable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
 }
 
 fn speciality_calibrations_from_catalog_value(
@@ -41361,9 +41468,19 @@ fn chat_prompt_text(request: &ChatCompletionRequest) -> String {
     request
         .messages
         .iter()
-        .map(|message| chat_accounting_message_text(message, request.preserve_reasoning_content))
+        .enumerate()
+        .map(|(index, message)| {
+            chat_accounting_message_text(message, chat_preserves_message_reasoning(request, index))
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn chat_preserves_message_reasoning(request: &ChatCompletionRequest, index: usize) -> bool {
+    request.preserve_reasoning_content
+        && request
+            .reasoning_history_start
+            .is_none_or(|start| index >= start)
 }
 
 fn chat_accounting_message_text(message: &ChatMessage, preserve_reasoning_content: bool) -> String {
@@ -48058,6 +48175,107 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_chat_and_responses_apply_signed_defaults_and_current_task_reasoning() {
+        let mut model = test_model();
+        model.mayhem.adapter.chat_template_id = mayhem_proto::CHAT_TEMPLATE_QWEN4.to_owned();
+        model.mayhem.adapter.specialities = serde_json::from_value(json!([
+            {"name":"reasoning_effort","mechanism":"enum","default_level":"high",
+             "levels":[{"name":"off","rank":0,"native_value":"off"},{"name":"low","rank":1,"native_value":"low"},
+                       {"name":"high","rank":2,"native_value":"high"},{"name":"xhigh","rank":3,"native_value":"xhigh"}],
+             "research_evidence":["Qwen4 reasoning levels"]},
+            {"name":"preserve_thinking","mechanism":"boolean","default_level":"preserve",
+             "levels":[{"name":"latest_only","rank":0,"native_value":false},{"name":"preserve","rank":1,"native_value":true}],
+             "research_evidence":["Qwen4 reasoning history"]}
+        ])).unwrap();
+        model.mayhem.sampling = serde_json::from_value(json!({
+            "temperature":1.0,"top_p":0.95,"top_k":20,"min_p":0.0,"repeat_penalty":1.0,"presence_penalty":0.0,
+            "repeat_penalty_adjustable":true,
+            "reasoning_effort_overrides":{"off":{"temperature":0.7,"top_p":0.8,"presence_penalty":1.5}}
+        })).unwrap();
+        model.mayhem.adapter.endpoint_families = [
+            mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS,
+            mayhem_proto::ENDPOINT_OPENAI_RESPONSES,
+        ]
+        .into_iter()
+        .map(|family| {
+            let mut contract = mayhem_proto::endpoint_family_contract_template(family).unwrap();
+            for name in ["reasoning_effort", "preserve_thinking"] {
+                contract.speciality_mappings.insert(
+                    name.to_owned(),
+                    mayhem_proto::EndpointSpecialityMapping {
+                        request_path: name.to_owned(),
+                        native_path: name.to_owned(),
+                        target: mayhem_proto::EndpointSpecialityTarget::ChatTemplateKwarg,
+                        selector: Default::default(),
+                    },
+                );
+            }
+            contract
+        })
+        .collect();
+
+        let mut default_chat = test_chat_request(&model.id);
+        apply_model_speciality_defaults(&model, &mut default_chat).unwrap();
+        apply_model_sampling_defaults(&model, &mut default_chat).unwrap();
+        assert_eq!(default_chat.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(default_chat.temperature, Some(1.0));
+        assert_eq!(default_chat.speciality_values["preserve_thinking"], true);
+
+        let mut off_chat = test_chat_request(&model.id);
+        off_chat
+            .speciality_values
+            .insert("enable_thinking".to_owned(), json!(false));
+        off_chat.top_p = Some(0.9);
+        off_chat.repeat_penalty = Some(1.2);
+        apply_model_speciality_defaults(&model, &mut off_chat).unwrap();
+        apply_model_sampling_defaults(&model, &mut off_chat).unwrap();
+        assert_eq!(off_chat.reasoning_effort.as_deref(), Some("off"));
+        assert_eq!(off_chat.temperature, Some(0.7));
+        assert_eq!(off_chat.top_p, Some(0.9));
+        assert_eq!(off_chat.repeat_penalty, Some(1.2));
+        assert_eq!(off_chat.presence_penalty, Some(1.5));
+        off_chat.reasoning_effort = Some("xhigh".to_owned());
+        assert!(apply_model_speciality_defaults(&model, &mut off_chat)
+            .unwrap_err()
+            .message
+            .contains("conflicts"));
+
+        let raw = json!({"model":model.id,"reasoning":{"effort":"low"},"preserve_thinking":false,
+                        "input":[
+            {"role":"user","content":"first task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"older hidden text"}]},
+            {"role":"assistant","content":"old answer"},
+            {"role":"user","content":"new task"},
+            {"type":"reasoning","content":[{"type":"reasoning_text","text":"current tool reasoning"}]},
+            {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_a","output":"tool result"}
+        ]});
+        let mut responses =
+            responses_chat_request(serde_json::from_value(raw.clone()).unwrap(), raw.clone())
+                .unwrap();
+        apply_model_speciality_defaults(&model, &mut responses).unwrap();
+        apply_model_sampling_defaults(&model, &mut responses).unwrap();
+        assert_eq!(responses.reasoning_effort.as_deref(), Some("low"));
+        assert!(!chat_prompt_text(&responses).contains("older hidden text"));
+        assert!(chat_prompt_text(&responses).contains("current tool reasoning"));
+        assert_eq!(responses.messages[3].extra["tool_calls"][0]["id"], "call_a");
+        let limited = chat_context_input_tokens(&responses);
+        responses
+            .speciality_values
+            .insert("preserve_thinking".to_owned(), json!(true));
+        apply_model_speciality_defaults(&model, &mut responses).unwrap();
+        assert!(chat_context_input_tokens(&responses) > limited);
+
+        let mut conflicting = raw;
+        conflicting["reasoning_effort"] = json!("high");
+        let request = serde_json::from_value(conflicting.clone()).unwrap();
+        assert!(responses_chat_request(request, conflicting)
+            .unwrap_err()
+            .message
+            .contains("conflicts"));
+    }
+
+    #[test]
     fn model_sampling_fills_missing_values_without_overriding_client_values() {
         let mut model = test_model();
         model.mayhem.sampling = SamplingProfile {
@@ -48068,6 +48286,7 @@ mod tests {
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let mut request = test_chat_request(&model.id);
         request.temperature = Some(0.3);
@@ -48126,6 +48345,7 @@ mod tests {
             repeat_penalty: Some(1.05),
             frequency_penalty: Some(0.25),
             presence_penalty: Some(1.5),
+            ..Default::default()
         };
         let prompt = GatewayCanaryPrompt {
             id: "sampling-high".to_owned(),
@@ -48588,6 +48808,7 @@ mod tests {
             speciality_values: BTreeMap::new(),
             effective_specialities: BTreeMap::new(),
             preserve_reasoning_content: false,
+            reasoning_history_start: None,
             endpoint_family: None,
             endpoint_request: None,
         }

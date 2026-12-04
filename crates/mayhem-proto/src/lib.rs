@@ -13,12 +13,18 @@ mod comfy_workflow_constraints;
 mod comfy_workflow_media;
 mod endpoint_contract;
 mod managed_execution_mode;
+mod catalog_extension;
+pub use catalog_extension::{
+    deferred_catalog_models, project_catalog_models, validate_catalog_extension_placement,
+};
 pub use managed_execution_mode::managed_execution_mode_binding;
 mod parts_catalog;
 pub mod proxy;
 mod validated_audio;
 mod validated_image;
+mod validated_video;
 pub use validated_image::{image_reference_metadata, ImageReferenceMetadata};
+pub use validated_video::{validated_qwen4_inline_video, QWEN4_NATIVE_MODEL_ID};
 mod reservation_close;
 pub use reservation_close::{
     canonical_usage_receipt_hash, reservation_binding_matches, usage_reservation_close_feature,
@@ -49,9 +55,10 @@ pub use endpoint_contract::{
     endpoint_family_contract_template, endpoint_request_fingerprint,
     generate_endpoint_calibration_cases, materialize_endpoint_calibration_request,
     materialize_endpoint_request_defaults, openai_responses_input_to_chat_messages,
-    validate_endpoint_attribute_value, validate_endpoint_request, validate_endpoint_response,
-    ArtifactGenerationInlineAudioLoad, EndpointCalibrationCase, EndpointCalibrationMutation,
-    EndpointCalibrationValue, EndpointContractViolation,
+    qwen4_reasoning_effort, validate_endpoint_attribute_value, validate_endpoint_request,
+    validate_endpoint_response, ArtifactGenerationInlineAudioLoad, EndpointCalibrationCase,
+    EndpointCalibrationMutation, EndpointCalibrationValue, EndpointContractViolation,
+    CHAT_TEMPLATE_QWEN4,
 };
 pub use parts_catalog::{
     build_comfy_parts_index, comfy_part_record_hash, comfy_parts_anchor_hash, derive_comfy_part_id,

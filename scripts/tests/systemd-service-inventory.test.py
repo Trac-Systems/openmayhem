@@ -60,6 +60,26 @@ else:
                            text=True, capture_output=True, timeout=10)
         return r, json.loads(r.stdout) if r.stdout else None
 
+    def test_planned_user_engine_pause_keeps_all_other_obligations(self):
+        engine = "mayhem-fixture-engine.service"
+        running = {engine: unit(engine), TAP: unit(TAP)}
+        args = ("--user", "--planned-engine-pause", engine, "--output", self.baseline)
+        result, _ = self.run_gate(running, *args)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(self.baseline.read_text())["expected"][engine], "active")
+        after = {**running, engine: unit(engine, "inactive", "disabled")}
+        for units, code in ((after, 0), (running, 1),
+                            ({**after, TAP: unit(TAP, "inactive")}, 1),
+                            ({**after, TAP: unit(TAP, Wants=engine)}, 1)):
+            result, _ = self.run_gate(units, "--user", "--baseline", self.baseline)
+            self.assertEqual(result.returncode, code)
+        result, _ = self.run_gate(running, "--user", "--planned-engine-pause", TAP,
+                                  "--output", self.root / "wrong-unit.json")
+        self.assertNotEqual(result.returncode, 0)
+        result, _ = self.run_gate(after, "--user", "--planned-engine-pause", engine,
+                                  "--output", self.root / "already-stopped.json")
+        self.assertNotEqual(result.returncode, 0)
+
     def test_sleeping_enabled_wrapper_cannot_be_omitted_or_blessed(self):
         r, data = self.run_gate({STACK: unit(STACK), TAP: unit(TAP, "inactive")})
         self.assertEqual(r.returncode, 1)

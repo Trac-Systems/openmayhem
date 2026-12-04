@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { catalogModelRows } from './lib/catalog-model-rows.mjs';
 import {
   launchRowsMatchingModel,
   parseLaunchRows,
@@ -156,14 +157,14 @@ function rustProductionText(text) {
 }
 
 function checkCatalogAndReadme() {
-  const catalog = JSON.parse(read('catalog/models.json'));
+  const { models } = catalogModelRows(JSON.parse(read('catalog/models.json')));
   const readme = read('README.md');
-  const launchModels = catalog.models.filter((model) => model.tier === 'launch');
+  const launchModels = models.filter((model) => model.tier === 'launch');
   const launchIds = launchModels.map((model) => model.model_id);
-  const uniqueIds = new Set(catalog.models.map((model) => model.model_id));
+  const uniqueIds = new Set(models.map((model) => model.model_id));
 
   assertCheck('catalog.count.launch', launchIds.length > 0, `catalog has ${launchIds.length} launch models`, { launchIds });
-  assertCheck('catalog.ids.unique', uniqueIds.size === catalog.models.length, 'catalog model ids are unique');
+  assertCheck('catalog.ids.unique', uniqueIds.size === models.length, 'catalog model ids are unique');
 
   for (const model of launchModels) {
     const endpointFamilies = (model.adapter?.endpoint_families || []).map(({ family }) => family);
