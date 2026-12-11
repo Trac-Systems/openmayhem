@@ -42,12 +42,14 @@ RELEASE_KEY_ID = "mayhem-catalog-tracnetwork-v1"
 MANIFEST_PATH = DRAFT / "snapshot-manifest.json"
 MANIFEST_SHA256 = "1e046e8876f9c9092cbba0eb78093bd7d193c6df4100d67417a19c203f5c97c0"
 RECIPE_PATH = DRAFT / "managed-runtime-recipe-v1.json"
-RECIPE_SHA256 = "86f6f7c8d65ed89bec39b69bce436b0815e555a3a00dc43306d63f66bad6cfc0"
+RECIPE_SHA256 = "495bf089d8f4b34602d417193f99dbd783f72c576358441cb0620e3a3e8f8eb6"
 BINDING_PATH = DRAFT / "runtime-binding.bootstrap.json"
-BINDING_SHA256 = "70d32141c33938543d1445d8b8a6e69ec1201af260bec1fe97f3977eb5623b49"
+BINDING_SHA256 = "0b62bad70216dc68ceb5372cf3b94465112095580befd00792c7887542886712"
 SERVER_LIBRARY_PATH = "libllama-server-impl.so"
 SERVER_LIBRARY_SHA256 = "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94"
 SERVER_LIBRARY_BYTES = 5_004_576
+INFERENCE_LIBRARY_SHA256 = "0ea64771f2fe8c3ca37b166654930ca2eb9c0cf80a003616db847e2fa214b3e6"
+INFERENCE_LIBRARY_BYTES = 6_301_096
 SERVER_LICENSE = "LICENSE.llama.cpp"
 SERVER_LICENSE_SHA256 = "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
 CREATOR_REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
@@ -160,10 +162,12 @@ def sidecar_metadata(args, manifest, recipe):
         "snapshot_manifest": (MANIFEST_PATH.name, MANIFEST_PATH, MANIFEST_SHA256),
         "runtime_recipe": (RECIPE_PATH.name, args.runtime_recipe, RECIPE_SHA256),
         "server_library": (SERVER_LIBRARY_PATH, args.server_library, recipe["server_library_sha256"]),
+        "inference_library": ("libllama.so.1.1.1", args.inference_library, recipe["inference_library_sha256"]),
         "license": ("LICENSE", args.license, args.license_sha256),
         "server_license": (SERVER_LICENSE, args.server_license, SERVER_LICENSE_SHA256),
     }
     pinned_file(args.server_library, SERVER_LIBRARY_SHA256, SERVER_LIBRARY_BYTES)
+    pinned_file(args.inference_library, INFERENCE_LIBRARY_SHA256, INFERENCE_LIBRARY_BYTES)
     pinned_file(args.license, args.license_sha256)
     license_text = " ".join(args.license.read_text(encoding="utf-8").split())
     require("Permission is hereby granted, free of charge" in license_text
@@ -480,6 +484,7 @@ def main():
     parser.add_argument("--runtime-recipe", type=Path, default=RECIPE_PATH, help="exact recipe committed by the runtime binding")
     parser.add_argument("--runtime-binding", type=Path, help="exact bootstrap binding with measured peaks for --final")
     parser.add_argument("--server-library", required=True, type=Path, help="pinned patched libllama-server-impl.so")
+    parser.add_argument("--inference-library", required=True, type=Path, help="pinned inference library with iterative DeepSeek pre-tokenization")
     parser.add_argument("--server-license", type=Path, default=DRAFT / SERVER_LICENSE,
                         help="pinned MIT notice for the patched llama.cpp library")
     parser.add_argument("--license", required=True, type=Path, help="MIT LICENSE from the pinned DeepSeek creator revision")

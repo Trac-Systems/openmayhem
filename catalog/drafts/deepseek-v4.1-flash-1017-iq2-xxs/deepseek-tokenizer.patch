@@ -1,0 +1,107 @@
+--- a/src/unicode.cpp
++++ b/src/unicode.cpp
+@@ -1640,6 +1640,86 @@
+     return false;
+ }
+ 
++// Apply the three DeepSeek3 pre-tokenizer expressions in their declared order.
++// Each pass keeps unmatched spans intact, as regex_iterator does, and respects
++// boundaries from the preceding pass. Work is linear in the code point count.
++static std::vector<size_t> unicode_regex_split_deepseek3(
++        const std::vector<uint32_t> & cpts, const std::string & collapsed) {
++    auto number = [](uint8_t c) { return (c >= '0' && c <= '9') || c == 0xd1; };
++    auto cjk = [](uint32_t c) {
++        return (c >= 0x4e00 && c <= 0x9fa5) || (c >= 0x3040 && c <= 0x309f) || (c >= 0x30a0 && c <= 0x30ff);
++    };
++    auto ascii_letter = [](uint8_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); };
++    auto letter = [&](uint8_t c) { return ascii_letter(c) || c == 0xd2 || c == 0xd6 || c == 0xd7; };
++    auto ascii_punct = [](uint8_t c) {
++        return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126);
++    };
++    auto punct = [&](uint8_t c) { return ascii_punct(c) || c == 0xd3 || c == 0xd5; };
++    auto space = [](uint8_t c) { return c == ' ' || (c >= 9 && c <= 13); };
++    auto newline = [](uint8_t c) { return c == '\r' || c == '\n'; };
++    auto pass = [](const std::vector<size_t> & previous, auto match_end) {
++        std::vector<size_t> result;
++        size_t start = 0;
++        for (size_t length : previous) {
++            const size_t end = start + length;
++            size_t unmatched = start;
++            for (size_t i = start; i < end;) {
++                size_t next = match_end(i, end);
++                if (next == i) {
++                    ++i;
++                    continue;
++                }
++                if (unmatched < i) { result.push_back(i - unmatched); }
++                result.push_back(next - i);
++                unmatched = i = next;
++            }
++            if (unmatched < end) { result.push_back(end - unmatched); }
++            start = end;
++        }
++        return result;
++    };
++    auto offsets = pass({cpts.size()}, [&](size_t i, size_t end) {
++        size_t j = i;
++        while (j < end && j - i < 3 && number(collapsed[j])) { ++j; }
++        return j;
++    });
++    offsets = pass(offsets, [&](size_t i, size_t end) {
++        while (i < end && cjk(cpts[i])) { ++i; }
++        return i;
++    });
++    return pass(offsets, [&](size_t i, size_t end) {
++        uint8_t c = collapsed[i];
++        size_t j = i;
++        if (ascii_punct(c) && i + 1 < end && ascii_letter(collapsed[i + 1])) {
++            ++j;
++            while (j < end && ascii_letter(collapsed[j])) { ++j; }
++            return j;
++        }
++        if (!newline(c) && !letter(c) && !punct(c) && i + 1 < end &&
++                (letter(collapsed[i + 1]) || uint8_t(collapsed[i + 1]) == 0xd4)) { ++j; }
++        size_t word = j;
++        while (j < end && (letter(collapsed[j]) || uint8_t(collapsed[j]) == 0xd4)) { ++j; }
++        if (j > word) { return j; }
++        j = i;
++        if (c == ' ' && i + 1 < end && punct(collapsed[i + 1])) { ++j; }
++        if (punct(collapsed[j])) {
++            while (j < end && punct(collapsed[j])) { ++j; }
++            while (j < end && newline(collapsed[j])) { ++j; }
++            return j;
++        }
++        if (space(c)) {
++            size_t last_line_end = i;
++            while (j < end && space(collapsed[j])) {
++                if (newline(collapsed[j])) { last_line_end = j + 1; }
++                ++j;
++            }
++            if (last_line_end > i) { return last_line_end; }
++            return j < end && j - i > 1 ? j - 1 : j;
++        }
++        return i;
++    });
++}
++
+ std::vector<std::string> unicode_regex_split(const std::string & text, const std::vector<std::string> & regex_exprs, bool byte_encode) {
+     if (text.empty()) {
+         return {};
+@@ -1728,9 +1808,16 @@
+         }
+     }
+ 
++    static const std::vector<std::string> deepseek3_exprs = {
++        "\\p{N}{1,3}",
++                    "[一-龥぀-ゟ゠-ヿ]+",
++                    "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+",
++    };
+     std::vector<size_t> bpe_offsets = { cpts.size() };
+ 
+-    for (const auto & regex_expr : regex_exprs) {
++    if (regex_exprs == deepseek3_exprs) {
++        bpe_offsets = unicode_regex_split_deepseek3(cpts, text_collapsed);
++    } else for (const auto & regex_expr : regex_exprs) {
+         // first, see if we have an efficient custom regex implementation
+         auto tmp = unicode_regex_split_custom(text, regex_expr, bpe_offsets);
+ 

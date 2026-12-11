@@ -21,5 +21,6 @@
   "fit_target_mib": 4608,
   "memory_bytes": 120259084288,
   "memory_swap_bytes": 120259084288,
-  "server_library_sha256": "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94"
+  "server_library_sha256": "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94",
+  "inference_library_sha256": "0ea64771f2fe8c3ca37b166654930ca2eb9c0cf80a003616db847e2fa214b3e6"
 }

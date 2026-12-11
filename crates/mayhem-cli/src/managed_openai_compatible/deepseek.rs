@@ -9,8 +9,10 @@ const IMAGE_REF: &str =
     "ghcr.io/ggml-org/llama.cpp@sha256:a40a63f3714fb74a3a1fc9b95d78bf96560fc7c56e90b7ec2f29f5e358e8bbe3";
 const BUILD_REVISION: &str = "f7c9e791ea1695e3c3ae5912e387d707d37284d3";
 const BUILD_INFO: &str = "b13151-f7c9e791e";
-const RECIPE_SHA256: &str = "86f6f7c8d65ed89bec39b69bce436b0815e555a3a00dc43306d63f66bad6cfc0";
+const RECIPE_SHA256: &str = "495bf089d8f4b34602d417193f99dbd783f72c576358441cb0620e3a3e8f8eb6";
 const SERVER_LIBRARY_DIGEST: &str = "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94";
+const INFERENCE_LIBRARY_DIGEST: &str = "0ea64771f2fe8c3ca37b166654930ca2eb9c0cf80a003616db847e2fa214b3e6";
+const INFERENCE_LIBRARY_BYTES: u64 = 6_301_096;
 const SERVER_LIBRARY_BYTES: u64 = 5_004_576;
 const SERVER_LIBRARY_SIDECAR: &str = "server_library";
 const REPO: &str = "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF";
@@ -55,6 +57,7 @@ pub(crate) struct Recipe {
     build_revision: String,
     build_info: String,
     server_library_sha256: String,
+    inference_library_sha256: String,
     model_file: String,
     projector_file: String,
     context: u32,
@@ -104,6 +107,7 @@ impl Recipe {
         );
         ensure!(
             self.server_library_sha256 == SERVER_LIBRARY_DIGEST
+                && self.inference_library_sha256 == INFERENCE_LIBRARY_DIGEST
                 && self.context == CONTEXT
                 && self.max_concurrent == SLOT_COUNT
                 && inputs.max_concurrent == SLOT_COUNT
@@ -122,6 +126,7 @@ impl Recipe {
         root: &Path,
         snapshot_dir: &Path,
         server_library: &Path,
+        inference_library: &Path,
         port: u16,
     ) -> Result<Vec<String>> {
         let model_dir = format!("/model/{}", self.public_model_id);
@@ -164,6 +169,8 @@ impl Recipe {
             ),
             "--mount".into(),
             mount_arg(server_library, "/app/libllama-server-impl.so", true)?,
+            "--mount".into(),
+            mount_arg(inference_library, "/app/libllama.so.1.1.1", true)?,
             "--entrypoint=/app/llama-server".into(),
             self.container_image.clone(),
             "--host".into(),
@@ -244,9 +251,12 @@ pub(super) fn prepare(
     let server_library = inputs.sidecars.get(SERVER_LIBRARY_SIDECAR)
         .context("DeepSeek native server sidecar missing")?;
     verify_file(server_library, SERVER_LIBRARY_BYTES, SERVER_LIBRARY_DIGEST)?;
+    let inference_library = inputs.sidecars.get("inference_library")
+        .context("DeepSeek inference library sidecar missing")?;
+    verify_file(inference_library, INFERENCE_LIBRARY_BYTES, INFERENCE_LIBRARY_DIGEST)?;
     let port = reserve_loopback_port()?;
     start_owned_runtime(&inputs, &root, lock, port, |name, labels| {
-        recipe.create_args(name, labels, &root, inputs.snapshot_dir, server_library, port)
+        recipe.create_args(name, labels, &root, inputs.snapshot_dir, server_library, inference_library, port)
     })
 }
 
@@ -505,6 +515,7 @@ mod tests {
             ("model_file", json!("../other.gguf")),
             ("projector_file", json!("other.gguf")),
             ("server_library_sha256", json!("0000")),
+            ("inference_library_sha256", json!("0000")),
             ("context", json!(1_048_576)),
             ("max_concurrent", json!(2)),
             ("fit_target_mib", json!(1024)),
@@ -531,7 +542,7 @@ mod tests {
         let snapshot = root.join("signed snapshot");
         let labels = BTreeMap::from([("mayhem.managed".into(), "true".into())]);
         let args = recipe(RECIPE)
-            .create_args("mayhem-test", &labels, &root, &snapshot, &root.join("server.so"), 32123)
+            .create_args("mayhem-test", &labels, &root, &snapshot, &root.join("server.so"), &root.join("inference.so"), 32123)
             .unwrap();
         for required in [
             "--platform=linux/amd64",
@@ -562,7 +573,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(args.iter().filter(|arg| *arg == "--mount").count(), 2);
+        assert_eq!(args.iter().filter(|arg| *arg == "--mount").count(), 3);
         let model_dir = format!("/model/{MODEL_ID}");
         let mount = format!(
             "type=bind,src={},dst={model_dir},readonly,bind-recursive=disabled",
