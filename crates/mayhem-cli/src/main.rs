@@ -347,6 +347,13 @@ const F13_DISK_RESERVE_FLOOR_BYTES: u64 = 2 * GIB_BYTES;
 const PROVIDER_MACOS_MEMORY_PRESSURE_STOP_LEVEL: i32 = 2;
 const DEFAULT_PROVIDER_ENGINE_WATCHDOG_RESTART_AFTER_MILLIS: u64 = 0;
 const DEFAULT_PROVIDER_ENGINE_WATCHDOG_RESTART_COOLDOWN_MILLIS: u64 = 30_000;
+const PROVIDER_ENGINE_GPU_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const PROVIDER_ENGINE_GPU_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const NVIDIA_PROCESS_MEMORY_QUERY: [&str; 2] = [
+    "--query-compute-apps=pid,used_gpu_memory",
+    "--format=csv,noheader,nounits",
+];
+const AMD_DEVICE_MEMORY_QUERY: [&str; 3] = ["--showmeminfo", "vram", "--json"];
 const DEFAULT_PROVIDER_IDLE_MEMORY_RECLAIM_COOLDOWN_MILLIS: u64 = 30_000;
 const F13_MEMORY_CLAIM_TTL_SECONDS: u64 = 24 * 60 * 60;
 const VLLM_ADMIN_MEMORY_UTILIZATION_MAX_PCT: u32 = 90;
@@ -20500,24 +20507,15 @@ fn calibration_memory_context(
             device,
         )?;
     }
-    let (probe, measurement_source) = if pool.unified || pool.pool == "system_memory" {
-        (CalibrationMemoryProbe::ProcessRss, "process_tree_rss")
-    } else if hardware
-        .gpus
-        .iter()
-        .any(|gpu| gpu.vendor == GpuVendor::Nvidia)
-    {
-        (
-            CalibrationMemoryProbe::NvidiaProcesses,
-            "nvidia_smi_process_memory",
-        )
-    } else if hardware.gpus.iter().any(|gpu| gpu.vendor == GpuVendor::Amd) {
-        (CalibrationMemoryProbe::AmdDevice, "rocm_smi_device_memory")
-    } else {
-        bail!(
+    let probe = ProviderMemoryProbe::for_pool(&pool.pool, pool.unified, &hardware)
+        .with_context(|| format!(
             "calibration backend {} uses dedicated accelerator memory, but no supported NVIDIA/AMD memory probe is available",
             artifact.engine
-        );
+        ))?;
+    let measurement_source = match probe {
+        ProviderMemoryProbe::ProcessRss => "process_tree_rss",
+        ProviderMemoryProbe::NvidiaProcesses => "nvidia_smi_process_memory",
+        ProviderMemoryProbe::AmdDevice => "rocm_smi_device_memory",
     };
 
     Ok(CalibrationMemoryContext {
@@ -20619,7 +20617,7 @@ fn calibration_memory_bytes(
     process_ids: &[u32],
 ) -> Result<u64> {
     match context.probe {
-        CalibrationMemoryProbe::ProcessRss => {
+        ProviderMemoryProbe::ProcessRss => {
             let mut total = 0_u64;
             let mut live = 0_usize;
             for pid in process_ids {
@@ -20643,19 +20641,16 @@ fn calibration_memory_bytes(
             ensure!(total > 0, "calibration process RSS probe returned zero");
             Ok(total)
         }
-        CalibrationMemoryProbe::NvidiaProcesses => {
+        ProviderMemoryProbe::NvidiaProcesses => {
             calibration_nvidia_process_memory_bytes(process_ids)
         }
-        CalibrationMemoryProbe::AmdDevice => calibration_amd_memory_bytes(),
+        ProviderMemoryProbe::AmdDevice => calibration_amd_memory_bytes(),
     }
 }
 
 fn calibration_nvidia_process_memory_bytes(process_ids: &[u32]) -> Result<u64> {
     let output = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-compute-apps=pid,used_gpu_memory",
-            "--format=csv,noheader,nounits",
-        ])
+        .args(NVIDIA_PROCESS_MEMORY_QUERY)
         .output()
         .context("running nvidia-smi calibration memory probe")?;
     ensure!(
@@ -20719,7 +20714,7 @@ fn parse_nvidia_compute_process_memory_bytes(output: &str, process_ids: &[u32]) 
 
 fn calibration_amd_memory_bytes() -> Result<u64> {
     let output = std::process::Command::new("rocm-smi")
-        .args(["--showmeminfo", "vram", "--json"])
+        .args(AMD_DEVICE_MEMORY_QUERY)
         .output()
         .context("running rocm-smi calibration memory probe")?;
     ensure!(
@@ -20727,8 +20722,11 @@ fn calibration_amd_memory_bytes() -> Result<u64> {
         "rocm-smi calibration memory probe failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    let value: Value = serde_json::from_slice(&output.stdout)
-        .context("parsing rocm-smi calibration memory JSON")?;
+    parse_amd_device_memory_bytes(&output.stdout)
+}
+
+fn parse_amd_device_memory_bytes(output: &[u8]) -> Result<u64> {
+    let value: Value = serde_json::from_slice(output).context("parsing rocm-smi memory JSON")?;
     let mut readings = Vec::new();
     collect_amd_used_vram_bytes(&value, &mut readings);
     ensure!(
@@ -20844,33 +20842,32 @@ fn calibration_process_parent_rows() -> Result<Vec<(u32, u32)>> {
 }
 
 #[cfg(target_os = "macos")]
-fn calibration_process_parent_rows() -> Result<Vec<(u32, u32)>> {
-    let output = std::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid="])
-        .output()
-        .context("reading macOS calibration process tree")?;
-    ensure!(
-        output.status.success(),
-        "macOS process-tree probe failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    parse_calibration_process_parent_rows(&String::from_utf8_lossy(&output.stdout))
+fn process_parent_command() -> std::process::Command {
+    let mut command = std::process::Command::new("ps");
+    command.args(["-axo", "pid=,ppid="]);
+    command
 }
 
 #[cfg(target_os = "windows")]
+fn process_parent_command() -> std::process::Command {
+    let mut command = std::process::Command::new("powershell");
+    command.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { [Console]::WriteLine(([string]$_.ProcessId) + ',' + ([string]$_.ParentProcessId)) }",
+    ]);
+    command
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn calibration_process_parent_rows() -> Result<Vec<(u32, u32)>> {
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { [Console]::WriteLine(([string]$_.ProcessId) + ',' + ([string]$_.ParentProcessId)) }",
-        ])
+    let output = process_parent_command()
         .output()
-        .context("reading Windows calibration process tree")?;
+        .context("reading calibration process tree")?;
     ensure!(
         output.status.success(),
-        "Windows process-tree probe failed: {}",
+        "process-tree probe failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     );
     parse_calibration_process_parent_rows(&String::from_utf8_lossy(&output.stdout))
@@ -49027,16 +49024,43 @@ struct CanaryCalibrationResourceItem {
 struct CalibrationMemoryContext {
     f13_budget_bytes: u64,
     source: String,
-    probe: CalibrationMemoryProbe,
+    probe: ProviderMemoryProbe,
     chatterbox_device: Option<ChatterboxManagedDevice>,
     vllm_replica_limit_bytes: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
-enum CalibrationMemoryProbe {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProviderMemoryProbe {
     ProcessRss,
     NvidiaProcesses,
     AmdDevice,
+}
+
+impl ProviderMemoryProbe {
+    fn for_pool(pool: &str, unified: bool, hardware: &HardwareReport) -> Option<Self> {
+        if provider_memory_pool_available_reflects_resident_memory(pool, unified) {
+            Some(Self::ProcessRss)
+        } else if pool == "nvidia_dedicated_memory"
+            || hardware
+                .gpus
+                .iter()
+                .any(|gpu| gpu.vendor == GpuVendor::Nvidia)
+        {
+            Some(Self::NvidiaProcesses)
+        } else if hardware.gpus.iter().any(|gpu| gpu.vendor == GpuVendor::Amd) {
+            Some(Self::AmdDevice)
+        } else {
+            None
+        }
+    }
+
+    fn measurement(self) -> &'static str {
+        match self {
+            Self::ProcessRss => "engine/process RSS",
+            Self::NvidiaProcesses => "NVIDIA process VRAM",
+            Self::AmdDevice => "AMD device VRAM",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -62386,11 +62410,19 @@ impl ProviderRuntimeFloorMonitor {
         disk_paths.sort();
         disk_paths.dedup();
         let (disk_reserve_bytes, _) = provider_disk_reserve_bytes(args.disk_reserve.as_deref())?;
+        let budget = &selected.feasibility.memory_budget;
         Ok(Self {
             disk_paths,
             disk_reserve_bytes,
-            memory_pool: selected.feasibility.memory_budget.pool.clone(),
-            memory_reserve_bytes: selected.feasibility.memory_budget.reserve_bytes,
+            memory_pool: if provider_memory_pool_available_reflects_resident_memory(
+                &budget.pool,
+                budget.unified,
+            ) {
+                budget.pool.clone()
+            } else {
+                "system_memory".to_owned()
+            },
+            memory_reserve_bytes: budget.reserve_bytes,
         })
     }
 
@@ -62420,10 +62452,10 @@ impl ProviderRuntimeFloorMonitor {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ProviderEngineRssObservation {
-    pids: Vec<u32>,
-    total_rss_bytes: Option<u64>,
-    limit_bytes: u64,
+enum ProviderEngineMemoryObservation {
+    NotChecked,
+    Measured { pids: Vec<u32>, bytes: u64 },
+    Unavailable(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62436,6 +62468,8 @@ enum ProviderEngineWatchdogAction {
 #[derive(Clone, Debug)]
 struct ProviderEngineWatchdog {
     limit_bytes: u64,
+    probe: Option<ProviderMemoryProbe>,
+    gpu_sample: Option<(Instant, ProviderEngineMemoryObservation)>,
     pressure_started_at: Option<Instant>,
     restart_after: Option<Duration>,
     restart_cooldown: Duration,
@@ -62444,12 +62478,15 @@ struct ProviderEngineWatchdog {
 
 impl ProviderEngineWatchdog {
     fn new(
-        selected: &ProviderCandidate,
+        budget: &ProviderMemoryBudget,
+        hardware: &HardwareReport,
         restart_after: Option<Duration>,
         restart_cooldown: Duration,
     ) -> Self {
         Self {
-            limit_bytes: selected.feasibility.memory_budget.budget_bytes,
+            limit_bytes: budget.budget_bytes,
+            probe: ProviderMemoryProbe::for_pool(&budget.pool, budget.unified, hardware),
+            gpu_sample: None,
             pressure_started_at: None,
             restart_after,
             restart_cooldown,
@@ -62457,17 +62494,66 @@ impl ProviderEngineWatchdog {
         }
     }
 
+    async fn observe(
+        &mut self,
+        process_ids: impl FnOnce(ProviderMemoryProbe) -> Vec<u32>,
+        now: Instant,
+    ) -> ProviderEngineMemoryObservation {
+        if self.limit_bytes == 0 {
+            return ProviderEngineMemoryObservation::NotChecked;
+        }
+        let Some(probe) = self.probe else {
+            return ProviderEngineMemoryObservation::Unavailable(
+                "no supported dedicated accelerator memory probe".to_owned(),
+            );
+        };
+        if probe == ProviderMemoryProbe::ProcessRss {
+            return provider_engine_rss_observation(process_ids(probe));
+        }
+        if let Some((sampled_at, observation)) = &self.gpu_sample {
+            if now.saturating_duration_since(*sampled_at) < PROVIDER_ENGINE_GPU_PROBE_INTERVAL {
+                return observation.clone();
+            }
+        }
+        let worker_roots = if probe == ProviderMemoryProbe::NvidiaProcesses {
+            process_ids(probe)
+        } else {
+            Vec::new()
+        };
+        let observation = provider_engine_gpu_memory_observation(probe, worker_roots)
+            .await
+            .unwrap_or_else(|err| ProviderEngineMemoryObservation::Unavailable(err.to_string()));
+        // Cache failures too, so a busy session loop cannot repeatedly spawn a failing probe.
+        self.gpu_sample = Some((Instant::now(), observation.clone()));
+        observation
+    }
+
     fn check(
         &mut self,
         memory_floor: Option<ProviderRuntimeFloorRejection>,
-        rss: ProviderEngineRssObservation,
+        observation: &ProviderEngineMemoryObservation,
         active_sessions: usize,
         now: Instant,
     ) -> ProviderEngineWatchdogAction {
-        let Some(reject) = provider_engine_watchdog_rejection(memory_floor, &rss) else {
+        let host_pressure = memory_floor.is_some();
+        let measured_pressure = host_pressure
+            || matches!(
+                observation,
+                ProviderEngineMemoryObservation::Measured { .. }
+            );
+        let Some(reject) = provider_engine_watchdog_rejection(
+            memory_floor,
+            observation,
+            self.probe,
+            self.limit_bytes,
+        ) else {
             self.pressure_started_at = None;
             return ProviderEngineWatchdogAction::Healthy;
         };
+        if !measured_pressure {
+            self.pressure_started_at = None;
+            return ProviderEngineWatchdogAction::RefuseNew(reject);
+        }
         let pressure_started_at = *self.pressure_started_at.get_or_insert(now);
         let Some(restart_after) = self.restart_after else {
             return ProviderEngineWatchdogAction::RefuseNew(reject);
@@ -62475,7 +62561,15 @@ impl ProviderEngineWatchdog {
         if active_sessions > 0 {
             return ProviderEngineWatchdogAction::RefuseNew(reject);
         }
-        if now.saturating_duration_since(pressure_started_at) < restart_after {
+        // A cached GPU reading must confirm pressure at or after the restart delay.
+        let pressure_observed_at = if host_pressure {
+            now
+        } else {
+            self.gpu_sample
+                .as_ref()
+                .map_or(now, |(sampled_at, _)| *sampled_at)
+        };
+        if pressure_observed_at.saturating_duration_since(pressure_started_at) < restart_after {
             return ProviderEngineWatchdogAction::RefuseNew(reject);
         }
         if self.cooldown_until.is_some_and(|until| now < until) {
@@ -62487,6 +62581,7 @@ impl ProviderEngineWatchdog {
 
     fn reset_after_restart(&mut self) {
         self.pressure_started_at = None;
+        self.gpu_sample = None;
     }
 }
 
@@ -62603,7 +62698,9 @@ fn provider_runtime_floor_rejection_from_observations(
 
 fn provider_engine_watchdog_rejection(
     memory_floor: Option<ProviderRuntimeFloorRejection>,
-    rss: &ProviderEngineRssObservation,
+    observation: &ProviderEngineMemoryObservation,
+    probe: Option<ProviderMemoryProbe>,
+    limit_bytes: u64,
 ) -> Option<ProviderRuntimeFloorRejection> {
     if let Some(memory_floor) = memory_floor {
         return Some(ProviderRuntimeFloorRejection {
@@ -62614,48 +62711,137 @@ fn provider_engine_watchdog_rejection(
             ),
         });
     }
-    let Some(total_rss_bytes) = rss.total_rss_bytes else {
+    if limit_bytes == 0 {
         return None;
-    };
-    if rss.limit_bytes > 0 && total_rss_bytes > rss.limit_bytes {
-        return Some(ProviderRuntimeFloorRejection {
+    }
+    let measurement = probe.map_or(
+        "dedicated accelerator memory",
+        ProviderMemoryProbe::measurement,
+    );
+    match observation {
+        ProviderEngineMemoryObservation::Unavailable(reason) => Some(ProviderRuntimeFloorRejection {
             code: "CAPACITY",
             reason: format!(
-                "provider engine watchdog is active: engine/process RSS {} across pid(s) {} exceeds budget {}; refusing new sessions until pressure clears",
-                human_bytes(total_rss_bytes),
-                rss.pids
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-                human_bytes(rss.limit_bytes)
+                "provider engine watchdog cannot verify {measurement}: {reason}; refusing new sessions until a valid reading is available"
             ),
-        });
+        }),
+        ProviderEngineMemoryObservation::Measured { pids, bytes } if *bytes > limit_bytes => {
+            let scope = if pids.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " across pid(s) {}",
+                    pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+                )
+            };
+            Some(ProviderRuntimeFloorRejection {
+                code: "CAPACITY",
+                reason: format!(
+                    "provider engine watchdog is active: {measurement} {}{scope} exceeds budget {}; refusing new sessions until pressure clears",
+                    human_bytes(*bytes),
+                    human_bytes(limit_bytes)
+                ),
+            })
+        }
+        _ => None,
     }
-    None
 }
 
-fn provider_engine_rss_observation(
-    responder: &dyn ProviderSessionResponder,
-    limit_bytes: u64,
-) -> ProviderEngineRssObservation {
-    let mut pids = responder.process_ids();
-    pids.push(std::process::id());
-    pids.sort_unstable();
-    pids.dedup();
-    let mut total = 0_u64;
+fn provider_engine_rss_observation(worker_roots: Vec<u32>) -> ProviderEngineMemoryObservation {
+    let pids = process_scope_ids_from_parent_rows(&worker_roots, std::process::id(), &[]);
+    let mut bytes = 0_u64;
     let mut observed_any = false;
     for pid in &pids {
         if let Some(rss) = provider_process_rss_bytes(*pid) {
             observed_any = true;
-            total = total.saturating_add(rss);
+            bytes = bytes.saturating_add(rss);
         }
     }
-    ProviderEngineRssObservation {
-        pids,
-        total_rss_bytes: observed_any.then_some(total),
-        limit_bytes,
+    if observed_any {
+        ProviderEngineMemoryObservation::Measured { pids, bytes }
+    } else {
+        ProviderEngineMemoryObservation::NotChecked
     }
+}
+
+async fn provider_engine_gpu_memory_observation(
+    probe: ProviderMemoryProbe,
+    worker_roots: Vec<u32>,
+) -> Result<ProviderEngineMemoryObservation> {
+    let (pids, bytes) = match probe {
+        ProviderMemoryProbe::NvidiaProcesses => {
+            let pids = provider_engine_gpu_process_ids(&worker_roots).await?;
+            let output = provider_engine_probe_output(
+                Command::new("nvidia-smi").args(NVIDIA_PROCESS_MEMORY_QUERY),
+            )
+            .await?;
+            let bytes =
+                parse_nvidia_compute_process_memory_bytes(&String::from_utf8_lossy(&output), &pids)
+                    .context(
+                        "nvidia-smi returned missing or invalid memory for the engine processes",
+                    )?;
+            (pids, bytes)
+        }
+        ProviderMemoryProbe::AmdDevice => {
+            let output = provider_engine_probe_output(
+                Command::new("rocm-smi").args(AMD_DEVICE_MEMORY_QUERY),
+            )
+            .await?;
+            let bytes = parse_amd_device_memory_bytes(&output)
+                .context("rocm-smi returned missing or invalid device memory")?;
+            (Vec::new(), bytes)
+        }
+        ProviderMemoryProbe::ProcessRss => unreachable!("RSS uses the host process probe"),
+    };
+    Ok(ProviderEngineMemoryObservation::Measured { pids, bytes })
+}
+
+async fn provider_engine_gpu_process_ids(worker_roots: &[u32]) -> Result<Vec<u32>> {
+    if worker_roots.is_empty() {
+        return Ok(vec![std::process::id()]);
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let parents = {
+        let output =
+            provider_engine_probe_output(&mut Command::from(process_parent_command())).await?;
+        parse_calibration_process_parent_rows(&String::from_utf8_lossy(&output))
+            .context("invalid engine process tree")?
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let parents =
+        calibration_process_parent_rows().context("could not read engine process tree")?;
+    Ok(process_scope_ids_from_parent_rows(
+        worker_roots,
+        std::process::id(),
+        &parents,
+    ))
+}
+
+async fn provider_engine_probe_output(command: &mut Command) -> Result<Vec<u8>> {
+    let program = command
+        .as_std()
+        .get_program()
+        .to_string_lossy()
+        .into_owned();
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("could not start {program}"))?;
+    let mut stdout = child.stdout.take().context("missing memory probe stdout")?;
+    let (status, output) = timeout(PROVIDER_ENGINE_GPU_PROBE_TIMEOUT, async {
+        tokio::try_join!(
+            child.wait(),
+            read_bounded_provider_helper_stream(&mut stdout, 1024 * 1024),
+        )
+    })
+    .await
+    .with_context(|| format!("{program} timed out"))?
+    .with_context(|| format!("could not read {program} output"))?;
+    ensure!(status.success(), "{program} exited with {status}");
+    Ok(output)
 }
 
 #[cfg(target_os = "linux")]
@@ -67248,6 +67434,7 @@ async fn provider_start(mut args: ProviderStartArgs) -> Result<()> {
                 min_ask,
             },
             responder,
+            &hardware,
         )
         .await?;
     }
@@ -83154,6 +83341,7 @@ async fn serve_provider_sessions(
     ctx: ProviderSessionContext<'_>,
     runtime: ProviderSessionRuntime<'_>,
     mut responder: Box<dyn ProviderSessionResponder>,
+    hardware: &HardwareReport,
 ) -> Result<()> {
     let mut terms = provider_session_terms(&ctx, runtime.min_ask.current())?;
     let configured_protection =
@@ -83268,7 +83456,8 @@ async fn serve_provider_sessions(
         "provider engine watchdog restart cooldown",
     )?);
     let mut engine_watchdog = ProviderEngineWatchdog::new(
-        ctx.selected,
+        &ctx.selected.feasibility.memory_budget,
+        hardware,
         (engine_watchdog_restart_after_millis > 0)
             .then(|| Duration::from_millis(engine_watchdog_restart_after_millis)),
         engine_watchdog_restart_cooldown,
@@ -83558,14 +83747,30 @@ async fn serve_provider_sessions(
                     }
                 }
             }
+            let mut probe_unavailable = false;
             let watchdog_action = if draining || engine_recovery.pending() {
                 ProviderEngineWatchdogAction::Healthy
             } else {
-                let rss =
-                    provider_engine_rss_observation(responder.as_ref(), engine_watchdog.limit_bytes);
+                let observation = engine_watchdog
+                    .observe(
+                        |probe| {
+                            if probe == ProviderMemoryProbe::NvidiaProcesses {
+                                if let Some(pid) = ctx.backend_runtime.openai_compatible_pid {
+                                    // The bounded VRAM probe expands the verified runtime root.
+                                    return vec![pid];
+                                }
+                            }
+                            responder.process_ids()
+                        },
+                        Instant::now(),
+                    )
+                    .await;
+                let memory_floor = runtime_floor_monitor.memory_check();
+                probe_unavailable = memory_floor.is_none()
+                    && matches!(observation, ProviderEngineMemoryObservation::Unavailable(_));
                 engine_watchdog.check(
-                    runtime_floor_monitor.memory_check(),
-                    rss,
+                    memory_floor,
+                    &observation,
                     sessions.len(),
                     Instant::now(),
                 )
@@ -83580,10 +83785,14 @@ async fn serve_provider_sessions(
                 }
                 ProviderEngineWatchdogAction::RefuseNew(reject) => {
                     if engine_watchdog_reject.as_ref() != Some(&reject) {
-                        provider_session_debug(format!(
-                            "engine watchdog active; refusing new sessions with {}: {}",
-                            reject.code, reject.reason
-                        ));
+                        if probe_unavailable {
+                            eprintln!("[provider-session] {}", reject.reason);
+                        } else {
+                            provider_session_debug(format!(
+                                "engine watchdog active; refusing new sessions with {}: {}",
+                                reject.code, reject.reason
+                            ));
+                        }
                     }
                     engine_watchdog_reject = Some(reject);
                 }
@@ -83613,6 +83822,7 @@ async fn serve_provider_sessions(
                                 ctx.args,
                                 "Provider engine watchdog reloaded the local engine after sustained memory pressure.",
                             );
+                            continue;
                         }
                         Err(err) => {
                             let failure = format!(
@@ -112906,7 +113116,7 @@ status: linked
         let mut memory = CalibrationMemoryContext {
             f13_budget_bytes: 4_000_000,
             source: "test-device-memory".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
@@ -131008,103 +131218,241 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert!(mac_reject.reason.contains("memory-pressure floor"));
     }
 
-    #[test]
-    fn provider_engine_watchdog_rejects_rss_over_budget() {
-        let reject = provider_engine_watchdog_rejection(
-            None,
-            &ProviderEngineRssObservation {
+    fn test_engine_watchdog(
+        pool: &str,
+        unified: bool,
+        restart_after: Option<Duration>,
+    ) -> ProviderEngineWatchdog {
+        let budget = ProviderMemoryBudget {
+            pool: pool.to_owned(),
+            unified,
+            budget_bytes: 8 * GIB_BYTES,
+            ..ProviderMemoryBudget::not_applicable()
+        };
+        ProviderEngineWatchdog::new(
+            &budget,
+            &test_hardware(FixtureProfile::LinuxNvidia),
+            restart_after,
+            Duration::from_secs(30),
+        )
+    }
+
+    #[tokio::test]
+    async fn provider_engine_watchdog_uses_vram_for_dedicated_nvidia_and_preserves_host_floor() {
+        for pool in ["nvidia_dedicated_memory", "dedicated_gpu_memory"] {
+            let mut watchdog = test_engine_watchdog(pool, false, None);
+            assert_eq!(watchdog.probe, Some(ProviderMemoryProbe::NvidiaProcesses));
+            let now = Instant::now();
+            let pids = vec![11, 22];
+            let bytes =
+                parse_nvidia_compute_process_memory_bytes("11, 3072\n22, 4096\n33, 32768\n", &pids)
+                    .unwrap();
+            let vram = ProviderEngineMemoryObservation::Measured { pids, bytes };
+            watchdog.gpu_sample = Some((now, vram.clone()));
+            let healthy_sample = watchdog
+                .observe(
+                    |_| panic!("GPU reading must be cached"),
+                    now + Duration::from_secs(1),
+                )
+                .await;
+            assert_eq!(healthy_sample, vram);
+            assert_eq!(
+                watchdog.check(None, &healthy_sample, 0, now),
+                ProviderEngineWatchdogAction::Healthy
+            );
+
+            let host_floor = provider_runtime_floor_rejection_from_observations(
+                &[],
+                ProviderRuntimeMemoryObservation::AvailableBytes {
+                    pool: "system_memory".to_owned(),
+                    available_bytes: Some(GIB_BYTES),
+                    reserve_bytes: 2 * GIB_BYTES,
+                },
+            );
+            let ProviderEngineWatchdogAction::RefuseNew(reject) =
+                watchdog.check(host_floor, &vram, 0, now)
+            else {
+                panic!("low host headroom must reject even with VRAM under budget");
+            };
+            assert!(reject.reason.contains("system_memory"));
+
+            let over_budget = ProviderEngineMemoryObservation::Measured {
                 pids: vec![11, 22],
-                total_rss_bytes: Some(9 * GIB_BYTES),
-                limit_bytes: 8 * GIB_BYTES,
-            },
-        )
-        .expect("rss above budget must reject");
+                bytes: 9 * GIB_BYTES,
+            };
+            let ProviderEngineWatchdogAction::RefuseNew(reject) =
+                watchdog.check(None, &over_budget, 0, now)
+            else {
+                panic!("VRAM over budget must reject");
+            };
+            assert_eq!(reject.code, "CAPACITY");
+            assert!(reject.reason.contains("NVIDIA process VRAM"));
+            assert!(reject.reason.contains("11,22"));
+            assert_eq!(
+                watchdog.check(None, &vram, 0, now),
+                ProviderEngineWatchdogAction::Healthy
+            );
+            watchdog.reset_after_restart();
+            assert!(watchdog.gpu_sample.is_none());
+        }
+    }
 
-        assert_eq!(reject.code, "CAPACITY");
-        assert!(reject.reason.contains("engine watchdog is active"));
-        assert!(reject.reason.contains("11,22"));
+    #[test]
+    fn provider_engine_watchdog_rejects_rss_over_budget_for_host_pools() {
+        for (pool, unified) in [
+            ("system_memory", false),
+            ("unified_memory", true),
+            ("nvidia_unified_memory", true),
+        ] {
+            let mut watchdog = test_engine_watchdog(pool, unified, None);
+            assert_eq!(watchdog.probe, Some(ProviderMemoryProbe::ProcessRss));
+            let now = Instant::now();
+            let over_budget = ProviderEngineMemoryObservation::Measured {
+                pids: vec![11, 22],
+                bytes: 9 * GIB_BYTES,
+            };
+            let ProviderEngineWatchdogAction::RefuseNew(reject) =
+                watchdog.check(None, &over_budget, 0, now)
+            else {
+                panic!("RSS over budget must reject for {pool}");
+            };
+            assert_eq!(reject.code, "CAPACITY");
+            assert!(reject.reason.contains("engine/process RSS"));
+            assert_eq!(
+                watchdog.check(None, &ProviderEngineMemoryObservation::NotChecked, 0, now),
+                ProviderEngineWatchdogAction::Healthy
+            );
+        }
+    }
 
-        assert!(provider_engine_watchdog_rejection(
-            None,
-            &ProviderEngineRssObservation {
-                pids: vec![11],
-                total_rss_bytes: Some(7 * GIB_BYTES),
-                limit_bytes: 8 * GIB_BYTES,
-            },
-        )
-        .is_none());
+    #[tokio::test]
+    async fn provider_engine_watchdog_caches_missing_vram_and_refuses_without_restarting() {
+        let mut watchdog = test_engine_watchdog(
+            "nvidia_dedicated_memory",
+            false,
+            Some(Duration::from_secs(1)),
+        );
+        let now = Instant::now();
+        let unavailable =
+            ProviderEngineMemoryObservation::Unavailable("nvidia-smi timed out".to_owned());
+        watchdog.gpu_sample = Some((now, unavailable.clone()));
+        let cached = watchdog
+            .observe(
+                |_| panic!("probe failures must be cached"),
+                now + Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(cached, unavailable);
+        for elapsed in [0, 3_600] {
+            let ProviderEngineWatchdogAction::RefuseNew(reject) =
+                watchdog.check(None, &unavailable, 0, now + Duration::from_secs(elapsed))
+            else {
+                panic!("missing VRAM readings must refuse without restarting");
+            };
+            assert_eq!(reject.code, "CAPACITY");
+            assert!(reject.reason.contains("cannot verify NVIDIA process VRAM"));
+            assert!(reject.reason.contains("nvidia-smi timed out"));
+        }
+        assert!(watchdog.pressure_started_at.is_none());
+    }
+
+    #[test]
+    fn provider_engine_watchdog_requires_a_later_vram_sample_before_restart() {
+        let mut watchdog = test_engine_watchdog(
+            "nvidia_dedicated_memory",
+            false,
+            Some(Duration::from_secs(2)),
+        );
+        let now = Instant::now();
+        let over_budget = ProviderEngineMemoryObservation::Measured {
+            pids: vec![11],
+            bytes: 9 * GIB_BYTES,
+        };
+        watchdog.gpu_sample = Some((now, over_budget.clone()));
+        for elapsed in [Duration::ZERO, Duration::from_secs(2)] {
+            assert!(matches!(
+                watchdog.check(None, &over_budget, 0, now + elapsed),
+                ProviderEngineWatchdogAction::RefuseNew(_)
+            ));
+        }
+        let refreshed_at = now + PROVIDER_ENGINE_GPU_PROBE_INTERVAL;
+        watchdog.gpu_sample = Some((refreshed_at, over_budget.clone()));
+        assert!(matches!(
+            watchdog.check(None, &over_budget, 0, refreshed_at),
+            ProviderEngineWatchdogAction::RestartNow(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn provider_engine_watchdog_bounds_a_stalled_probe() {
+        let output = provider_engine_probe_output(Command::new("printf").arg("42, 128\n"))
+            .await
+            .unwrap();
+        assert_eq!(output, b"42, 128\n");
+
+        let error = provider_engine_probe_output(Command::new("sleep").arg("30"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"));
     }
 
     #[test]
     fn provider_engine_watchdog_default_never_reloads_on_pressure() {
-        let mut watchdog = ProviderEngineWatchdog {
-            limit_bytes: 8 * GIB_BYTES,
-            pressure_started_at: None,
-            restart_after: None,
-            restart_cooldown: Duration::from_secs(30),
-            cooldown_until: None,
-        };
-        let rss = ProviderEngineRssObservation {
+        let mut watchdog = test_engine_watchdog("system_memory", false, None);
+        let rss = ProviderEngineMemoryObservation::Measured {
             pids: vec![std::process::id()],
-            total_rss_bytes: Some(9 * GIB_BYTES),
-            limit_bytes: 8 * GIB_BYTES,
+            bytes: 9 * GIB_BYTES,
         };
         let now = Instant::now();
 
         assert!(matches!(
-            watchdog.check(None, rss.clone(), 1, now),
+            watchdog.check(None, &rss, 1, now),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
         assert!(matches!(
-            watchdog.check(None, rss, 0, now + Duration::from_secs(3_600)),
+            watchdog.check(None, &rss, 0, now + Duration::from_secs(3_600)),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
     }
 
     #[test]
     fn provider_engine_watchdog_explicit_restart_waits_for_elapsed_pressure_and_drain() {
-        let mut watchdog = ProviderEngineWatchdog {
-            limit_bytes: 8 * GIB_BYTES,
-            pressure_started_at: None,
-            restart_after: Some(Duration::from_secs(3)),
-            restart_cooldown: Duration::from_secs(30),
-            cooldown_until: None,
-        };
-        let rss = ProviderEngineRssObservation {
+        let mut watchdog =
+            test_engine_watchdog("system_memory", false, Some(Duration::from_secs(3)));
+        let rss = ProviderEngineMemoryObservation::Measured {
             pids: vec![std::process::id()],
-            total_rss_bytes: Some(9 * GIB_BYTES),
-            limit_bytes: 8 * GIB_BYTES,
+            bytes: 9 * GIB_BYTES,
         };
         let now = Instant::now();
 
         assert!(matches!(
-            watchdog.check(None, rss.clone(), 0, now),
+            watchdog.check(None, &rss, 0, now),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
         assert!(matches!(
-            watchdog.check(None, rss.clone(), 0, now + Duration::from_secs(2)),
+            watchdog.check(None, &rss, 0, now + Duration::from_secs(2)),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
         assert!(matches!(
-            watchdog.check(None, rss.clone(), 1, now + Duration::from_secs(3)),
+            watchdog.check(None, &rss, 1, now + Duration::from_secs(3)),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
         assert!(matches!(
-            watchdog.check(None, rss.clone(), 0, now + Duration::from_secs(3)),
+            watchdog.check(None, &rss, 0, now + Duration::from_secs(3)),
             ProviderEngineWatchdogAction::RestartNow(_)
         ));
         assert!(matches!(
-            watchdog.check(None, rss, 0, now + Duration::from_secs(4)),
+            watchdog.check(None, &rss, 0, now + Duration::from_secs(4)),
             ProviderEngineWatchdogAction::RefuseNew(_)
         ));
         watchdog.reset_after_restart();
         assert!(matches!(
             watchdog.check(
                 None,
-                ProviderEngineRssObservation {
+                &ProviderEngineMemoryObservation::Measured {
                     pids: vec![std::process::id()],
-                    total_rss_bytes: Some(GIB_BYTES),
-                    limit_bytes: 8 * GIB_BYTES,
+                    bytes: GIB_BYTES,
                 },
                 0,
                 now + Duration::from_secs(5),
@@ -134535,7 +134883,7 @@ State initialization...
         let calibration_memory = CalibrationMemoryContext {
             f13_budget_bytes: 200,
             source: "test resume memory".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
@@ -135819,7 +136167,7 @@ State initialization...
         let context = CalibrationMemoryContext {
             f13_budget_bytes: u64::MAX,
             source: "test-process-rss".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
@@ -135837,7 +136185,7 @@ State initialization...
         let context = CalibrationMemoryContext {
             f13_budget_bytes: u64::MAX,
             source: "test-process-rss".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
@@ -135862,7 +136210,7 @@ State initialization...
     #[test]
     fn nvidia_calibration_memory_is_scoped_to_the_worker_process_tree() {
         let bytes = parse_nvidia_compute_process_memory_bytes(
-            "101, 128\n202, 4096 MiB\n303, 64\n202, 256\n",
+            "101, 64\n202, 4096 MiB\n303, 64\n101, 64 MiB\n202, [N/A]\n",
             &[101, 303],
         )
         .unwrap();
@@ -135870,6 +136218,7 @@ State initialization...
         let error = parse_nvidia_compute_process_memory_bytes("202, 4096\n", &[101])
             .expect_err("unrelated GPU use must not satisfy the probe");
         assert!(error.to_string().contains("no CUDA memory"));
+        assert!(parse_nvidia_compute_process_memory_bytes("101, [N/A]\n", &[101]).is_err());
     }
 
     #[test]
@@ -135949,7 +136298,7 @@ State initialization...
         let memory = CalibrationMemoryContext {
             f13_budget_bytes: u64::MAX,
             source: "test-process-rss".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
@@ -136022,7 +136371,7 @@ State initialization...
         let memory = CalibrationMemoryContext {
             f13_budget_bytes: u64::MAX,
             source: "test-process-rss".to_owned(),
-            probe: CalibrationMemoryProbe::ProcessRss,
+            probe: ProviderMemoryProbe::ProcessRss,
             chatterbox_device: None,
             vllm_replica_limit_bytes: None,
         };
