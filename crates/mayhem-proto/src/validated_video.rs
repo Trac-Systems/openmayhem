@@ -7,8 +7,10 @@ use serde_json::Value;
 
 pub const QWEN4_NATIVE_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
 
+pub const DEEPSEEK_V41_NATIVE_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+
 pub fn uses_inline_mp4_frame_count(model: &str) -> bool {
-    model == QWEN4_NATIVE_MODEL_ID || model == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    model == QWEN4_NATIVE_MODEL_ID || model == DEEPSEEK_V41_NATIVE_MODEL_ID
 }
 
 type Mp4Result<T> = Result<T, &'static str>;

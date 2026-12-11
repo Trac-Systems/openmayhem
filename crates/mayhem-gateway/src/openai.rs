@@ -150,6 +150,7 @@ mod failure_recovery;
 mod verification_diagnostics;
 mod incremental_output;
 mod key_budget;
+mod native_billing;
 pub mod proxy_buyer;
 pub mod proxy_control;
 mod proxy_directory;
@@ -4805,6 +4806,8 @@ pub struct GatewaySessionInvocation {
     pub failover: GatewayFailoverInvocation,
     pub access_token: Option<GatewayTokenAttribution>,
     pub expected_execution_mode: Option<ExecutionModeBinding>,
+    /// Exact pre-admission prompt count for this native-token billing attempt.
+    native_budget: Option<Arc<native_billing::Budget>>,
     selected_route_key: Option<ProviderKey>,
     admission_ticket: Option<admission_queue::Handle>,
     execution_mode_canary: Option<GatewayCanaryModelConfig>,
@@ -10878,6 +10881,24 @@ async fn build_tokenize_response(
         )
         .with_public_error("token_count_unavailable", "provider_admission", true)
     })?;
+    let result = tokenize_on_route(state, &model, &request, route, return_tokens).await?;
+    Ok(json!({
+        "object": "tokenization",
+        "model": model.id,
+        "count": result.count,
+        "tokens": result.tokens,
+        "max_model_len": state.served_ctx_for_route(&model, Some(route)),
+        "provider": result.provider,
+    }))
+}
+
+async fn tokenize_on_route(
+    state: &GatewayState,
+    model: &GatewayModel,
+    request: &ChatCompletionRequest,
+    route: &GatewayRouteCandidate,
+    return_tokens: bool,
+) -> Result<GatewayTokenizeResult, ApiError> {
     let transport_peer = state.transport_peer_for_route(Some(route)).ok_or_else(|| {
         ApiError::service_unavailable(
             "the selected tokenizer provider has no live transport",
@@ -10885,12 +10906,12 @@ async fn build_tokenize_response(
         )
         .with_public_error("token_count_unavailable", "provider_admission", true)
     })?;
-    let transport_body = direct_session_request_body(&request);
+    let transport_body = direct_session_request_body(request);
     let sealed_request = seal_direct_session_request_body(
-        &model,
-        direct_chat_endpoint_family(&request),
+        model,
+        direct_chat_endpoint_family(request),
         transport_body.clone(),
-        direct_chat_contract_request(&request, &transport_body),
+        direct_chat_contract_request(request, &transport_body),
     )
     .map_err(|error| ApiError::bad_request(error.message, Some("request")))?;
     let mut entropy = [0_u8; 32];
@@ -10906,11 +10927,11 @@ async fn build_tokenize_response(
         enclave_id: route.enclave_id.clone(),
         room_id: route.room_id.clone(),
         model: model.id.clone(),
-        served_ctx: state.served_ctx_for_route(&model, Some(route)),
+        served_ctx: state.served_ctx_for_route(model, Some(route)),
         request: sealed_request,
         return_tokens,
     };
-    let result = state
+    state
         .session_backend
         .run_tokenize(&invocation)
         .await
@@ -10936,15 +10957,7 @@ async fn build_tokenize_response(
                     true,
                 )
             }
-        })?;
-    Ok(json!({
-        "object": "tokenization",
-        "model": model.id,
-        "count": result.count,
-        "tokens": result.tokens,
-        "max_model_len": state.served_ctx_for_route(&model, Some(route)),
-        "provider": result.provider,
-    }))
+        })
 }
 
 fn chat_endpoint_family(
@@ -20595,6 +20608,18 @@ fn ensure_session_token_ids_within_limit(
     request: &ChatCompletionRequest,
     invocation: &GatewaySessionInvocation,
 ) -> Result<(), GatewaySessionError> {
+    if let Some(budget) = &invocation.native_budget {
+        // The compatible adapter emits a fragment ID per text or reasoning
+        // chunk. Several fragments can represent one sampled native token.
+        // Bound transport storage independently; the signed counter enforces
+        // the actual generation limit, including tokens absent from the text.
+        let fragment_limit = budget.output_limit.min(u64::from(invocation.served_ctx))
+            .saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN);
+        if token_ids.len() as u64 > fragment_limit {
+            return Err(GatewaySessionError::new("native stream fragment count exceeds its bounded transport budget"));
+        }
+        return Ok(());
+    }
     let prompt_tokens = rough_tokens(&chat_prompt_text(request));
     let available_tokens = u64::from(invocation.served_ctx).saturating_sub(prompt_tokens);
     let max_tokens = request
@@ -20838,6 +20863,7 @@ async fn collect_direct_session_output(
     let mut tool_calls = Vec::new();
     let mut finish_reason = None;
     let mut claimed_usage = None;
+    let mut native_delta_usage = None;
     let mut claimed_usage_attribution = None;
     let mut final_provider_receipt = None;
     let mut latest_checkpoint_receipt = None;
@@ -21028,7 +21054,11 @@ async fn collect_direct_session_output(
                 collect_artifact_from_session_delta(&frame, &mut artifact_builders)?;
                 if let Some(fin) = frame.get("fin").and_then(Value::as_str) {
                     finish_reason = Some(fin.to_owned());
-                    claimed_usage = usage_from_session_delta(&frame);
+                    if invocation.native_budget.is_some() {
+                        native_delta_usage = receipt_usage_from_session_delta(&frame);
+                    } else {
+                        claimed_usage = usage_from_session_delta(&frame);
+                    }
                     claimed_usage_attribution = usage_attribution_from_session_delta(&frame)?;
                     provider_quality =
                         provider_quality.or_else(|| quality_from_session_delta(&frame));
@@ -21183,7 +21213,8 @@ async fn collect_direct_session_output(
         &final_receipt.body.usage,
         &final_receipt.body.usage_attribution,
     )?;
-    validate_reasoning_evidence_attribution(
+    native_billing::reasoning_attribution(
+        invocation.native_budget.is_some(),
         &reasoning_evidence,
         &final_receipt.body.usage_attribution,
     )?;
@@ -21227,6 +21258,12 @@ async fn collect_direct_session_output(
         vision_tokens,
         audio_tokens,
     )?;
+    if let Some(budget) = &invocation.native_budget {
+        native_billing::verify_final_delta(
+            budget, native_delta_usage.as_ref(), &final_receipt.body.usage,
+            &invocation.spend_voucher.body,
+        )?;
+    }
     if let Some(claimed) = claimed_usage {
         if claimed != usage {
             return Err(GatewaySessionError::new(format!(
@@ -21295,6 +21332,10 @@ fn reconcile_final_chat_prompt_usage(
     vision_tokens: u64,
     audio_tokens: u64,
 ) -> Result<(), GatewaySessionError> {
+    if model.id == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+        *usage = native_billing::verified_attempt(invocation, provider_usage)?;
+        return Ok(());
+    }
     if is_decision_chat_request(request) {
         validate_decision_input_usage(request, provider_usage)?;
         usage.prompt_tokens = provider_usage.input_tokens();
@@ -22348,7 +22389,11 @@ async fn maybe_ack_direct_session_checkpoint_receipt(
     now_millis: u64,
     model: &GatewayModel,
 ) -> Result<Option<Value>, GatewaySessionError> {
-    let observed = observed_chat_usage(request, content, reasoning_evidence, &tool_calls);
+    let observed = if invocation.native_budget.is_some() {
+        native_billing::verified_attempt(invocation, &receipt.body.usage)?
+    } else {
+        observed_chat_usage(request, content, reasoning_evidence, &tool_calls)
+    };
     let claimed_prompt_tokens = receipt.body.usage.prompt_tokens();
     let claimed_output_tokens = receipt.body.usage.output_tokens();
     let prior_output_tokens = invocation
@@ -22383,9 +22428,9 @@ async fn maybe_ack_direct_session_checkpoint_receipt(
             "provider partial receipt trails gateway-observed output",
         ));
     }
-    validate_reasoning_evidence_attribution(reasoning_evidence, &receipt.body.usage_attribution)?;
+    native_billing::reasoning_attribution(invocation.native_budget.is_some(), reasoning_evidence, &receipt.body.usage_attribution)?;
 
-    let partial = direct_session_checkpoint_partial(
+    let mut partial = direct_session_checkpoint_partial(
         request,
         content,
         reasoning_evidence,
@@ -22395,6 +22440,7 @@ async fn maybe_ack_direct_session_checkpoint_receipt(
         watchdog,
         now_millis,
     );
+    partial.output.usage = observed;
     let receipt_ack =
         direct_session_partial_receipt_ack(request, invocation, &partial, provider, model)?;
     record_direct_session_receipt(invocation, receipt, &receipt_ack)?;
@@ -23378,7 +23424,15 @@ async fn record_cancelled_direct_session_receipt(
             "receipt co-signing refused; cancelled session paused",
         ));
     }
-    let expected_usage = cancellation_settlement_usage(
+    let expected_usage = if invocation.native_budget.is_some() {
+        let reported = &provider_receipt.body.usage;
+        native_billing::verified_attempt(invocation, reported)?;
+        if !reported.is_monotonic_from(&expected_usage) {
+            return Err(GatewaySessionError::new("native cancellation regressed below its checkpoint"));
+        }
+        reported.clone()
+    } else {
+        cancellation_settlement_usage(
         &invocation.spend_voucher.body.locked_rate_map,
         invocation.spend_voucher.body.locked_per_req_au,
         invocation.spend_voucher.body.locked_min_session_au,
@@ -23388,7 +23442,8 @@ async fn record_cancelled_direct_session_receipt(
         GatewaySessionError::new(
             "admin-locked price schedule has no nonzero fixed fee or billable cancellation quantum",
         )
-    })?;
+    })?
+    };
     let au_owed_cum = calculate_locked_au_owed(invocation, &expected_usage);
     if locked_increment_exceeds_voucher(invocation, au_owed_cum) {
         return Err(GatewaySessionError::new(
@@ -23510,6 +23565,13 @@ async fn cancel_and_settle_direct_session(
                         .and_then(Value::as_str)
                         .unwrap_or("provider error")
                 )));
+            }
+            Some("s.close") if invocation.native_budget.is_some()
+                && expected_seq == 1
+                && expected_usage.units().is_empty()
+                && frame.get("reason").and_then(Value::as_str) == Some("client_disconnect_unmetered") => {
+                let _ = bridge.session_close(direct_peer, &invocation.session_id).await;
+                return Ok(());
             }
             Some("s.close") => {
                 return Err(GatewaySessionError::new(format!(
@@ -23916,6 +23978,9 @@ fn expected_chat_usage_for_invocation(
     locked_rate_map: &[RateMapEntry],
     invocation: &GatewaySessionInvocation,
 ) -> Result<ReceiptUsage, GatewaySessionError> {
+    if model.id == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+        return native_billing::verified_usage(invocation, provider_usage, observed_completion_tokens);
+    }
     let protocol_prompt_tokens =
         tools_only_prompt_token_units(model, request, invocation.served_ctx)?;
     let prior_usage = &invocation.spend_voucher.body.billing_prior_usage;
@@ -23970,7 +24035,9 @@ fn validate_provider_receipt(
     let body = provider_receipt.body.clone();
     validate_usage_attribution(&body.usage, &body.usage_attribution)?;
     if let Some(tokens) = body.usage_attribution.get("context_input_tokens") {
-        if *tokens == 0 || *tokens > u64::from(invocation.served_ctx) {
+        if *tokens == 0 || *tokens > u64::from(invocation.served_ctx)
+            || invocation.native_budget.as_ref().is_some_and(|budget| budget.prompt != *tokens)
+        {
             return Err(GatewaySessionError::new(
                 "provider context input tokens exceed served context",
             ));
@@ -24103,7 +24170,11 @@ fn validate_provider_receipt(
             return Err(GatewaySessionError::new(message));
         }
     }
-    verify_provider_receipt_signature(provider_receipt)
+    verify_provider_receipt_signature(provider_receipt)?;
+    if let Some(budget) = &invocation.native_budget {
+        budget.observe_signed(body.seq, &body.usage)?;
+    }
+    Ok(())
 }
 
 fn receipt_ack_for_body(
@@ -27788,12 +27859,12 @@ async fn prepare_live_direct_chat_session(
         };
         let admission_attempt_budget = recovery.admission_attempt_budget(pending_routes.len());
         recovery.begin_attempt(route.as_ref());
-        let mut invocation = state.prepare_chat_invocation_for_route(
+        let mut invocation = state.prepare_metered_chat_invocation(
             &model,
             &request,
             route.as_ref(),
             &attempt_options,
-        )?;
+        ).await?;
         invocation.failover = invocation
             .failover
             .with_admission_attempt_budget(admission_attempt_budget);
@@ -28649,6 +28720,7 @@ async fn run_live_direct_chat_sse_inner(
     let mut tool_calls = Vec::new();
     let mut finish_reason = None;
     let mut claimed_usage = None;
+    let mut native_delta_usage = None;
     let mut claimed_usage_attribution = None;
     let mut final_provider_receipt = None;
     let mut latest_checkpoint_receipt = None;
@@ -29023,7 +29095,11 @@ async fn run_live_direct_chat_sse_inner(
                         ));
                     }
                     finish_reason = Some(fin.to_owned());
-                    claimed_usage = usage_from_session_delta(&frame);
+                    if session.invocation.native_budget.is_some() {
+                        native_delta_usage = receipt_usage_from_session_delta(&frame);
+                    } else {
+                        claimed_usage = usage_from_session_delta(&frame);
+                    }
                     claimed_usage_attribution = usage_attribution_from_session_delta(&frame)?;
                 }
                 if finish_reason.is_none() {
@@ -29186,7 +29262,8 @@ async fn run_live_direct_chat_sse_inner(
         &final_receipt.body.usage,
         &final_receipt.body.usage_attribution,
     )?;
-    validate_reasoning_evidence_attribution(
+    native_billing::reasoning_attribution(
+        session.invocation.native_budget.is_some(),
         &reasoning_evidence,
         &final_receipt.body.usage_attribution,
     )?;
@@ -29230,6 +29307,12 @@ async fn run_live_direct_chat_sse_inner(
         vision_tokens,
         audio_tokens,
     )?;
+    if let Some(budget) = &session.invocation.native_budget {
+        native_billing::verify_final_delta(
+            budget, native_delta_usage.as_ref(), &final_receipt.body.usage,
+            &session.invocation.spend_voucher.body,
+        )?;
+    }
     if let Some(claimed) = claimed_usage {
         if claimed != usage {
             return Err(GatewaySessionError::new(format!(
@@ -29733,12 +29816,12 @@ async fn run_chat_with_route_retry(
             };
         let admission_attempt_budget = recovery.admission_attempt_budget(pending_routes.len());
         recovery.begin_attempt(route);
-        let mut invocation = state.prepare_chat_invocation_for_route(
+        let mut invocation = state.prepare_metered_chat_invocation(
             model,
             &attempt_request,
             route,
             &attempt_options,
-        )?;
+        ).await?;
         invocation.failover = invocation
             .failover
             .with_admission_attempt_budget(admission_attempt_budget);
@@ -35488,12 +35571,12 @@ impl GatewayState {
         if normalize_canary_chat_request(contract, &mut request).is_err() {
             return Ok(None);
         }
-        let invocation = match self.prepare_chat_invocation_for_route(
+        let invocation = match self.prepare_metered_chat_invocation(
             model,
             &request,
             Some(&route),
             &canary_request_options(served_invocation),
-        ) {
+        ).await {
             Ok(invocation) => invocation,
             Err(_) => return Ok(None),
         };
@@ -35764,12 +35847,12 @@ impl GatewayState {
 
         for prompt in &prompts {
             let request = canary_chat_request(model, prompt, self.canary_policy.seed, None)?;
-            let invocation = self.prepare_chat_invocation_for_route(
+            let invocation = self.prepare_metered_chat_invocation(
                 model,
                 &request,
                 route.as_ref(),
                 &canary_request_options(served_invocation),
-            )?;
+            ).await?;
             let result = self
                 .session_backend
                 .run_chat(model, &request, &invocation)
@@ -36048,12 +36131,12 @@ impl GatewayState {
                         self.canary_policy.seed,
                         Some((&descriptor.name, level_name)),
                     )?;
-                    let invocation = self.prepare_chat_invocation_for_route(
+                    let invocation = self.prepare_metered_chat_invocation(
                         model,
                         &request,
                         Some(route),
                         &canary_request_options(served_invocation),
-                    )?;
+                    ).await?;
                     let result = self
                         .session_backend
                         .run_chat(model, &request, &invocation)
@@ -37077,12 +37160,12 @@ impl GatewayState {
             }
             let request = canary_decision_request(model, prompt)?;
             let chat_request = decision_chat_request(&request)?;
-            let invocation = self.prepare_chat_invocation_for_route(
+            let invocation = self.prepare_metered_chat_invocation(
                 model,
                 &chat_request,
                 route.as_ref(),
                 &canary_request_options(served_invocation),
-            )?;
+            ).await?;
             let result = self
                 .session_backend
                 .run_chat(model, &chat_request, &invocation)
@@ -37376,12 +37459,42 @@ impl GatewayState {
         Ok((Some(binding), Some(mode.canary.clone())))
     }
 
+    async fn prepare_metered_chat_invocation(
+        &self,
+        model: &GatewayModel,
+        request: &ChatCompletionRequest,
+        route: Option<&GatewayRouteCandidate>,
+        options: &GatewayRequestOptions,
+    ) -> Result<GatewaySessionInvocation, ApiError> {
+        if model.id != mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+            return self.prepare_chat_invocation_for_route(model, request, route, options);
+        }
+        let route = route.ok_or_else(|| ApiError::service_unavailable("Native token billing requires a selected provider", Some("model")))?;
+        let result = tokenize_on_route(self, model, request, route, false).await?;
+        let limit = self.served_ctx_for_route(model, Some(route));
+        if result.provider != route.provider || result.count == 0 || result.count >= u64::from(limit) {
+            return Err(ApiError::bad_request("Provider token count is outside the selected session context", Some("messages")));
+        }
+        self.prepare_counted_chat_invocation(model, request, Some(route), options, Some(result.count))
+    }
+
     fn prepare_chat_invocation_for_route(
         &self,
         model: &GatewayModel,
         request: &ChatCompletionRequest,
         route: Option<&GatewayRouteCandidate>,
         options: &GatewayRequestOptions,
+    ) -> Result<GatewaySessionInvocation, ApiError> {
+        self.prepare_counted_chat_invocation(model, request, route, options, None)
+    }
+
+    fn prepare_counted_chat_invocation(
+        &self,
+        model: &GatewayModel,
+        request: &ChatCompletionRequest,
+        route: Option<&GatewayRouteCandidate>,
+        options: &GatewayRequestOptions,
+        native_prompt_tokens: Option<u64>,
     ) -> Result<GatewaySessionInvocation, ApiError> {
         let prompt_text = chat_prompt_text(request);
         let failover =
@@ -37401,8 +37514,11 @@ impl GatewayState {
             .map(|candidate| self.session_attestation_for_route(model, candidate))
             .transpose()?;
         let served_ctx = self.served_ctx_for_route(model, route);
-        let protocol_prompt_tokens = tools_only_prompt_token_units(model, request, served_ctx)
-            .map_err(|err| ApiError::bad_request(err.message, Some("tools")))?;
+        let protocol_prompt_tokens = match native_prompt_tokens {
+            Some(count) => Some(count),
+            None => tools_only_prompt_token_units(model, request, served_ctx)
+                .map_err(|err| ApiError::bad_request(err.message, Some("tools")))?,
+        };
         let max_spend_au =
             estimate_max_spend_au(price, request, served_ctx, &billing, protocol_prompt_tokens);
         ensure_max_price_allows(price_rate_gate_basis_au(price), options.max_price_au)?;
@@ -37477,6 +37593,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: native_prompt_tokens.map(|count| Arc::new(native_billing::Budget::new(count, u64::from(chat_requested_output_tokens(request))))),
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -37617,6 +37734,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: None,
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -37729,6 +37847,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: None,
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -37841,6 +37960,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: None,
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -37953,6 +38073,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: None,
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -38069,6 +38190,7 @@ impl GatewayState {
             failover,
             access_token: options.access_token.clone(),
             expected_execution_mode,
+            native_budget: None,
             selected_route_key: route.map(route_key),
             admission_ticket: options.queued_admission.as_ref().map(|queued| queued.ticket.handle()),
             execution_mode_canary,
@@ -40543,6 +40665,10 @@ fn chat_usage_value(usage: &Usage, receipt: Option<&StoredReceipt>) -> Value {
         });
     }
     let mut prompt_details = Map::new();
+    let cached = receipt.receipt.body.usage.cached_input_tokens();
+    if cached > 0 {
+        prompt_details.insert("cached_tokens".to_owned(), json!(cached));
+    }
     if let Some(vision_tokens) = attribution.get("vision_input_tokens") {
         prompt_details.insert("vision_tokens".to_owned(), json!(vision_tokens));
     }
@@ -42341,9 +42467,11 @@ fn estimate_max_spend_au(
         .max(request.max_completion_tokens)
         .unwrap_or(1024)
         .max(1);
-    let max_visible_output_units = u64::from(max_output_tokens)
-        .min(served_ctx)
-        .saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN);
+    let max_visible_output_units = if request.model == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+        u64::from(max_output_tokens).min(served_ctx.saturating_sub(max_input_tokens))
+    } else {
+        u64::from(max_output_tokens).min(served_ctx).saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN)
+    };
     let usage = if billing.prior_au_owed_cum == 0 {
         ReceiptUsage::text(max_input_tokens, max_visible_output_units)
     } else {
@@ -48064,6 +48192,7 @@ mod tests {
             failover: GatewayFailoverInvocation::default(),
             access_token: None,
             expected_execution_mode: None,
+            native_budget: None,
             selected_route_key: None,
             admission_ticket: None,
             execution_mode_canary: None,
