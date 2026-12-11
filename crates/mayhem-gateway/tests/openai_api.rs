@@ -1264,14 +1264,18 @@ impl GatewaySessionBackend for CanarySubstitutionBackend {
         invocation: &'a GatewaySessionInvocation,
     ) -> GatewaySessionFuture<'a> {
         Box::pin(async move {
-            let prompt = request
-                .messages
-                .iter()
-                .map(|message| message.content.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            self.calls.lock().expect("calls lock").push(prompt.clone());
-            let is_canary = prompt.contains("fixed canary");
+            self.calls.lock().expect("calls lock").push(
+                request
+                    .endpoint_family
+                    .clone()
+                    .expect("normalized chat family"),
+            );
+            let is_canary = request.messages.iter().any(|message| {
+                message
+                    .content
+                    .as_str()
+                    .is_some_and(|text| text.contains("fixed canary"))
+            });
             let token_ids = if is_canary {
                 vec![9, 9, 9]
             } else {
@@ -5539,6 +5543,88 @@ async fn automatic_canary_probe_accepts_exact_catalog_token_prefix() {
         probes[0].reputation_event_kind,
         ReputationEventKind::ProbeOk
     );
+}
+
+#[tokio::test]
+async fn automatic_canary_probe_selects_video_contract_without_fallback() {
+    let openai = mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS;
+    let hf = mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT;
+    for supports_video_chat in [true, false] {
+        let mut model = routed_test_model();
+        model.mayhem.caps.video = true;
+        model.mayhem.adapter.modality_set.push("video".to_owned());
+        model.mayhem.route_candidates[0]
+            .served_modalities
+            .push("video".to_owned());
+        if supports_video_chat {
+            model
+                .mayhem
+                .adapter
+                .endpoint_families
+                .push(mayhem_proto::endpoint_family_contract_template(hf).unwrap());
+        }
+        let mut registry = test_canary_registry(&[9, 9, 9]);
+        let config = registry.models.get_mut(&model.id).unwrap();
+        let mut video = config.prompts[0].clone();
+        video.id = "fixed-video-probe".to_owned();
+        video.messages.push(
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": [{"type": "video", "video": {
+                    "data": "AAAA", "content_type": "video/mp4", "num_frames": 4, "fps": 2.0
+                }}]
+            }))
+            .unwrap(),
+        );
+        config.prompts.insert(0, video);
+        config
+            .token_prefixes_by_artifact_root
+            .get_mut(&"aa".repeat(32))
+            .unwrap()
+            .insert("fixed-video-probe".to_owned(), vec![9, 9, 9]);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let state = test_gateway_state_from_models(vec![model])
+            .with_canary_registry(registry)
+            .with_canary_probe_policy(GatewayCanaryProbePolicy::every_session_for_tests())
+            .with_session_backend(Arc::new(CanarySubstitutionBackend {
+                calls: calls.clone(),
+            }));
+        let (status, _) = json_request(
+            openai_router(state.clone()),
+            Method::POST,
+            "/v1/chat/completions",
+            json!({
+                "model": "mayhem/routed-test",
+                "messages": [{"role": "user", "content": "Use a direct session."}]
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let probes = state.probes();
+        assert_eq!(probes.len(), 1);
+        let calls = calls.lock().unwrap();
+        if supports_video_chat {
+            assert_eq!(calls.as_slice(), [openai, hf, openai]);
+            assert!(
+                probes[0].pass,
+                "{:?}",
+                probes[0].evidence["evidence"]["evaluation"]
+            );
+            let evidence = &probes[0].evidence["evidence"]["prompts"][0]["request"];
+            assert_eq!(evidence["endpoint_family"], hf);
+            assert!(evidence["normalized_request_fingerprint"].is_string());
+            assert!(evidence.get("messages").is_none());
+        } else {
+            assert_eq!(calls.as_slice(), [openai]);
+            assert!(!probes[0].pass);
+            assert_eq!(
+                probes[0].evidence["reason"],
+                "Canary endpoint contract is unavailable."
+            );
+        }
+    }
 }
 
 #[tokio::test]

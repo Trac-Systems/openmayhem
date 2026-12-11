@@ -10953,44 +10953,53 @@ fn chat_endpoint_family(
     raw_request: &Value,
 ) -> Result<String, ApiError> {
     let model = require_model(state, model_id)?;
-    let has_family = |family: &str| {
+    let contents = raw_request
+        .get("messages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content"));
+    Ok(select_chat_endpoint_contract(&model, contents)?
+        .family
+        .clone())
+}
+
+fn select_chat_endpoint_contract<'model, 'content>(
+    model: &'model GatewayModel,
+    contents: impl IntoIterator<Item = &'content Value>,
+) -> Result<&'model EndpointFamilyContract, ApiError> {
+    let contract_for_family = |family: &str| {
         model
             .mayhem
             .adapter
             .endpoint_families
             .iter()
-            .any(|contract| contract.family == family)
+            .find(|contract| contract.family == family)
     };
-    let has_video = raw_request
-        .get("messages")
-        .and_then(Value::as_array)
+    let has_video = contents
         .into_iter()
-        .flatten()
-        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .filter_map(Value::as_array)
         .flatten()
         .any(|part| part.get("type").and_then(Value::as_str) == Some("video"));
     if has_video {
-        if has_family(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT) {
-            return Ok(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT.to_owned());
-        }
-        return Err(ApiError::bad_request(
-            format!(
-                "model {} does not expose the signed video-chat endpoint family",
-                model.id
-            ),
-            Some("messages"),
-        ));
+        return contract_for_family(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT).ok_or_else(|| {
+            ApiError::bad_request(
+                format!(
+                    "model {} does not expose the signed video-chat endpoint family",
+                    model.id
+                ),
+                Some("messages"),
+            )
+        });
     }
-    if has_family(mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS) {
-        return Ok(mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS.to_owned());
-    }
-    if has_family(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT) {
-        return Ok(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT.to_owned());
-    }
-    Err(ApiError::bad_request(
-        format!("model {} does not expose a chat endpoint family", model.id),
-        Some("model"),
-    ))
+    contract_for_family(mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS)
+        .or_else(|| contract_for_family(mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT))
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                format!("model {} does not expose a chat endpoint family", model.id),
+                Some("model"),
+            )
+        })
 }
 
 async fn create_completion(
@@ -35465,7 +35474,10 @@ impl GatewayState {
         };
         let spec = context_needle_spec(model, served_invocation, config, self.canary_policy.seed);
         let mut request = context_needle_chat_request(&model.id, &spec);
-        if normalize_canary_chat_request(model, &mut request).is_err() {
+        let Ok(contract) = canary_chat_endpoint_contract(model, &request) else {
+            return Ok(None);
+        };
+        if normalize_canary_chat_request(contract, &mut request).is_err() {
             return Ok(None);
         }
         let invocation = match self.prepare_chat_invocation_for_route(
@@ -35743,7 +35755,7 @@ impl GatewayState {
         let mut observed_tokens = BTreeMap::new();
 
         for prompt in &prompts {
-            let request = canary_chat_request(model, prompt, self.canary_policy.seed)?;
+            let request = canary_chat_request(model, prompt, self.canary_policy.seed, None)?;
             let invocation = self.prepare_chat_invocation_for_route(
                 model,
                 &request,
@@ -35774,7 +35786,7 @@ impl GatewayState {
             stored_receipts.push(receipt);
             prompt_reports.push(json!({
                 "prompt_id": prompt.id,
-                "request": request,
+                "request": canary_chat_request_evidence(&request),
                 "token_count": token_ids.len(),
                 "token_ids": token_ids,
                 "token_fingerprint": token_fingerprint,
@@ -36022,18 +36034,12 @@ impl GatewayState {
                 let mut observed_reasoning_tokens = 0u64;
 
                 for prompt in &level_prompts {
-                    let mut request = canary_chat_request(model, prompt, self.canary_policy.seed)?;
-                    request.reasoning_effort = None;
-                    request.speciality_values.clear();
-                    request.effective_specialities.clear();
-                    if descriptor.name == "reasoning_effort" {
-                        request.reasoning_effort = Some(level_name.clone());
-                    } else {
-                        request
-                            .speciality_values
-                            .insert(descriptor.name.clone(), json!(level_name));
-                    }
-                    apply_model_speciality_defaults(model, &mut request)?;
+                    let request = canary_chat_request(
+                        model,
+                        prompt,
+                        self.canary_policy.seed,
+                        Some((&descriptor.name, level_name)),
+                    )?;
                     let invocation = self.prepare_chat_invocation_for_route(
                         model,
                         &request,
@@ -36091,7 +36097,7 @@ impl GatewayState {
                     receipt_hashes.push(receipt_hash.clone());
                     prompt_reports.push(json!({
                         "prompt_id": prompt.id,
-                        "request": request,
+                        "request": canary_chat_request_evidence(&request),
                         "selected_specialities": invocation.spend_voucher.body.required_specialities,
                         "token_count": token_ids.len(),
                         "token_ids": token_ids,
@@ -39296,9 +39302,7 @@ fn context_needle_chat_request(model_id: &str, spec: &ContextNeedleSpec) -> Chat
         user: None,
         metadata: BTreeMap::new(),
         stream: true,
-        stream_options: Some(StreamOptions {
-            include_usage: Some(true),
-        }),
+        stream_options: None,
         tools: None,
         tool_choice: None,
         parallel_tool_calls: None,
@@ -39334,6 +39338,7 @@ fn canary_chat_request(
     model: &GatewayModel,
     prompt: &GatewayCanaryPrompt,
     seed: i64,
+    speciality_override: Option<(&str, &str)>,
 ) -> Result<ChatCompletionRequest, ApiError> {
     let mut request = ChatCompletionRequest {
         model: model.id.clone(),
@@ -39341,9 +39346,7 @@ fn canary_chat_request(
         user: None,
         metadata: BTreeMap::new(),
         stream: true,
-        stream_options: Some(StreamOptions {
-            include_usage: Some(true),
-        }),
+        stream_options: None,
         tools: prompt.tools.clone(),
         tool_choice: None,
         parallel_tool_calls: None,
@@ -39372,36 +39375,94 @@ fn canary_chat_request(
         endpoint_family: None,
         endpoint_request: None,
     };
+    let contract = canary_chat_endpoint_contract(model, &request)?;
+    request.endpoint_family = Some(contract.family.clone());
     apply_model_speciality_defaults(model, &mut request)?;
     apply_model_sampling_defaults(model, &mut request)?;
-    normalize_canary_chat_request(model, &mut request)?;
+    if let Some((name, level)) = speciality_override {
+        request.reasoning_effort = None;
+        request.speciality_values.clear();
+        if name == "reasoning_effort" {
+            request.reasoning_effort = Some(level.to_owned());
+        } else {
+            request
+                .speciality_values
+                .insert(name.to_owned(), json!(level));
+        }
+        apply_model_speciality_defaults(model, &mut request)?;
+    }
+    normalize_canary_chat_request(contract, &mut request)?;
     Ok(request)
 }
 
+fn canary_chat_endpoint_contract<'a>(
+    model: &'a GatewayModel,
+    request: &ChatCompletionRequest,
+) -> Result<&'a EndpointFamilyContract, ApiError> {
+    select_chat_endpoint_contract(
+        model,
+        request.messages.iter().map(|message| &message.content),
+    )
+    .map_err(|_| ApiError::bad_gateway("Canary endpoint contract is unavailable.", Some("model")))
+}
+
 fn normalize_canary_chat_request(
-    model: &GatewayModel,
+    contract: &EndpointFamilyContract,
     request: &mut ChatCompletionRequest,
 ) -> Result<(), ApiError> {
-    let family = mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS;
-    let contract = model
-        .mayhem
-        .adapter
-        .endpoint_families
-        .iter()
-        .find(|contract| contract.family == family)
-        .ok_or_else(|| {
-            ApiError::bad_gateway("Canary endpoint contract is unavailable.", Some("model"))
-        })?;
-    let raw = direct_session_contract_request(&direct_session_request_body(request));
+    let attributes = &contract.request_attributes;
+    let declares = |path: &str| attributes.iter().any(|attribute| attribute == path);
+    let allows_value = |path: &str, value: &Value| {
+        contract
+            .request_attribute_specs
+            .get(path)
+            .is_none_or(|spec| mayhem_proto::endpoint_attribute_value_matches(spec, value))
+    };
+    let accepts_usage = declares("stream_options.include_usage")
+        || (declares("stream_options")
+            && !attributes
+                .iter()
+                .any(|attribute| attribute.starts_with("stream_options.")));
+    if request.stream_options.is_none()
+        && accepts_usage
+        && allows_value("stream_options", &json!({"include_usage": true}))
+        && allows_value("stream_options.include_usage", &Value::Bool(true))
+    {
+        request.stream_options = Some(StreamOptions {
+            include_usage: Some(true),
+        });
+    }
+    let mut raw = direct_session_contract_request(&direct_session_request_body(request));
+    if request.metadata.is_empty()
+        && (!declares("metadata") || !allows_value("metadata", &raw["metadata"]))
+    {
+        raw.as_object_mut()
+            .expect("chat request is an object")
+            .remove("metadata");
+    }
     let normalized = normalize_endpoint_request_for_provider(contract, &raw).map_err(|_| {
         ApiError::bad_gateway(
             "Canary request does not satisfy its signed endpoint contract.",
             Some("model"),
         )
     })?;
-    request.endpoint_family = Some(family.to_owned());
+    request.endpoint_family = Some(contract.family.clone());
     request.endpoint_request = Some(normalized.normalized_request);
     Ok(())
+}
+
+fn canary_chat_request_evidence(request: &ChatCompletionRequest) -> Value {
+    if direct_chat_endpoint_family(request) == mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT {
+        let body = request
+            .endpoint_request
+            .as_ref()
+            .expect("canary has a normalized endpoint request");
+        return json!({
+            "endpoint_family": mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT,
+            "normalized_request_fingerprint": mayhem_proto::endpoint_request_fingerprint(body),
+        });
+    }
+    json!(request)
 }
 
 fn canary_image_prompt_text(prompt: &GatewayCanaryPrompt) -> String {
@@ -48384,7 +48445,7 @@ mod tests {
             endpoint_attributes: BTreeMap::new(),
         };
 
-        let request = canary_chat_request(&model, &prompt, 9).unwrap();
+        let request = canary_chat_request(&model, &prompt, 9, None).unwrap();
 
         assert_eq!(request.temperature, Some(1.0));
         assert_eq!(request.top_p, Some(0.95));
@@ -48394,6 +48455,147 @@ mod tests {
         assert_eq!(request.frequency_penalty, Some(-0.25));
         assert_eq!(request.presence_penalty, Some(2.0));
         assert_eq!(request.seed, Some(77));
+
+        let contract = &mut model.mayhem.adapter.endpoint_families[0];
+        contract
+            .request_attribute_specs
+            .get_mut("stream_options.include_usage")
+            .unwrap()
+            .enum_values = vec![Value::Bool(false)];
+        let request = canary_chat_request(&model, &prompt, 9, None).unwrap();
+        assert!(request.stream_options.is_none());
+        assert!(request
+            .endpoint_request
+            .unwrap()
+            .get("stream_options")
+            .is_none());
+    }
+
+    #[test]
+    fn automatic_canary_request_negotiates_deepseek_catalog_fixtures() {
+        let mut surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        surface["model_id"] = json!("deepseek-ai/DeepSeek-V4.1-Flash-1017");
+        let mut model = model_from_catalog_value(&surface, 1).unwrap();
+        let prompts = gateway_canary_prompts(
+            serde_json::from_str(include_str!(
+                "../../../catalog/canaries/canary-deepseek-v41-flash-1017-iq2-xxs-v1.json"
+            ))
+            .unwrap(),
+        );
+        let prompt = |id| prompts.iter().find(|prompt| prompt.id == id).unwrap();
+        for id in ["ds41-deterministic-a", "ds41-tool-routing"] {
+            let fixture = prompt(id);
+            let request = canary_chat_request(&model, fixture, 9, None).unwrap();
+            assert_eq!(
+                direct_chat_endpoint_family(&request),
+                mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS
+            );
+            let body = request.endpoint_request.unwrap();
+            assert_eq!(body["messages"], json!(fixture.messages));
+            assert_eq!(
+                body.get("tools").cloned(),
+                fixture.tools.as_ref().map(|tools| json!(tools))
+            );
+            assert_eq!(body["metadata"], json!({}));
+            assert_eq!(body["stream_options"]["include_usage"], true);
+        }
+
+        let video = prompt("ds41-video-understanding");
+        let request = canary_chat_request(&model, video, 9, None).unwrap();
+        let family = mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT;
+        assert_eq!(direct_chat_endpoint_family(&request), family);
+        assert!(request.stream_options.is_none());
+        let body = request.endpoint_request.as_ref().unwrap();
+        assert_eq!(body["messages"], json!(video.messages));
+        assert_eq!(body["seed"], 41);
+        assert_eq!(body["max_tokens"], 96);
+        assert_eq!(body["temperature"], 0.0);
+        assert_eq!(body["top_p"], 1.0);
+        assert_eq!(body["reasoning_effort"], "off");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("metadata").is_none());
+        assert!(body.get("stream_options").is_none());
+        let sealed = seal_direct_session_request_body(
+            &model,
+            family,
+            direct_session_request_body(&request),
+            body.clone(),
+        )
+        .unwrap();
+        assert_eq!(sealed["contract_request"], *body);
+        assert_eq!(sealed["mayhem_contract"]["endpoint_family"], family);
+
+        let override_request =
+            canary_chat_request(&model, video, 9, Some(("reasoning_effort", "high"))).unwrap();
+        assert_eq!(
+            override_request.endpoint_request.unwrap()["reasoning_effort"],
+            "high"
+        );
+
+        let mut unsigned = video.clone();
+        unsigned.presence_penalty = Some(0.0);
+        let error = canary_chat_request(&model, &unsigned, 9, None).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            error.message,
+            "Canary request does not satisfy its signed endpoint contract."
+        );
+
+        model
+            .mayhem
+            .adapter
+            .endpoint_families
+            .retain(|contract| contract.family == family);
+        let request = canary_chat_request(&model, prompt("ds41-tool-routing"), 9, None).unwrap();
+        assert_eq!(direct_chat_endpoint_family(&request), family);
+        assert_eq!(
+            request.endpoint_request.unwrap()["tools"],
+            json!(prompt("ds41-tool-routing").tools)
+        );
+    }
+
+    #[test]
+    fn automatic_canary_request_preserves_catalog_video_frames() {
+        let catalog: Value = serde_json::from_str(EMBEDDED_CATALOG).unwrap();
+        let model = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["model_id"] == "google/gemma-4-E4B-it")
+            .and_then(|model| model_from_catalog_value(model, 1))
+            .unwrap();
+        let prompts = gateway_canary_prompts(
+            serde_json::from_str(include_str!(
+                "../../../catalog/canaries/canary-gemma4-launch-v1.json"
+            ))
+            .unwrap(),
+        );
+        for (id, frame_count) in [
+            ("gemma4-video-semantic", 4),
+            ("gemma4-max-video-resource", 60),
+        ] {
+            let fixture = prompts.iter().find(|prompt| prompt.id == id).unwrap();
+            let request = canary_chat_request(&model, fixture, 9, None).unwrap();
+            assert_eq!(
+                direct_chat_endpoint_family(&request),
+                mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT
+            );
+            let body = request.endpoint_request.unwrap();
+            assert_eq!(body["messages"], json!(fixture.messages));
+            let video = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .find_map(|part| part.get("video"))
+                .unwrap();
+            assert_eq!(video["num_frames"], frame_count);
+            assert_eq!(video["fps"], 1.0);
+        }
     }
 
     #[test]
