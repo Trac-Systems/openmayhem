@@ -31,7 +31,7 @@ The reference build uses the pinned upstream source commit above on Ubuntu 24.04
 
 The corrected runtime passed both color tests. Each image cost 203 input tokens in the runtime's usage report, matching the count before generation. A repeated 2,409-token text prompt reported 2,405 cached tokens. A tool request returned a structured call and the expected arguments. The [runtime probe results](runtime-probe-results.json) retain the observations.
 
-Paid verification must compare the accepted input, cached-input and output rates with the signed receipt and the settled charge. The engine's prefix-cache counter alone cannot prove a discount. Core's existing native provider receipt uses canonical input units, which can differ from tokenizer counts. See [the Core prefix-cache billing description](../../../crates/mayhem-engine/PREFIX_CACHING.md).
+Paid verification must compare the accepted input, cached-input and output rates with the signed receipt and the settled charge. The engine's prefix-cache counter alone cannot prove a discount. The DeepSeek reader counts the prompt on the selected runtime before reserving credit. The provider reports fresh input, reused input, and all sampled output as three separate units. Signed checkpoints preserve the input split across a retry. The final receipt must agree with the completed stream. Live settlement verification is required before opening this market. See [the Core prefix-cache billing description](../../../crates/mayhem-engine/PREFIX_CACHING.md).
 
 ## Opening prices
 
