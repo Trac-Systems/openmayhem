@@ -19,6 +19,8 @@ use crate::{
     UsageCounters,
 };
 
+mod gguf_snapshot;
+
 const BACKEND_ID: &str = "openai-compatible";
 const REQUEST_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const IDENTITY_PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -554,7 +556,7 @@ impl EngineBackend for OpenAiCompatibleBackend {
                 config.ctx_size, limit
             )));
         }
-        verify_artifact(&config.artifact)?;
+        gguf_snapshot::verify(&self.config.runtime, &config.artifact)?;
         let base_url = validate_loopback_base_url(&self.config.base_url)?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
