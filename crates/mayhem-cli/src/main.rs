@@ -25611,6 +25611,17 @@ impl EngineBackend for ProcessBoundOpenAiBackend {
         self.backend.tokenize(text)
     }
 
+    fn tokenize_request(
+        &self,
+        request: &GenerateRequest,
+    ) -> mayhem_engine::Result<mayhem_engine::Tokenization> {
+        self.backend.tokenize_request(request)
+    }
+
+    fn count_request_tokens(&self, request: &GenerateRequest) -> mayhem_engine::Result<u64> {
+        self.backend.count_request_tokens(request)
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
