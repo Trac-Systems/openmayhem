@@ -1603,6 +1603,11 @@ impl fmt::Display for FinishReason {
 pub trait TokenSink {
     fn on_token(&mut self, chunk: TokenChunk) -> Result<()>;
 
+    /// An envelope assembled from structured tool-call frames. Preserve normal stream delivery by default.
+    fn on_tool_call_envelope(&mut self, chunk: TokenChunk) -> Result<()> {
+        self.on_token(chunk)
+    }
+
     /// Request-local native usage after prefill or in the terminal usage frame.
     fn on_native_usage(&mut self, _usage: UsageCounters, _final_usage: bool) -> Result<()> {
         Ok(())

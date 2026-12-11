@@ -938,6 +938,32 @@ fn verify_models_identity(loaded: &LoadedBackend) -> std::result::Result<(), Ide
     Ok(())
 }
 
+const TOOL_PROBE_NAME: &str = "mayhem_runtime_probe";
+
+#[derive(Default)]
+struct CapabilityToolProbe {
+    observed: bool,
+}
+
+impl TokenSink for CapabilityToolProbe {
+    fn on_token(&mut self, _chunk: TokenChunk) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_tool_call_envelope(&mut self, chunk: TokenChunk) -> Result<()> {
+        let envelope: Value = serde_json::from_str(&chunk.text)?;
+        let calls = envelope["tool_calls"].as_array().map(Vec::as_slice);
+        if let Some([call]) = calls {
+            let function = &call["function"];
+            let arguments = function["arguments"]
+                .as_str()
+                .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok());
+            self.observed = function["name"] == TOOL_PROBE_NAME && arguments == Some(json!({"ok": true}));
+        }
+        Ok(())
+    }
+}
+
 fn preflight_capabilities(loaded: &Arc<LoadedBackend>) -> Result<BTreeSet<String>> {
     let mut proven = BTreeSet::new();
     let profile = &loaded.runtime.preflight;
@@ -958,13 +984,13 @@ fn preflight_capabilities(loaded: &Arc<LoadedBackend>) -> Result<BTreeSet<String
 
     if loaded.runtime.capabilities.contains("tools") {
         let mut request = preflight_request(
-            "Call the probe tool with ok=true.",
+            "Call mayhem_runtime_probe with ok=true.",
             profile.tools_max_tokens,
             &profile.non_reasoning_chat_template_kwargs,
         );
         request.grammar = Some(GrammarSpec::ToolCall {
             tools: vec![ToolSpec {
-                name: "mayhem_runtime_probe".to_owned(),
+                name: TOOL_PROBE_NAME.to_owned(),
                 description: Some("Report runtime probe success".to_owned()),
                 parameters: json!({
                     "type": "object",
@@ -975,20 +1001,16 @@ fn preflight_capabilities(loaded: &Arc<LoadedBackend>) -> Result<BTreeSet<String
                 strict: true,
             }],
         });
-        let output = generate(
+        let mut probe = CapabilityToolProbe::default();
+        generate(
             Arc::clone(loaded),
             request,
-            &mut crate::NoopTokenSink,
+            &mut probe,
             &CancellationToken::new(),
         )?;
-        let calls = serde_json::from_str::<Value>(&output.text)
-            .ok()
-            .and_then(|value| value.get("tool_calls").cloned())
-            .and_then(|value| value.as_array().cloned())
-            .unwrap_or_default();
-        if calls.is_empty() {
+        if !probe.observed {
             return Err(backend_error(
-                "tools capability preflight returned no tool call",
+                "tools capability preflight expected one structured mayhem_runtime_probe call with ok=true",
             ));
         }
         proven.insert("tools".to_owned());
@@ -1416,7 +1438,7 @@ fn generate(
                     text,
                 };
                 index = index.saturating_add(1);
-                if let Err(error) = sink.on_token(chunk) {
+                if let Err(error) = kind.deliver(sink, chunk) {
                     internal_cancellation.cancel();
                     break Err(error);
                 }
@@ -1469,14 +1491,22 @@ enum StreamTextKind {
     Content,
     Reasoning,
     Synthetic,
+    ToolCallEnvelope,
 }
 
 impl StreamTextKind {
+    fn deliver(self, sink: &mut dyn TokenSink, chunk: TokenChunk) -> Result<()> {
+        match self {
+            Self::ToolCallEnvelope => sink.on_tool_call_envelope(chunk),
+            _ => sink.on_token(chunk),
+        }
+    }
+
     fn domain(self) -> &'static [u8] {
         match self {
             Self::Content => b"content",
             Self::Reasoning => b"reasoning",
-            Self::Synthetic => b"synthetic",
+            Self::Synthetic | Self::ToolCallEnvelope => b"synthetic",
         }
     }
 }
@@ -2005,7 +2035,7 @@ impl StreamCollector {
             let envelope = serde_json::to_string(&json!({"tool_calls": calls}))?;
             events
                 .send(StreamEvent::Text {
-                    kind: StreamTextKind::Synthetic,
+                    kind: StreamTextKind::ToolCallEnvelope,
                     text: envelope.clone(),
                 })
                 .map_err(|_| EngineError::Cancelled)?;
@@ -4052,6 +4082,53 @@ mod tests {
         assert!(complete.text.contains("\"name\":\"command\""));
         assert_eq!(complete.usage.prompt_tokens, 100);
         assert_eq!(complete.usage.completion_tokens, 32);
+    }
+
+    #[test]
+    fn tools_probe_requires_real_frames_and_allows_assistant_preamble() {
+        for (name, arguments, emit_call, expected) in [
+            (TOOL_PROBE_NAME, r#"{"ok":true}"#, true, true),
+            (TOOL_PROBE_NAME, r#"{"ok":true}"#, false, false),
+            ("wrong", r#"{"ok":true}"#, true, false),
+            (TOOL_PROBE_NAME, r#"{"ok":false}"#, true, false),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut collector = StreamCollector::default();
+            let call = json!({"index":0,"function":{"name":name,"arguments":arguments}});
+            let printed = json!({"tool_calls":[call.clone()]}).to_string();
+            collector
+                .push(json!({"choices":[{"delta":{"content":printed}}]}), &tx)
+                .unwrap();
+            if emit_call {
+                collector
+                    .push(json!({"choices":[{"delta":{"tool_calls":[call]}}]}), &tx)
+                    .unwrap();
+            }
+            collector.finish(&tx).unwrap();
+            drop(tx);
+            let mut probe = CapabilityToolProbe::default();
+            for event in rx {
+                if let StreamEvent::Text { kind, text } = event {
+                    let token_id = openai_compatible_pseudo_token_id(kind, &text);
+                    let chunk = TokenChunk {
+                        index: 0,
+                        token_id,
+                        text,
+                    };
+                    if kind == StreamTextKind::ToolCallEnvelope {
+                        assert_eq!(
+                            token_id,
+                            openai_compatible_pseudo_token_id(
+                                StreamTextKind::Synthetic,
+                                &chunk.text
+                            )
+                        );
+                    }
+                    kind.deliver(&mut probe, chunk).unwrap();
+                }
+            }
+            assert_eq!(probe.observed, expected);
+        }
     }
 
     #[test]
