@@ -18172,6 +18172,7 @@ fn catalog_endpoint_calibration_materialize_request_with_tool_budget(
             | mayhem_proto::ENDPOINT_OPENAI_RESPONSES
             | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT
     ) {
+        catalog_endpoint_calibration_materialize_json_task(contract, case, &mut request);
         request = catalog_endpoint_calibration_materialize_tool_request(
             contract,
             case,
@@ -18487,6 +18488,78 @@ fn catalog_endpoint_calibration_signed_hf_video_fixture(
         }
     }
     None
+}
+
+/// A format probe needs a task with a bounded JSON answer. Keep the requested
+/// format, streaming flag and schema intact. Cases testing other fields retain
+/// their original inputs, including reasoning, token limits and message bounds.
+fn catalog_endpoint_calibration_materialize_json_task(
+    contract: &mayhem_proto::EndpointFamilyContract,
+    case: &mayhem_proto::EndpointCalibrationCase,
+    request: &mut Value,
+) {
+    if !case.expect_accept
+        || !case.attributes.iter().any(|a| a == "response_format")
+        || !case
+            .attributes
+            .iter()
+            .all(|a| a == "response_format" || a == "stream")
+        || !matches!(
+            request
+                .pointer("/response_format/type")
+                .and_then(Value::as_str),
+            Some("json_object" | "json_schema")
+        )
+        || mayhem_proto::validate_endpoint_request(contract, request).is_err()
+    {
+        return;
+    }
+    let instruction = if request
+        .pointer("/response_format/type")
+        .and_then(Value::as_str)
+        == Some("json_object")
+    {
+        r#"Return only the JSON object {"ok":true}."#
+    } else {
+        "Return a single concise JSON object satisfying the requested schema. Use true for required boolean fields."
+    };
+    let Some(content) = request
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .and_then(|messages| messages.iter_mut().rev().find(|m| m["role"] == "user"))
+        .and_then(|message| message.get_mut("content"))
+    else {
+        return;
+    };
+    let text = match content {
+        Value::String(_) => Some(content),
+        Value::Array(parts) => parts
+            .iter_mut()
+            .rev()
+            .find(|p| p["type"] == "text")
+            .and_then(|p| p.get_mut("text")),
+        _ => None,
+    };
+    let Some(text) = text else { return };
+    *text = json!(instruction);
+    // Sampling and thinking capabilities have their own cases. For the JSON
+    // shape check select deterministic settings only when the contract permits.
+    for (field, value) in [
+        ("reasoning_effort", json!("off")),
+        ("temperature", json!(0.0)),
+        ("seed", json!(41)),
+    ] {
+        if request.get(field).is_some() || !contract.request_attribute_specs.contains_key(field) {
+            continue;
+        }
+        request[field] = value;
+        if mayhem_proto::validate_endpoint_request(contract, request).is_err() {
+            request
+                .as_object_mut()
+                .expect("validated endpoint request")
+                .remove(field);
+        }
+    }
 }
 
 fn catalog_endpoint_calibration_materialize_tool_request(
@@ -122869,6 +122942,53 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             assert_eq!(
                 catalog_endpoint_calibration_output_token_cap(&request, 512),
                 ENDPOINT_CALIBRATION_MAX_OUTPUT_TOKENS,
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_calibration_json_task_preserves_format_and_stream_controls() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        let adapter: catalog::CatalogAdapter =
+            serde_json::from_value(surface["adapter"].clone()).unwrap();
+        let substitutions = BTreeMap::from([(
+            "$MODEL".to_owned(),
+            json!("deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+        )]);
+        for contract in adapter
+            .endpoint_families
+            .iter()
+            .filter(|c| c.request_attributes.iter().any(|a| a == "response_format"))
+        {
+            let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+            let mut covered = 0;
+            for case in cases {
+                let mut raw =
+                    mayhem_proto::materialize_endpoint_calibration_request(&case, &substitutions)
+                        .unwrap();
+                let previous = raw.clone();
+                catalog_endpoint_calibration_materialize_json_task(contract, &case, &mut raw);
+                if raw == previous {
+                    continue;
+                }
+                assert!(
+                    case.expect_accept && case.attributes.iter().any(|a| a == "response_format")
+                );
+                assert_eq!(raw["response_format"], previous["response_format"]);
+                assert_eq!(raw.get("stream"), previous.get("stream"));
+                assert_eq!(raw["temperature"], 0.0);
+                assert_eq!(raw["reasoning_effort"], "off");
+                assert!(raw["messages"].to_string().contains("JSON object"));
+                assert!(mayhem_proto::validate_endpoint_request(contract, &raw).is_ok());
+                covered += 1;
+            }
+            assert!(
+                covered >= 3,
+                "missing structured JSON coverage for {}",
+                contract.family
             );
         }
     }
