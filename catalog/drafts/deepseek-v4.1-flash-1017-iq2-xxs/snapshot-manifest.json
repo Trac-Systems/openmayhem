@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "source": "huggingface",
+  "repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+  "source_revision": "65d53bc8be65123e255ff02f3ded958b6dbf54fd",
+  "canonical_hf_revision": "65d53bc8be65123e255ff02f3ded958b6dbf54fd",
+  "total_bytes": 249806466016,
+  "files": [
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf",
+      "size": 5780704,
+      "sha256": "f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9",
+      "hf_oid": "f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf",
+      "size": 39535781184,
+      "sha256": "25af3785ccf925f54137e1ead4c481a8952315dc0b1af6519a99407f67bce8f3",
+      "hf_oid": "25af3785ccf925f54137e1ead4c481a8952315dc0b1af6519a99407f67bce8f3",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00003-of-00006.gguf",
+      "size": 39736712000,
+      "sha256": "8168d0998fc494def2e1952d83c131425a108660aae9d29190f5a8670ab62b48",
+      "hf_oid": "8168d0998fc494def2e1952d83c131425a108660aae9d29190f5a8670ab62b48",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00004-of-00006.gguf",
+      "size": 39036908384,
+      "sha256": "9eb9b4de1968f150dfc207eb31c27be9cd9b5666a9a6246bde8a22b184b4bee0",
+      "hf_oid": "9eb9b4de1968f150dfc207eb31c27be9cd9b5666a9a6246bde8a22b184b4bee0",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00005-of-00006.gguf",
+      "size": 19923784832,
+      "sha256": "7e35f6b4e6fc46f6c4b152b593d84d683c5ece695ae6ad734f556198c041bec1",
+      "hf_oid": "7e35f6b4e6fc46f6c4b152b593d84d683c5ece695ae6ad734f556198c041bec1",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf",
+      "size": 110595290816,
+      "sha256": "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+      "hf_oid": "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf",
+      "size": 972208096,
+      "sha256": "0fdc4b7693f287e9665940cf42bd39c546ffe4f0def89c569d7d0e45d60d2df1",
+      "hf_oid": "0fdc4b7693f287e9665940cf42bd39c546ffe4f0def89c569d7d0e45d60d2df1",
+      "hf_oid_kind": "sha256"
+    }
+  ]
+}

@@ -64060,6 +64060,9 @@ trait ProviderSessionResponder {
     fn tokenize(&mut self, _terms: &ProviderSessionTerms, _body: &Value) -> Result<Tokenization> {
         bail!("provider backend does not expose exact tokenization")
     }
+    fn count_request_tokens(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<u64> {
+        Ok(self.tokenize(terms, body)?.len() as u64)
+    }
     fn respond(
         &mut self,
         terms: &ProviderSessionTerms,
@@ -64184,6 +64187,14 @@ impl ProviderSessionResponder for EngineProviderSessionResponder {
         self.backend.tokenize_request(&request).map_err(Into::into)
     }
 
+    fn count_request_tokens(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<u64> {
+        let request = provider_engine_tokenize_request(terms, body)?;
+        if let Some(backend) = self.backend.concurrent_generation_backend() {
+            return backend.count_request_tokens(&request).map_err(Into::into);
+        }
+        self.backend.count_request_tokens(&request).map_err(Into::into)
+    }
+
     fn respond(
         &mut self,
         terms: &ProviderSessionTerms,
@@ -64276,6 +64287,15 @@ impl EngineBackend for ConcurrentEngineBackend {
         }
     }
 
+    fn count_request_tokens(&self, request: &GenerateRequest) -> mayhem_engine::Result<u64> {
+        match &self.backend {
+            ProviderConcurrentEngine::Generation(backend) => backend.count_request_tokens(request),
+            ProviderConcurrentEngine::Embedding(_) => Err(EngineError::InvalidConfig(
+                "concurrent embedding handles do not expose text tokenization".to_owned(),
+            )),
+        }
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -64336,6 +64356,11 @@ impl ProviderSessionResponder for ConcurrentEngineProviderSessionResponder {
     fn tokenize(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<Tokenization> {
         let request = provider_engine_tokenize_request(terms, body)?;
         self.backend.tokenize_request(&request).map_err(Into::into)
+    }
+
+    fn count_request_tokens(&mut self, terms: &ProviderSessionTerms, body: &Value) -> Result<u64> {
+        let request = provider_engine_tokenize_request(terms, body)?;
+        self.backend.count_request_tokens(&request).map_err(Into::into)
     }
 
     fn respond(
@@ -66064,6 +66089,23 @@ fn validate_managed_openai_hardware(
                 && nvidia[0].supports_nvfp4
                 && nvidia[0].supports_fp8,
             "GB10 managed runtime requires exactly one SM121 NVIDIA GPU with NVFP4/FP8 support"
+        );
+        return Ok(());
+    }
+    if runtime.runtime_id == managed_openai_compatible::deepseek::RUNTIME_ID {
+        ensure!(
+            hardware.host.os == "linux"
+                && hardware.host.arch == "x86_64"
+                && hardware.memory.total_bytes >= 112 * 1024 * 1024 * 1024,
+            "DeepSeek RTX requires Linux x86_64 and RAM sufficient for its 112 GiB container"
+        );
+        let mut devices = hardware.gpus.iter().filter(|gpu| gpu.vendor == GpuVendor::Nvidia);
+        let gpu = devices.next().context("DeepSeek RTX requires an NVIDIA GPU")?;
+        ensure!(
+            devices.next().is_none()
+                && gpu.compute_capability.as_deref() == Some("12.0")
+                && gpu.dedicated_memory_bytes.or(gpu.memory_bytes).unwrap_or(0) >= 97_887 * 1024 * 1024,
+            "DeepSeek RTX requires one SM120 GPU with the calibrated 96 GB serving envelope"
         );
         return Ok(());
     }
@@ -85821,8 +85863,17 @@ where
             open_provider_direct_session(bridge, &remote, &session_id)
                 .await
                 .context("opening provider side of tokenize session")?;
-            let response_frame = match responder.tokenize(terms, &request) {
-                Ok(tokenization) if tokenization.token_ids.is_empty() => TokenizeResponseFrame {
+            let tokenization = if request_frame.return_tokens {
+                responder
+                    .tokenize(terms, &request)
+                    .map(|tokenization| (tokenization.len() as u64, Some(tokenization.token_ids)))
+            } else {
+                responder
+                    .count_request_tokens(terms, &request)
+                    .map(|count| (count, None))
+            };
+            let response_frame = match tokenization {
+                Ok((0, _)) => TokenizeResponseFrame {
                     frame_type: TOKENIZE_RESPONSE_FRAME_TYPE.to_owned(),
                     version: TOKENIZE_FRAME_VERSION,
                     session_id: session_id.clone(),
@@ -85839,7 +85890,7 @@ where
                         "Exact tokenization is unavailable for this provider runtime.".to_owned(),
                     ),
                 },
-                Ok(tokenization) => TokenizeResponseFrame {
+                Ok((count, tokens)) => TokenizeResponseFrame {
                     frame_type: TOKENIZE_RESPONSE_FRAME_TYPE.to_owned(),
                     version: TOKENIZE_FRAME_VERSION,
                     session_id: session_id.clone(),
@@ -85848,17 +85899,18 @@ where
                     room_id: request_frame.room_id,
                     model: terms.model_id.clone(),
                     ok: true,
-                    count: Some(u64::try_from(tokenization.token_ids.len()).unwrap_or(u64::MAX)),
-                    tokens: request_frame
-                        .return_tokens
-                        .then_some(tokenization.token_ids),
+                    count: Some(count),
+                    tokens,
                     tokens_ref: None,
                     error_code: None,
                     error: None,
                 },
                 Err(error) => {
                     let detail = error.to_string().to_ascii_lowercase();
-                    let unsupported = detail.contains("does not expose exact tokenization")
+                    let multimodal_ids_unsupported = request_frame.return_tokens
+                        && detail.contains("does not expose token ids for multimodal requests");
+                    let unsupported = multimodal_ids_unsupported
+                        || detail.contains("does not expose exact tokenization")
                         || detail.contains("exact tokenization is unsupported")
                         || detail.contains("tokenize outside generation");
                     TokenizeResponseFrame {
@@ -85878,7 +85930,10 @@ where
                         } else {
                             "token_count_failed".to_owned()
                         }),
-                        error: Some(if unsupported {
+                        error: Some(if multimodal_ids_unsupported {
+                            "Exact tokenization is unavailable for this request. The runtime exposes a multimodal count only."
+                                .to_owned()
+                        } else if unsupported {
                             "Exact tokenization is unavailable for this provider runtime."
                                 .to_owned()
                         } else {
@@ -97326,7 +97381,7 @@ fn provider_engine_prompt(
     match adapter.chat_template_id.as_str() {
         // The signed openai-compatible runtime tokenizes structured messages
         // with Qwen4's native segment encoder. There is no flat prompt here.
-        mayhem_proto::CHAT_TEMPLATE_QWEN4 => Ok(String::new()),
+        mayhem_proto::CHAT_TEMPLATE_QWEN4 | managed_openai_compatible::deepseek::CHAT_TEMPLATE => Ok(String::new()),
         "generic_chatml" | "qwen2.5-instruct" => {
             Ok(provider_engine_generic_chatml_prompt(messages, adapter))
         }

@@ -3755,6 +3755,7 @@ fn validate_model_adapter(model: &CatalogModel, errors: &mut Vec<String>) {
             | "qwen2.5-instruct"
             | "qwen3.5-instruct"
             | mayhem_proto::CHAT_TEMPLATE_QWEN4
+            | crate::managed_openai_compatible::deepseek::CHAT_TEMPLATE
             | "smolvlm2-instruct"
             | "gemma4-instruct"
     ) {
@@ -3762,6 +3763,12 @@ fn validate_model_adapter(model: &CatalogModel, errors: &mut Vec<String>) {
             "{} adapter.chat_template_id is unsupported: {}",
             model.model_id, adapter.chat_template_id
         ));
+    }
+    if adapter.chat_template_id == crate::managed_openai_compatible::deepseek::CHAT_TEMPLATE
+        && (model.model_id != crate::managed_openai_compatible::deepseek::MODEL_ID
+            || model.artifacts.values().any(|artifact| artifact.engine != "openai-compatible"))
+    {
+        errors.push(format!("{} DeepSeek rendering requires its signed native runtime", model.model_id));
     }
     if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
         && model
@@ -5224,6 +5231,16 @@ fn validate_artifact_with_engine_policy(
     require_known_engine: bool,
     errors: &mut Vec<String>,
 ) {
+    use crate::managed_openai_compatible::deepseek;
+    if model_id.eq_ignore_ascii_case(deepseek::MODEL_ID)
+        || artifact.openai_compatible.as_ref().is_some_and(|binding| binding.runtime_id == deepseek::RUNTIME_ID)
+    {
+        if model_id != deepseek::MODEL_ID || name != "iq2-xxs" || artifact.engine != "openai-compatible"
+            || !artifact.openai_compatible.as_ref().is_some_and(deepseek::matches_catalog_binding)
+        {
+            errors.push(format!("{model_id}/{name} requires the signed DeepSeek IQ2_XXS single-slot RTX runtime with image and prefix cache support"));
+        }
+    }
     let qwen4_runtime = artifact.openai_compatible.as_ref();
     let is_qwen4_model = model_id.eq_ignore_ascii_case(QWEN4_GB10_MODEL_ID);
     if is_qwen4_model

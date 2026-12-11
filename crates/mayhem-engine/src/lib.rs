@@ -1662,6 +1662,10 @@ pub trait ConcurrentGenerationBackend: Send + Sync {
     fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
         self.tokenize(rendered_tokenization_prompt(request)?)
     }
+    /// Count model input tokens without materializing token IDs when supported.
+    fn count_request_tokens(&self, request: &GenerateRequest) -> Result<u64> {
+        Ok(self.tokenize_request(request)?.len() as u64)
+    }
     fn generate(
         &self,
         request: GenerateRequest,
@@ -1737,6 +1741,10 @@ pub trait EngineBackend {
     fn tokenize(&self, text: &str) -> Result<Tokenization>;
     fn tokenize_request(&self, request: &GenerateRequest) -> Result<Tokenization> {
         self.tokenize(rendered_tokenization_prompt(request)?)
+    }
+    /// Count model input tokens without materializing token IDs when supported.
+    fn count_request_tokens(&self, request: &GenerateRequest) -> Result<u64> {
+        Ok(self.tokenize_request(request)?.len() as u64)
     }
     fn generate(
         &mut self,

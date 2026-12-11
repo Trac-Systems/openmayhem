@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "lifecycle": "managed_or_verified_attach",
+  "runtime_id": "llama-cpp-deepseek-v41-rtx",
+  "runtime_version": "1.0.0",
+  "runtime_revision": "f7c9e791ea1695e3c3ae5912e387d707d37284d3",
+  "implementation": "llama.cpp",
+  "implementation_version": "b13151-f7c9e791e",
+  "container_image_digest": "sha256:a40a63f3714fb74a3a1fc9b95d78bf96560fc7c56e90b7ec2f29f5e358e8bbe3",
+  "served_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "native_context": 1048576,
+  "served_context": 262144,
+  "max_concurrent": 1,
+  "model_snapshot_file_count": 7,
+  "snapshot_manifest_sidecar": "snapshot_manifest",
+  "snapshot_manifest_sha256": "1e046e8876f9c9092cbba0eb78093bd7d193c6df4100d67417a19c203f5c97c0",
+  "runtime_recipe_sidecar": "runtime_recipe",
+  "runtime_recipe_sha256": "86f6f7c8d65ed89bec39b69bce436b0815e555a3a00dc43306d63f66bad6cfc0",
+  "capabilities": [
+    "cancellation",
+    "image",
+    "json",
+    "prefix_cache",
+    "reasoning",
+    "streaming",
+    "tools",
+    "video"
+  ],
+  "server_info_checks": {
+    "/build_info": "b13151-f7c9e791e",
+    "/total_slots": 1,
+    "/default_generation_settings/n_ctx": 262144,
+    "/modalities/vision": true,
+    "/modalities/video": true,
+    "/modalities/audio": false
+  },
+  "preflight": {
+    "non_reasoning_chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "reasoning_chat_template_kwargs": {
+      "enable_thinking": true,
+      "reasoning_effort": "high"
+    },
+    "streaming_max_tokens": 32,
+    "tools_max_tokens": 256,
+    "json_max_tokens": 128,
+    "reasoning_max_tokens": 1024,
+    "cache_max_tokens": 32,
+    "cancellation_max_tokens": 2048,
+    "concurrency_max_tokens": 2048,
+    "cancellation_idle_metrics": [
+      "llamacpp:requests_processing",
+      "llamacpp:requests_deferred"
+    ],
+    "concurrency_active_metric": "llamacpp:requests_processing"
+  }
+}

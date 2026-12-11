@@ -156,7 +156,7 @@ impl OpenAiCompatibleRuntimeBinding {
         // The vLLM version endpoint attests a build string only. For this
         // engine Core must also own the container launched from the signed recipe.
         self.lifecycle == OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach
-            && self.implementation != "vllm"
+            && !matches!(self.implementation.as_str(), "vllm" | "llama.cpp")
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -221,10 +221,26 @@ impl OpenAiCompatibleRuntimeBinding {
         {
             return Err(invalid("vLLM requires a signed build version check"));
         }
-        if self.implementation == "vllm" {
+        if self.implementation == "llama.cpp" {
+            let checks = &self.server_info_checks;
+            if checks.get("/build_info").and_then(Value::as_str)
+                != Some(self.implementation_version.as_str())
+                || checks.get("/total_slots").and_then(Value::as_u64)
+                    != Some(u64::from(self.max_concurrent))
+                || checks
+                    .get("/default_generation_settings/n_ctx")
+                    .and_then(Value::as_u64)
+                    != Some(u64::from(self.served_context))
+            {
+                return Err(invalid(
+                    "llama.cpp requires signed build, slot count and per-slot context checks",
+                ));
+            }
+        }
+        if matches!(self.implementation.as_str(), "vllm" | "llama.cpp") {
             if self.served_context == 0 || self.served_context > self.native_context {
                 return Err(invalid(
-                    "vLLM served context must be positive and within the checkpoint native context",
+                    "served context must be positive and within the checkpoint native context",
                 ));
             }
         } else if self.native_context == 0 || self.served_context < self.native_context {
@@ -320,7 +336,7 @@ impl OpenAiCompatibleRuntimeBinding {
         }
         self.preflight
             .validate(self.capabilities.contains("cancellation"))?;
-        if self.capabilities.contains("prefix_cache") {
+        if self.capabilities.contains("prefix_cache") && self.implementation != "llama.cpp" {
             let metric = self
                 .prefix_cache_metric
                 .as_deref()
@@ -332,7 +348,7 @@ impl OpenAiCompatibleRuntimeBinding {
             }
         } else if self.prefix_cache_metric.is_some() {
             return Err(invalid(
-                "runtime binding prefix_cache_metric requires prefix_cache capability",
+                "runtime binding prefix_cache_metric requires a metrics-based prefix cache proof",
             ));
         }
         Ok(())
@@ -731,6 +747,10 @@ impl EngineBackend for OpenAiCompatibleBackend {
         tokenize_generation_request(self.loaded()?, request)
     }
 
+    fn count_request_tokens(&self, request: &GenerateRequest) -> Result<u64> {
+        count_generation_request_tokens(self.loaded()?, request)
+    }
+
     fn generate(
         &mut self,
         request: GenerateRequest,
@@ -767,6 +787,10 @@ impl ConcurrentGenerationBackend for OpenAiCompatibleConcurrent {
         tokenize_generation_request(Arc::clone(&self.loaded), request)
     }
 
+    fn count_request_tokens(&self, request: &GenerateRequest) -> Result<u64> {
+        count_generation_request_tokens(Arc::clone(&self.loaded), request)
+    }
+
     fn generate(
         &self,
         request: GenerateRequest,
@@ -781,10 +805,10 @@ fn verify_live_identity(loaded: &LoadedBackend) -> std::result::Result<(), Ident
     verify_models_identity(loaded)?;
     // vLLM exposes its build through a read-only public endpoint. Its development
     // endpoints also permit mutations and must remain disabled in production.
-    let identity_path = if loaded.runtime.implementation == "vllm" {
-        "version"
-    } else {
-        "server_info"
+    let identity_path = match loaded.runtime.implementation.as_str() {
+        "vllm" => "version",
+        "llama.cpp" => "props",
+        _ => "server_info",
     };
     let server_info = get_identity_json(loaded, identity_path)?;
     for (pointer, expected) in &loaded.runtime.server_info_checks {
@@ -888,18 +912,21 @@ fn verify_models_identity(loaded: &LoadedBackend) -> std::result::Result<(), Ide
             reason: "expected signed model ID exactly once".to_owned(),
         });
     }
-    let max_model_len = matches[0]
-        .get("max_model_len")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| IdentityProbeError::Mismatch {
-            endpoint: "v1/models",
-            reason: "model is missing max_model_len".to_owned(),
-        })?;
-    if max_model_len != u64::from(loaded.runtime.served_context) {
-        return Err(IdentityProbeError::Mismatch {
-            endpoint: "v1/models",
-            reason: "max_model_len differs from signed served_context".to_owned(),
-        });
+    let required = if loaded.runtime.implementation == "llama.cpp" {
+        vec![
+            ("/meta/n_ctx", loaded.runtime.served_context),
+            ("/meta/n_ctx_train", loaded.runtime.native_context),
+        ]
+    } else {
+        vec![("/max_model_len", loaded.runtime.served_context)]
+    };
+    for (field, expected) in required {
+        if matches[0].pointer(field).and_then(Value::as_u64) != Some(u64::from(expected)) {
+            return Err(IdentityProbeError::Mismatch {
+                endpoint: "v1/models",
+                reason: format!("{field} differs from signed context"),
+            });
+        }
     }
     Ok(())
 }
@@ -1052,11 +1079,6 @@ fn preflight_request(
 }
 
 fn verify_prefix_cache(loaded: &Arc<LoadedBackend>) -> Result<()> {
-    let metric = loaded
-        .runtime
-        .prefix_cache_metric
-        .as_deref()
-        .ok_or_else(|| invalid("prefix cache preflight has no signed metric"))?;
     let prefix = "Mayhem prefix cache live verification sequence. ".repeat(1_500);
     let prompt = format!("{prefix}\nReply with CACHE_OK.");
     let request = preflight_request(
@@ -1064,6 +1086,24 @@ fn verify_prefix_cache(loaded: &Arc<LoadedBackend>) -> Result<()> {
         loaded.runtime.preflight.cache_max_tokens,
         &loaded.runtime.preflight.non_reasoning_chat_template_kwargs,
     );
+    if loaded.runtime.implementation == "llama.cpp" {
+        let mut body = chat_request_body(&loaded.runtime.served_model, request)?;
+        body["stream"] = json!(false);
+        body.as_object_mut().unwrap().remove("stream_options");
+        let client = loaded.client.clone();
+        let url = endpoint_url(&loaded.base_url, "v1/chat/completions")?;
+        return run_async(move || async move {
+            let post = || client.post(url.clone()).json(&body).send();
+            let cold = json_response(post().await.map_err(map_http_error)?, "prefix-cache warmup").await?;
+            let warm = json_response(post().await.map_err(map_http_error)?, "prefix-cache replay").await?;
+            verify_replayed_usage(&cold, &warm)
+        });
+    }
+    let metric = loaded
+        .runtime
+        .prefix_cache_metric
+        .as_deref()
+        .ok_or_else(|| invalid("prefix cache preflight has no signed metric"))?;
     generate(
         Arc::clone(loaded),
         request.clone(),
@@ -1079,6 +1119,19 @@ fn verify_prefix_cache(loaded: &Arc<LoadedBackend>) -> Result<()> {
     )?;
     let after = get_text(loaded, "metrics")?;
     verify_prefix_cache_metric_increase(metric, &between, &after)
+}
+
+// A llama.cpp processed-token counter also moves on misses. Check the replay's own
+// usage so another request cannot provide evidence for this prefix.
+fn verify_replayed_usage(cold: &Value, warm: &Value) -> Result<()> {
+    let count = cold.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+    let repeated = warm.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+    let cached = warm.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
+    match (count, repeated, cached) {
+        (Some(input), Some(replay), Some(hit))
+            if input >= 1024 && input == replay && hit <= input && hit >= input - 8 => Ok(()),
+        _ => Err(backend_error("repeated prompt did not demonstrate prefix reuse in completion usage")),
+    }
 }
 
 fn verify_prefix_cache_metric_increase(
@@ -2075,6 +2128,10 @@ fn insert_optional<T: Serialize>(body: &mut Map<String, Value>, key: &str, value
 }
 
 fn tokenize(loaded: Arc<LoadedBackend>, text: &str) -> Result<Tokenization> {
+    if loaded.runtime.implementation == "llama.cpp" {
+        let body = json!({"content": text, "add_special": false, "parse_special": true});
+        return post_tokenize(&loaded, "tokenize", body);
+    }
     let path = if loaded.runtime.implementation == "vllm" {
         "tokenize"
     } else {
@@ -2088,7 +2145,9 @@ fn tokenize_generation_request(
     loaded: Arc<LoadedBackend>,
     request: &GenerateRequest,
 ) -> Result<Tokenization> {
-    let tokenization = if loaded.runtime.implementation == "vllm" && !request.messages.is_empty() {
+    let tokenization = if loaded.runtime.implementation == "llama.cpp" {
+        tokenize_llama_chat(&loaded, request)?
+    } else if loaded.runtime.implementation == "vllm" && !request.messages.is_empty() {
         let body = vllm_chat_tokenize_body(&loaded.runtime.served_model, request)?;
         post_tokenize(&loaded, "tokenize", body)?
     } else {
@@ -2103,6 +2162,65 @@ fn tokenize_generation_request(
         ));
     }
     Ok(tokenization)
+}
+
+fn count_generation_request_tokens(
+    loaded: Arc<LoadedBackend>,
+    request: &GenerateRequest,
+) -> Result<u64> {
+    if loaded.runtime.implementation != "llama.cpp" {
+        return Ok(tokenize_generation_request(loaded, request)?.len() as u64);
+    }
+    if !request.media.is_empty() && !llama_chat_has_media(request) {
+        return Err(EngineError::InvalidRequest(
+            "llama.cpp chat media must be included in the message content".to_owned(),
+        ));
+    }
+    let body = chat_request_body(&loaded.runtime.served_model, request.clone())?;
+    let response = post_json(&loaded, "v1/chat/completions/input_tokens", body)?;
+    response
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            backend_error("/v1/chat/completions/input_tokens returned invalid input_tokens")
+        })
+}
+
+fn llama_chat_has_media(request: &GenerateRequest) -> bool {
+    request
+        .messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+        .any(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some(
+                    "image_url" | "image" | "input_audio" | "audio" | "input_video" | "video_url"
+                        | "video"
+                )
+            )
+        })
+}
+
+fn tokenize_llama_chat(loaded: &LoadedBackend, request: &GenerateRequest) -> Result<Tokenization> {
+    // The rendered prompt carries media markers. /tokenize only returns text IDs.
+    if !request.media.is_empty() || llama_chat_has_media(request) {
+        return Err(EngineError::InvalidRequest(
+            "llama.cpp does not expose token IDs for multimodal requests".to_owned(),
+        ));
+    }
+    let body = chat_request_body(&loaded.runtime.served_model, request.clone())?;
+    let response = post_json(loaded, "apply-template", body)?;
+    let prompt = response
+        .get("prompt")
+        .and_then(Value::as_str)
+        .ok_or_else(|| backend_error("/apply-template response is missing a string prompt"))?;
+    post_tokenize(
+        loaded,
+        "tokenize",
+        json!({"content": prompt, "add_special": true, "parse_special": true}),
+    )
 }
 
 fn normalize_vllm_reasoning_history(messages: &mut [Value]) -> Result<()> {
@@ -2156,17 +2274,7 @@ fn vllm_chat_tokenize_body(model: &str, request: &GenerateRequest) -> Result<Val
 }
 
 fn post_tokenize(loaded: &LoadedBackend, path: &'static str, body: Value) -> Result<Tokenization> {
-    let client = loaded.client.clone();
-    let url = endpoint_url(&loaded.base_url, path)?;
-    let response = run_async(move || async move {
-        let response = client
-            .post(url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(map_http_error)?;
-        json_response(response, path).await
-    })?;
+    let response = post_json(loaded, path, body)?;
     let tokens = response
         .get("tokens")
         .and_then(Value::as_array)
@@ -2181,6 +2289,20 @@ fn post_tokenize(loaded: &LoadedBackend, path: &'static str, body: Value) -> Res
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Tokenization { token_ids })
+}
+
+fn post_json(loaded: &LoadedBackend, path: &'static str, body: Value) -> Result<Value> {
+    let client = loaded.client.clone();
+    let url = endpoint_url(&loaded.base_url, path)?;
+    run_async(move || async move {
+        let response = client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(map_http_error)?;
+        json_response(response, path).await
+    })
 }
 
 fn get_identity_json(
@@ -2427,7 +2549,7 @@ fn invalid(message: impl Into<String>) -> EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::time::Instant;
 
@@ -2574,6 +2696,38 @@ mod tests {
         ] {
             assert!(tokenizer.get(field).is_none());
         }
+    }
+
+    #[test]
+    fn llama_server_requires_owned_engine_and_per_slot_context_proof() {
+        let mut binding = runtime();
+        binding.implementation = "llama.cpp".into();
+        binding.implementation_version = "b13146-ade310008".into();
+        binding.native_context = 1_048_576;
+        binding.served_context = 262_144;
+        binding.max_concurrent = 1;
+        binding.server_info_checks = BTreeMap::from([
+            ("/build_info".into(), json!(binding.implementation_version)),
+            ("/total_slots".into(), json!(1)),
+            ("/default_generation_settings/n_ctx".into(), json!(262_144)),
+        ]);
+        assert!(!binding.allows_verified_attach());
+        binding.validate().unwrap();
+        for field in [
+            "/build_info",
+            "/total_slots",
+            "/default_generation_settings/n_ctx",
+        ] {
+            let mut changed = binding.clone();
+            changed.server_info_checks.remove(field);
+            assert!(changed.validate().is_err());
+        }
+        binding.served_context = 1_048_577;
+        binding.server_info_checks.insert(
+            "/default_generation_settings/n_ctx".into(),
+            json!(binding.served_context),
+        );
+        assert!(binding.validate().is_err());
     }
 
     #[test]
@@ -2837,6 +2991,16 @@ mod tests {
     }
 
     #[test]
+    fn replay_cache_proof_requires_attributable_bounded_hits() {
+        let usage = |input, cached| json!({"usage":{"prompt_tokens":input,"prompt_tokens_details":{"cached_tokens":cached}}});
+        let first = usage(2048, 0);
+        assert!(verify_replayed_usage(&first, &usage(2048, 2047)).is_ok());
+        for miss in [usage(2048, 0), usage(2048, 2049), usage(2049, 2047), json!({})] {
+            assert!(verify_replayed_usage(&first, &miss).is_err());
+        }
+    }
+
+    #[test]
     fn prefix_cache_proof_accepts_lazy_zero_baseline_but_requires_replay_increase() {
         let metric = "sglang:cached_tokens_total";
         let absent = "# HELP sglang:num_running_reqs running\nsglang:num_running_reqs 0\n";
@@ -3022,6 +3186,155 @@ mod tests {
             }),
         }));
         backend
+    }
+
+    fn llama_tokenization_test_backend(
+        exchanges: Vec<(&'static str, Value, Value)>,
+    ) -> OpenAiCompatibleBackend {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (path, expected_body, response) in exchanges {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, format!("POST /{path} HTTP/1.1\r\n"));
+                let mut content_length = None;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        content_length = Some(length.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; content_length.unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    expected_body
+                );
+                let response = response.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .unwrap();
+            }
+        });
+        llama_tokenization_backend(base_url)
+    }
+
+    fn llama_tokenization_backend(base_url: String) -> OpenAiCompatibleBackend {
+        let mut backend = identity_test_backend(base_url);
+        Arc::get_mut(backend.loaded.as_mut().unwrap())
+            .unwrap()
+            .runtime
+            .implementation = "llama.cpp".into();
+        backend
+    }
+
+    fn llama_image_request() -> GenerateRequest {
+        let mut request = GenerateRequest::new("");
+        request.messages = vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe this"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+            ]
+        })];
+        request
+    }
+
+    #[test]
+    fn llama_chat_count_posts_generation_body_once_and_counts_images() {
+        let text = GenerateRequest::new("Hello");
+        let image = llama_image_request();
+        let path = "v1/chat/completions/input_tokens";
+        let backend = llama_tokenization_test_backend(vec![
+            (
+                path,
+                chat_request_body("org/model", text.clone()).unwrap(),
+                json!({"object": "response.input_tokens", "input_tokens": 19}),
+            ),
+            (
+                path,
+                chat_request_body("org/model", image.clone()).unwrap(),
+                json!({"object": "response.input_tokens", "input_tokens": 517}),
+            ),
+            (
+                path,
+                chat_request_body("org/model", text.clone()).unwrap(),
+                json!({"input_tokens": -1}),
+            ),
+        ]);
+        assert_eq!(backend.count_request_tokens(&text).unwrap(), 19);
+        let concurrent = backend.concurrent_generation_backend().unwrap();
+        assert_eq!(concurrent.count_request_tokens(&image).unwrap(), 517);
+        assert!(backend
+            .count_request_tokens(&text)
+            .unwrap_err()
+            .to_string()
+            .contains("returned invalid input_tokens"));
+    }
+
+    #[test]
+    fn llama_chat_rejects_multimodal_ids_before_contacting_runtime() {
+        let backend = llama_tokenization_backend("http://127.0.0.1:1/".into());
+        let concurrent = backend.concurrent_generation_backend().unwrap();
+        let error = concurrent.tokenize_request(&llama_image_request()).unwrap_err();
+        assert!(matches!(error, EngineError::InvalidRequest(detail)
+            if detail.contains("does not expose token IDs for multimodal requests")));
+    }
+
+    #[test]
+    fn llama_chat_ids_use_runtime_template_and_prompt_special_tokens() {
+        let mut request = GenerateRequest::new("unused local rendering");
+        request.messages = vec![
+            json!({"role": "system", "content": "Answer briefly"}),
+            json!({"role": "user", "content": [{"type": "text", "text": "Hello"}]}),
+        ];
+        request
+            .speciality_parameters
+            .push(crate::GenerateSpecialityParameter {
+                name: "reasoning_effort".into(),
+                level: "none".into(),
+                target: GenerateSpecialityTarget::ChatTemplateKwarg,
+                native_path: "enable_thinking".into(),
+                value: json!(false),
+                max_reasoning_tokens: None,
+            });
+        let prompt = "<｜begin▁of▁sentence｜>Answer briefly<｜User｜>Hello<｜Assistant｜>";
+        let backend = llama_tokenization_test_backend(vec![
+            (
+                "apply-template",
+                chat_request_body("org/model", request.clone()).unwrap(),
+                json!({"prompt": prompt}),
+            ),
+            (
+                "tokenize",
+                json!({"content": prompt, "add_special": true, "parse_special": true}),
+                json!({"tokens": [100, 203, 7]}),
+            ),
+            (
+                "tokenize",
+                json!({"content": "Hello", "add_special": false, "parse_special": true}),
+                json!({"tokens": [203]}),
+            ),
+        ]);
+        assert_eq!(
+            backend.tokenize_request(&request).unwrap().token_ids,
+            [100, 203, 7]
+        );
+        assert_eq!(backend.tokenize("Hello").unwrap().token_ids, [203]);
     }
 
     #[test]

@@ -1,0 +1,46 @@
+{
+  "date_utc": "2026-12-11",
+  "test_type": "private_runtime_probes",
+  "snapshot_manifest_sha256": "1e046e8876f9c9092cbba0eb78093bd7d193c6df4100d67417a19c203f5c97c0",
+  "server_library_sha256": "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94",
+  "runtime_build": "b13151-f7c9e791e",
+  "runtime_context": 262144,
+  "checkpoint_context": 1048576,
+  "slots": 1,
+  "images": {
+    "red": {
+      "expected": "red",
+      "answer": "red",
+      "count": 203,
+      "generation_prompt_tokens": 203
+    },
+    "blue": {
+      "expected": "blue",
+      "answer": "blue",
+      "count": 203,
+      "generation_prompt_tokens": 203
+    }
+  },
+  "effort_prompt_sha256": {
+    "1": "9c9603c0bf744194c7772c3c229cf200136a1f140703dec825609d425ab7d160",
+    "50": "a5b1e7c171aa6bf87e7d8e2719681c6ec7bc7927c2bffd05cfe84b3d4188e8d5",
+    "75": "f50d1801abbb30273e1aa3cd09a5fe3621666c41c50df148d8d3542e55dd960a",
+    "100": "a6c6257a57ae1db804d5ec23bb8c148329ec4f23a7939d50690d55717dd9825b",
+    "low": "a5b1e7c171aa6bf87e7d8e2719681c6ec7bc7927c2bffd05cfe84b3d4188e8d5",
+    "high": "f50d1801abbb30273e1aa3cd09a5fe3621666c41c50df148d8d3542e55dd960a",
+    "max": "a6c6257a57ae1db804d5ec23bb8c148329ec4f23a7939d50690d55717dd9825b",
+    "off": "02717187f83268caa92397ede13268713a33887704111d2617ad89fb9e381d1e"
+  },
+  "cache": {
+    "prompt_tokens": 2409,
+    "first_cached": 1,
+    "repeat_cached": 2405
+  },
+  "tool": {
+    "finish_reason": "tool_calls",
+    "function": {
+      "name": "check_status",
+      "arguments": "{\"unit\":\"blue\"}"
+    }
+  }
+}

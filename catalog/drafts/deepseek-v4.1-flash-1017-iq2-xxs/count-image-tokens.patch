@@ -1,0 +1,14 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 65a1077..a0f9966 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -7281,7 +7281,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
+     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
+     size_t n_tokens;
+     if (ctx_server.mctx != nullptr) {
+-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
++        // Count with the generation preprocessor. Some projectors inspect decoded pixels.
++        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt).size();
+     } else {
+         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+     }
