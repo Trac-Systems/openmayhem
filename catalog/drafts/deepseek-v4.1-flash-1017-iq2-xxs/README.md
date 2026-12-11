@@ -15,6 +15,10 @@ The runtime candidate is the upstream Linux amd64 CUDA container at `ghcr.io/ggm
 | Context and cache | Advertise the actual per-slot limit and retain the prefix across turns | Verify context admission, repeat attribution, GPU and host memory after loading the projector |
 | Operator settings | One GPU, one slot, pinned build, verified files and a measured host memory budget | Core must own and identify the runtime; other backends retain their signed profiles |
 
+The draft contract for Chat Completions, Responses, Completions and HF multimodal chat accepts `chat_template_kwargs.reasoning_effort` as a JSON integer from 1 through 100 and `chat_template_kwargs.enable_thinking` as a boolean. The top-level `reasoning_effort` string still accepts `off`, `low`, `high` and `max`. Omitting the controls uses `high` (75). Setting `enable_thinking` to `false` works by itself or alongside `off`. An explicit preset can accompany an integer only when both select the same effort. Contradictory controls return a request error.
+
+Core uses the existing signed speciality levels for provider routing and voucher checks. Integers 1–50 select `low`, 51–75 select `high` and 76–100 select `max`. The normalized request retains the original integer for the provider's chat template.
+
 The private comparison produced 293 seconds cold prefill at 260,834 tokens and a 0.365-second first token on prefix reuse. These are comparison measurements. Release proof requires the signed native binding, independent verifier evidence, price anchors and confirmed paid settlement.
 
 [Creator card and reference encoder](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/08c8657f02291e11b6f6b63e0e16014f8e748518) · [Quantizer instructions and projector](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF/tree/65d53bc8be65123e255ff02f3ded958b6dbf54fd)
@@ -28,3 +32,15 @@ The reference build uses the pinned upstream source commit above on Ubuntu 24.04
 The corrected runtime passed both color tests. Each image cost 203 input tokens in the runtime's usage report, matching the count before generation. A repeated 2,409-token text prompt reported 2,405 cached tokens. A tool request returned a structured call and the expected arguments. The [runtime probe results](runtime-probe-results.json) retain the observations.
 
 Paid verification must compare the accepted input, cached-input and output rates with the signed receipt and the settled charge. The engine's prefix-cache counter alone cannot prove a discount. Core's existing native provider receipt uses canonical input units, which can differ from tokenizer counts. See [the Core prefix-cache billing description](../../../crates/mayhem-engine/PREFIX_CACHING.md).
+
+## Opening prices
+
+On December 11, 2026 at 03:50 UTC, OpenRouter’s public model list returned the following rates for its standard `deepseek/deepseek-v4.1-flash-1017` entry. The owner selected 30% of each for the opening Tier 1 schedule. The references are a launch snapshot. Subsequent market prices can move under OpenMayhem’s usual pricing rules. [OpenRouter model API](https://openrouter.ai/api/v1/models) · [DeepSeek V4.1 Flash 1017](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017)
+
+| USD per million tokens | OpenRouter | OpenMayhem Tier 1 |
+| --- | ---: | ---: |
+| Input | 0.045 | 0.0135 |
+| Cached input | 0.0025 | 0.00075 |
+| Output | 0.25 | 0.075 |
+
+The [opening rate map](initial-rate-map.json) encodes those three prices in atto-USD per thousand units. The [verified mirror](https://huggingface.co/TracNetwork/mayhem-catalog-DeepSeek-V4.1-Flash-1017-IQ2-XXS/tree/4fb94fe68fe3ceeed31baeccb27e3356ad5fb44b) contains the seven weight/projector files, patched server library, recipe, manifest and both licenses. Core computed snapshot artifact root `f01029870c8e7b0cb92af5921b58da47758915eff89eaca3554e5ccbc35daa0e`.
