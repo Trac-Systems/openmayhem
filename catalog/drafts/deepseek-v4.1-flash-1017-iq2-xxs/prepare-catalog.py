@@ -232,7 +232,7 @@ def check_mirror(path, rows):
 
 def check_staged_upload(upload, inputs, rows):
     require(upload.is_dir() and upload.resolve() == upload.absolute(),
-            "staged upload directory must exist and have no symlink components")
+            "staged upload directory must exist without symlinks below the artifact base")
     entries = list(upload.iterdir())
     require({entry.name for entry in entries} == inputs.keys()
             and all(entry.is_file() and not entry.is_symlink() for entry in entries),
@@ -442,7 +442,7 @@ def prepare(args, scratch):
     upstream = hf_source(manifest["repo"], manifest["canonical_hf_revision"])
     if args.stage_only:
         if args.mirror_plan:
-            upload = args.artifact_base / "huggingface" / args.mirror_plan.replace("/", "_") / "main"
+            upload = args.artifact_base.resolve() / "huggingface" / args.mirror_plan.replace("/", "_") / "main"
             require(not args.output.resolve().is_relative_to(upload.resolve()),
                     "stage report must be written outside the verified upload directory")
             check_staged_upload(upload, inputs, rows)
