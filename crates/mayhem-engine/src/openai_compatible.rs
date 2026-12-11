@@ -8,9 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID as DEEPSEEK_V41_MODEL_ID;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+mod deepseek_usage;
 
 use crate::{
     verify_artifact, CancellationToken, ConcurrentGenerationBackend, EngineBackend, EngineError,
@@ -81,7 +84,8 @@ fn log_native_response_shape(shape: NativeResponseShape) {
     );
 }
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(45);
-const DEEPSEEK_V41_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+const DEEPSEEK_RUNTIME_ID: &str = "llama-cpp-deepseek-v41-rtx";
+const DEEPSEEK_RUNTIME_REVISION: &str = "f7c9e791ea1695e3c3ae5912e387d707d37284d3";
 const ALLOWED_CAPABILITIES: &[&str] = &[
     "cancellation",
     "image",
@@ -1365,7 +1369,8 @@ fn generate(
     if loaded.runtime.implementation == "vllm" {
         normalize_vllm_reasoning_history(&mut request.messages)?;
     }
-    let body = chat_request_body(&loaded.runtime.served_model, request)?;
+    let native_usage = loaded.runtime.served_model == DEEPSEEK_V41_MODEL_ID;
+    let body = generation_request_body(&loaded.runtime, request)?;
     let non_reasoning_kwargs = loaded
         .runtime
         .preflight
@@ -1416,6 +1421,15 @@ fn generate(
                     break Err(error);
                 }
             }
+            Ok(StreamEvent::Usage {
+                counters,
+                final_usage,
+            }) => {
+                if let Err(error) = sink.on_native_usage(counters, final_usage) {
+                    internal_cancellation.cancel();
+                    break Err(error);
+                }
+            }
             Ok(StreamEvent::Complete(output)) => break Ok(output),
             Ok(StreamEvent::Error(error)) => break Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1429,6 +1443,23 @@ fn generate(
     internal_cancellation.cancel();
     if worker.join().is_err() && result.is_ok() {
         return Err(backend_error("stream worker panicked"));
+    }
+    if native_usage && cancellation.is_cancelled() {
+        // The worker can parse an SSE frame just before cancellation reaches the
+        // caller. Preserve the latest validated counters without delivering text.
+        if let Some((counters, final_usage)) = events_rx
+            .try_iter()
+            .filter_map(|event| match event {
+                StreamEvent::Usage {
+                    counters,
+                    final_usage,
+                } => Some((counters, final_usage)),
+                _ => None,
+            })
+            .last()
+        {
+            sink.on_native_usage(counters, final_usage)?;
+        }
     }
     result
 }
@@ -1467,9 +1498,21 @@ fn openai_compatible_pseudo_token_id(kind: StreamTextKind, text: &str) -> i32 {
 }
 
 enum StreamEvent {
-    Text { kind: StreamTextKind, text: String },
+    Text {
+        kind: StreamTextKind,
+        text: String,
+    },
+    Usage {
+        counters: UsageCounters,
+        final_usage: bool,
+    },
     Complete(GenerateOutput),
     Error(EngineError),
+}
+
+fn uses_deepseek_stream_usage(body: &Value) -> bool {
+    body.get("return_progress") == Some(&Value::Bool(true))
+        && body.get("model").and_then(Value::as_str) == Some(DEEPSEEK_V41_MODEL_ID)
 }
 
 async fn stream_completion(
@@ -1490,7 +1533,10 @@ async fn stream_completion(
         &events,
     )
     .await?;
-    let output = if first.unexecuted_reasoning_tool_call
+    // A second native attempt can render and cache a different prompt. Leave
+    // recovery to the session layer so a single receipt keeps one input split.
+    let output = if !uses_deepseek_stream_usage(&body)
+        && first.unexecuted_reasoning_tool_call
         && first.advertised_reasoning_tool_call
         && first.output.finish_reason == FinishReason::Stop
         && non_reasoning_kwargs.get("enable_thinking") == Some(&Value::Bool(false))
@@ -1620,6 +1666,14 @@ async fn stream_completion_attempt(
     let mut bytes = response.bytes_stream();
     let mut pending = Vec::new();
     let mut collector = StreamCollector::default();
+    if uses_deepseek_stream_usage(body) {
+        let max_output = body
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| backend_error("DeepSeek request has no valid output token limit"))?;
+        collector.native_usage = Some(deepseek_usage::StreamUsage::new(max_output));
+    }
     loop {
         let next = tokio::select! {
             () = wait_cancelled(&cancellation, &internal_cancellation) => {
@@ -1629,49 +1683,50 @@ async fn stream_completion_attempt(
         };
         let Some(next) = next else { break };
         let chunk = next.map_err(map_http_error)?;
-        pending.extend_from_slice(&chunk);
-        while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-            let mut line = pending.drain(..=newline).collect::<Vec<_>>();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        if push_sse_bytes(&mut pending, &chunk, &mut collector, events)? {
+            if output_shape_diagnostics_enabled()
+                && OUTPUT_SHAPE_DIAGNOSTIC_EMITTED.load(Ordering::Relaxed)
+                    < OUTPUT_SHAPE_DIAGNOSTIC_LIMIT
+            {
+                log_native_response_shape(collector.response_shape());
             }
-            let line = std::str::from_utf8(&line)
-                .map_err(|_| backend_error("chat completion SSE line was not UTF-8"))?;
-            if let Some(data) = line.strip_prefix("data:") {
-                let data = data.trim();
-                if data == "[DONE]" {
-                    if output_shape_diagnostics_enabled()
-                        && OUTPUT_SHAPE_DIAGNOSTIC_EMITTED.load(Ordering::Relaxed)
-                            < OUTPUT_SHAPE_DIAGNOSTIC_LIMIT
-                    {
-                        log_native_response_shape(collector.response_shape());
-                    }
-                    let unexecuted_reasoning_tool_call =
-                        collector.unexecuted_reasoning_tool_call(body);
-                    let advertised_reasoning_tool_call =
-                        collector.advertised_reasoning_tool_call(body);
-                    let has_tool_calls = !collector.tool_calls.is_empty();
-                    let has_visible_content = !collector.text.trim().is_empty();
-                    let output = collector.finish(&events)?;
-                    return Ok(StreamAttempt {
-                        output,
-                        has_tool_calls,
-                        has_visible_content,
-                        unexecuted_reasoning_tool_call,
-                        advertised_reasoning_tool_call,
-                    });
-                }
-                if !data.is_empty() {
-                    let value: Value = serde_json::from_str(data).map_err(|error| {
-                        backend_error(format!("invalid chat completion SSE JSON: {error}"))
-                    })?;
-                    collector.push(value, &events)?;
-                }
-            }
+            return Ok(StreamAttempt {
+                unexecuted_reasoning_tool_call: collector.unexecuted_reasoning_tool_call(body),
+                advertised_reasoning_tool_call: collector.advertised_reasoning_tool_call(body),
+                has_tool_calls: !collector.tool_calls.is_empty(),
+                has_visible_content: !collector.text.trim().is_empty(),
+                output: collector.finish(events)?,
+            });
         }
     }
     Err(backend_error("chat completion stream ended before [DONE]"))
+}
+
+fn push_sse_bytes(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    collector: &mut StreamCollector,
+    events: &mpsc::Sender<StreamEvent>,
+) -> Result<bool> {
+    pending.extend_from_slice(bytes);
+    while let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
+        let line = pending.drain(..=newline).collect::<Vec<_>>();
+        let line = std::str::from_utf8(&line)
+            .map_err(|_| backend_error("chat completion SSE line was not UTF-8"))?;
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok(true);
+            }
+            if !data.is_empty() {
+                let value: Value = serde_json::from_str(data).map_err(|error| {
+                    backend_error(format!("invalid chat completion SSE JSON: {error}"))
+                })?;
+                collector.push(value, events)?;
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[derive(Default)]
@@ -1683,6 +1738,7 @@ struct StreamCollector {
     reasoning_closed: bool,
     tool_calls: BTreeMap<usize, ToolCallAccumulator>,
     usage: UsageCounters,
+    native_usage: Option<deepseek_usage::StreamUsage>,
     finish_reason: Option<FinishReason>,
     native_finish_reason: Option<&'static str>,
 }
@@ -1771,7 +1827,24 @@ impl StreamCollector {
     }
 
     fn push(&mut self, value: Value, events: &mpsc::Sender<StreamEvent>) -> Result<()> {
-        if let Some(usage) = value.get("usage") {
+        if let Some(native_usage) = &mut self.native_usage {
+            if let Some((counters, final_usage)) = native_usage.observe(&value)? {
+                if final_usage
+                    && counters.completion_tokens == 0
+                    && self.generation_timing.is_some()
+                {
+                    return Err(backend_error(
+                        "DeepSeek reported zero generated tokens after output",
+                    ));
+                }
+                events
+                    .send(StreamEvent::Usage {
+                        counters,
+                        final_usage,
+                    })
+                    .map_err(|_| EngineError::Cancelled)?;
+            }
+        } else if let Some(usage) = value.get("usage") {
             self.usage = parse_usage(usage);
         }
         for choice in value
@@ -1907,6 +1980,11 @@ impl StreamCollector {
     }
 
     fn finish(mut self, events: &mpsc::Sender<StreamEvent>) -> Result<GenerateOutput> {
+        if let Some(native_usage) = &self.native_usage {
+            self.usage = native_usage
+                .final_usage
+                .ok_or_else(|| backend_error("DeepSeek stream ended without final native usage"))?;
+        }
         self.close_reasoning(events)?;
         let mut output = mayhem_proto::openai_compatible_canary_output(&self.reasoning, &self.text);
         if !self.tool_calls.is_empty() {
@@ -1940,6 +2018,26 @@ impl StreamCollector {
             finish_reason: self.finish_reason.unwrap_or(FinishReason::Stop),
         })
     }
+}
+
+fn generation_request_body(
+    runtime: &OpenAiCompatibleRuntimeBinding,
+    request: GenerateRequest,
+) -> Result<Value> {
+    let mut body = chat_request_body(&runtime.served_model, request)?;
+    if runtime.served_model == DEEPSEEK_V41_MODEL_ID {
+        if runtime.implementation != "llama.cpp"
+            || runtime.runtime_id != DEEPSEEK_RUNTIME_ID
+            || runtime.runtime_revision != DEEPSEEK_RUNTIME_REVISION
+        {
+            return Err(invalid(
+                "DeepSeek native accounting requires the pinned llama.cpp runtime",
+            ));
+        }
+        body["return_progress"] = json!(true);
+        body["timings_per_token"] = json!(true);
+    }
+    Ok(body)
 }
 
 fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
@@ -2513,6 +2611,7 @@ fn parse_usage(value: &Value) -> UsageCounters {
         prompt_tokens: u32_field("prompt_tokens"),
         completion_tokens: u32_field("completion_tokens"),
         total_tokens: u32_field("total_tokens"),
+        cached_prompt_tokens: None,
         reasoning_tokens,
         vision_tokens,
         audio_tokens: value
@@ -3713,6 +3812,152 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_sse_reports_exact_prefill_and_generated_usage() {
+        let mut collector = StreamCollector {
+            native_usage: Some(deepseek_usage::StreamUsage::new(32)),
+            ..StreamCollector::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let role = json!([{"index":0,"delta":{"role":"assistant","content":null}}]);
+        let progress = |processed, evaluated| {
+            json!({
+                "choices": role,
+                "prompt_progress": {"total":2409,"cache":2405,"processed":processed,"time_ms":3},
+                "timings": {"cache_n":2405,"prompt_n":evaluated,"predicted_n":0},
+                "usage": null,
+            })
+        };
+        let frames = [
+            progress(2405, 0),
+            progress(2409, 2), // The prompt cursor is ahead of actual evaluation.
+            progress(2409, 4),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":"réflexion"}}],
+                "timings":{"cache_n":2405,"prompt_n":4,"predicted_n":5}}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1",
+                "function":{"name":"check_status","arguments":"{\"unit\":"}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,
+                "function":{"arguments":"\"blue\"}"}}]}}],
+                "timings":{"cache_n":2405,"prompt_n":4,"predicted_n":11}}),
+            json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[],"usage":{"prompt_tokens":2409,"completion_tokens":13,"total_tokens":2422,
+                "prompt_tokens_details":{"cached_tokens":2405}},
+                "timings":{"cache_n":2405,"prompt_n":4,"predicted_n":13}}),
+        ];
+        let stream = frames
+            .iter()
+            .map(|frame| format!("data: {frame}\r\n\r\n"))
+            .collect::<String>()
+            + "data: [DONE]\r\n\r\n";
+        let mut pending = Vec::new();
+        let mut done = false;
+        // Single-byte fragments split both SSE framing and multibyte reasoning.
+        for byte in stream.bytes() {
+            if push_sse_bytes(&mut pending, &[byte], &mut collector, &sender).unwrap() {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        let output = collector.finish(&sender).unwrap();
+        assert!(output.text.contains("réflexion"));
+        assert!(output.text.contains("check_status"));
+        assert_eq!(output.usage.cached_prompt_tokens, Some(2405));
+        assert_eq!(output.usage.completion_tokens, 13);
+        assert_eq!(output.usage.total_tokens, 2422);
+        assert_eq!(output.usage.reasoning_tokens, 0);
+
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            StreamEvent::Usage {
+                counters: UsageCounters {
+                    prompt_tokens: 2409,
+                    cached_prompt_tokens: Some(2405),
+                    completion_tokens: 0,
+                    ..
+                },
+                final_usage: false,
+            }
+        ));
+        let snapshots: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                StreamEvent::Usage {
+                    counters,
+                    final_usage,
+                } => Some((counters.completion_tokens, final_usage)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(snapshots, [(5, false), (11, false), (13, true)]);
+    }
+
+    #[test]
+    fn deepseek_generation_requests_enable_native_measures_on_the_pinned_runtime() {
+        let mut runtime = runtime();
+        let request = GenerateRequest::new("cached request").with_max_new_tokens(32);
+        let ordinary = generation_request_body(&runtime, request.clone()).unwrap();
+        assert!(ordinary.get("return_progress").is_none());
+        assert!(ordinary.get("timings_per_token").is_none());
+
+        runtime.served_model = DEEPSEEK_V41_MODEL_ID.to_owned();
+        runtime.implementation = "llama.cpp".to_owned();
+        runtime.runtime_id = DEEPSEEK_RUNTIME_ID.to_owned();
+        assert!(generation_request_body(&runtime, request.clone()).is_err());
+        runtime.runtime_revision = DEEPSEEK_RUNTIME_REVISION.to_owned();
+        let body = generation_request_body(&runtime, request).unwrap();
+        assert_eq!(body["return_progress"], true);
+        assert_eq!(body["timings_per_token"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert_eq!(body["max_tokens"], 32);
+    }
+
+    #[test]
+    fn deepseek_sse_without_final_usage_cannot_complete() {
+        let mut collector = StreamCollector {
+            native_usage: Some(deepseek_usage::StreamUsage::new(32)),
+            ..StreamCollector::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let mut pending = Vec::new();
+        assert!(push_sse_bytes(
+            &mut pending,
+            b"data: {\"choices\":[],\"usage\":null}\n\ndata: [DONE]\n\n",
+            &mut collector,
+            &sender,
+        )
+        .unwrap());
+        assert!(collector.finish(&sender).is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn deepseek_sse_rejects_zero_generated_tokens_after_output() {
+        let mut collector = StreamCollector {
+            native_usage: Some(deepseek_usage::StreamUsage::new(32)),
+            ..StreamCollector::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        collector
+            .push(
+                json!({"choices":[{"index":0,"delta":{"content":"hi"}}]}),
+                &sender,
+            )
+            .unwrap();
+        assert!(collector
+            .push(
+                json!({"choices":[],"usage":{
+                    "prompt_tokens":2409,"completion_tokens":0,"total_tokens":2409,
+                    "prompt_tokens_details":{"cached_tokens":2405},
+                }}),
+                &sender
+            )
+            .is_err());
+        assert!(!receiver
+            .try_iter()
+            .any(|event| matches!(event, StreamEvent::Usage { .. })));
+    }
+
+    #[test]
     fn actual_http_stream_retains_split_utf8_and_sse_boundaries() {
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Grüße\"}}]}\n\n";
         let bytes = line.as_bytes();
@@ -3751,6 +3996,7 @@ mod tests {
             match event {
                 StreamEvent::Text { text: part, .. } => text.push_str(&part),
                 StreamEvent::Complete(output) => complete = Some(output),
+                StreamEvent::Usage { .. } => panic!("unexpected native usage event"),
                 StreamEvent::Error(error) => panic!("unexpected stream error: {error}"),
             }
         }
@@ -3797,6 +4043,7 @@ mod tests {
             match event {
                 StreamEvent::Text { text, .. } => streamed.push_str(&text),
                 StreamEvent::Complete(output) => complete = Some(output),
+                StreamEvent::Usage { .. } => panic!("unexpected native usage event"),
                 StreamEvent::Error(error) => panic!("unexpected stream error: {error}"),
             }
         }

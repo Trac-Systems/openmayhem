@@ -1550,6 +1550,9 @@ pub struct UsageCounters {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    /// Native cached tokens within prompt_tokens. None means the runtime did not attest a split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u32>,
     #[serde(default)]
     pub reasoning_tokens: u32,
     #[serde(default)]
@@ -1565,6 +1568,7 @@ impl UsageCounters {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            cached_prompt_tokens: None,
             reasoning_tokens: 0,
             vision_tokens: 0,
             audio_tokens: 0,
@@ -1598,6 +1602,11 @@ impl fmt::Display for FinishReason {
 
 pub trait TokenSink {
     fn on_token(&mut self, chunk: TokenChunk) -> Result<()>;
+
+    /// Request-local native usage after prefill or in the terminal usage frame.
+    fn on_native_usage(&mut self, _usage: UsageCounters, _final_usage: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<F> TokenSink for F

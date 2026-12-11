@@ -64110,6 +64110,10 @@ impl ProviderSessionResponder for DeterministicProviderSessionResponder {
         cancellation: &CancellationToken,
     ) -> Result<ProviderSessionOutput> {
         cancellation.check().context("provider request cancelled")?;
+        ensure!(
+            terms.model_id != managed_openai_compatible::deepseek::MODEL_ID,
+            "DeepSeek provider requests require native usage evidence"
+        );
         Ok(provider_session_response(terms, body))
     }
 }
@@ -86646,11 +86650,13 @@ where
                             .saturating_add(output.reasoning_evidence.len()),
                         tools: Some(output.tools.len()),
                     };
-                    provider_session_output_result(normalize_provider_visible_output_usage(
-                        &body,
-                        &mut output,
-                    ))
-                    .map_err(|error| with_provider_output_diagnostic(error, diagnostic))?;
+                    if terms.model_id != managed_openai_compatible::deepseek::MODEL_ID {
+                        provider_session_output_result(normalize_provider_visible_output_usage(
+                            &body,
+                            &mut output,
+                        ))
+                        .map_err(|error| with_provider_output_diagnostic(error, diagnostic))?;
+                    }
                     cancellation
                         .check()
                         .context("provider request cancelled before response publication")?;
@@ -86716,12 +86722,13 @@ where
                         )
                         .await
                         {
-                            Ok(receipt) => {
+                            Ok(Some(receipt)) => {
                                 lock_provider_protection(protection).record_usage(
                                     &receipt.body.usage,
                                     receipt.body.au_owed_cum,
                                 );
                             }
+                            Ok(None) => {}
                             Err(settlement_error) => provider_session_debug(format!(
                                 "client-disconnect settlement failed for session {session_id}: {settlement_error:#}"
                             )),
@@ -86759,7 +86766,7 @@ where
                     let error_message = provider_response_error_message(&err);
                     let (usage, attribution, receipt_seq) = live_stream
                         .as_ref()
-                        .map(ProviderSessionLiveStream::cancellation_receipt_state)
+                        .map(ProviderSessionLiveStream::failure_receipt_state)
                         .unwrap_or_else(|| (ReceiptUsage::default(), BTreeMap::new(), 1));
                     let failed_receipt = provider_failed_session_receipt(
                         terms,
@@ -86840,7 +86847,16 @@ where
             )
             .await
             {
-                Ok(receipt) => receipt,
+                Ok(ProviderSessionDelivery::Complete(receipt)) => receipt,
+                Ok(ProviderSessionDelivery::Cancelled(receipt)) => {
+                    lock_provider_protection(protection)
+                        .record_usage(&receipt.body.usage, receipt.body.au_owed_cum);
+                    sessions.remove(&session_id);
+                    pending_requests.remove(&session_id);
+                    remove_provider_session_pending_payloads(pending_payloads, &session_id);
+                    heartbeat_load.set_active_sessions(sessions, terms);
+                    return Ok(());
+                }
                 Err(err) => {
                     provider_session_debug(format!(
                         "sending response failed for session {session_id}: {err:#}"
@@ -87108,6 +87124,58 @@ struct ProviderSessionLiveStreamState {
     compute_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProviderDeepSeekUsage {
+    fresh_input: u64,
+    cached_input: u64,
+    output: u64,
+}
+
+impl ProviderDeepSeekUsage {
+    fn from_counters(counters: mayhem_engine::UsageCounters) -> Result<Self> {
+        let cached = counters
+            .cached_prompt_tokens
+            .context("missing DeepSeek native cache count")?;
+        let fresh = counters
+            .prompt_tokens
+            .checked_sub(cached)
+            .context("DeepSeek native cache count exceeds the prompt")?;
+        ensure!(
+            counters.prompt_tokens > 0
+                && counters
+                    .prompt_tokens
+                    .checked_add(counters.completion_tokens)
+                    == Some(counters.total_tokens),
+            "DeepSeek native usage counters do not reconcile"
+        );
+        Ok(Self {
+            fresh_input: u64::from(fresh),
+            cached_input: u64::from(cached),
+            output: u64::from(counters.completion_tokens),
+        })
+    }
+
+    fn prompt_tokens(self) -> u64 {
+        self.fresh_input + self.cached_input
+    }
+
+    fn receipt_usage(self) -> ReceiptUsage {
+        ReceiptUsage::text_with_cached(self.fresh_input, self.cached_input, self.output)
+    }
+
+    fn checkpoint_due(self, previous: Option<Self>, output_interval: u64) -> bool {
+        previous.is_none_or(|prior| self.output.saturating_sub(prior.output) >= output_interval)
+    }
+
+    fn attribution(self, body: &Value) -> BTreeMap<String, u64> {
+        if provider_request_supports_context_usage(body) {
+            BTreeMap::from([("context_input_tokens".to_owned(), self.prompt_tokens())])
+        } else {
+            BTreeMap::new()
+        }
+    }
+}
+
 struct ProviderSessionLiveStream<'a> {
     bridge: &'a mut ScBridgeClient,
     active: &'a ActiveProviderSession,
@@ -87122,6 +87190,8 @@ struct ProviderSessionLiveStream<'a> {
     receipt_seq: u64,
     last_checkpoint_metered_units: u64,
     last_checkpoint_reasoning_units: u64,
+    native_usage: Option<ProviderDeepSeekUsage>,
+    last_checkpoint_native_usage: Option<ProviderDeepSeekUsage>,
     first_ttft_ms: Option<u64>,
     first_token_at: Option<Instant>,
     last_token_at: Option<Instant>,
@@ -87385,6 +87455,8 @@ impl<'a> ProviderSessionLiveStream<'a> {
             receipt_seq: 1,
             last_checkpoint_metered_units: 0,
             last_checkpoint_reasoning_units: 0,
+            native_usage: None,
+            last_checkpoint_native_usage: None,
             first_ttft_ms: None,
             first_token_at: None,
             last_token_at: None,
@@ -87429,12 +87501,13 @@ impl<'a> ProviderSessionLiveStream<'a> {
         self.pending_token_ids.push(chunk.token_id);
         self.generated_tokens = self.generated_tokens.saturating_add(1);
 
-        let checkpoint_due = provider_session_checkpoint_due(
-            self.projected_metered_units(),
-            u64::MAX,
-            self.last_checkpoint_metered_units,
-            provider_session_checkpoint_tokens(self.active),
-        );
+        let checkpoint_due = self.terms.model_id != managed_openai_compatible::deepseek::MODEL_ID
+            && provider_session_checkpoint_due(
+                self.projected_metered_units(),
+                u64::MAX,
+                self.last_checkpoint_metered_units,
+                provider_session_checkpoint_tokens(self.active),
+            );
         if self.next_index == 0
             || u64::try_from(self.pending_token_ids.len()).unwrap_or(u64::MAX)
                 >= provider_session_delta_batch_tokens()
@@ -87446,58 +87519,109 @@ impl<'a> ProviderSessionLiveStream<'a> {
         if checkpoint_due {
             let usage = ReceiptUsage::text(prompt_tokens, self.delivered_metered_units);
             let usage_attribution = provider_reasoning_usage_attribution(&self.hidden_reasoning);
-            let receipt = provider_session_receipt_for_usage_attribution(
-                self.terms,
-                self.active,
-                self.body,
-                usage,
-                usage_attribution,
-                self.receipt_seq,
-                false,
-                duration_millis_u64(self.request_started.elapsed()).max(1),
-                self.runtime_keypair,
-            )
-            .context("building live provider session checkpoint receipt")?;
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    send_provider_session_receipt_frame(
-                        self.bridge,
-                        self.active,
-                        self.request_id,
-                        &receipt,
-                        "checkpoint",
-                    )
-                    .await
-                    .context("sending live checkpoint receipt")
-                })
-            })?;
-            // A successfully transmitted sequence is consumed even when its
-            // ACK is lost. A terminal recovery receipt must use a fresh
-            // sequence because the buyer may already have durably signed and
-            // queued this checkpoint before the transport failed.
-            self.receipt_seq = self.receipt_seq.saturating_add(1);
-            // Retain the transmitted high-water usage for the same reason.
-            // If the ACK is lost after the buyer persisted this checkpoint,
-            // terminal recovery at the fresh sequence must not regress usage
-            // or reasoning attribution below the durable checkpoint.
-            self.last_checkpoint_metered_units = self.delivered_metered_units;
-            self.last_checkpoint_reasoning_units =
-                metered_output_units("", &self.hidden_reasoning, &[]);
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    wait_for_provider_receipt_ack(
-                        self.bridge,
-                        self.active,
-                        &receipt,
-                        provider_session_receipt_ack_timeout(self.active),
-                        Some(self.cancellation),
-                    )
-                    .await
-                    .context("waiting for live checkpoint receipt ack")
-                })
-            })?;
+            self.send_checkpoint(usage, usage_attribution)?;
         }
         self.poll_client_disconnect()?;
+        Ok(())
+    }
+
+    fn on_native_usage(&mut self, usage: ProviderDeepSeekUsage, final_usage: bool) -> Result<()> {
+        ensure!(
+            self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID,
+            "unexpected DeepSeek native usage for another provider model"
+        );
+        let ctx = u64::from(self.active.served_ctx);
+        ensure!(
+            usage.prompt_tokens() <= ctx
+                && usage.output <= ctx - usage.prompt_tokens()
+                && usage.output <= provider_requested_max_output_tokens(self.body).unwrap_or(ctx),
+            "DeepSeek native usage exceeds the session token budget"
+        );
+        if let Some(previous) = self.native_usage {
+            ensure!(
+                usage.fresh_input == previous.fresh_input
+                    && usage.cached_input == previous.cached_input
+                    && usage.output >= previous.output,
+                "DeepSeek native usage regressed or changed its input split"
+            );
+        }
+        self.native_usage = Some(usage);
+        if self.cancellation.is_cancelled() {
+            return Ok(());
+        }
+        self.poll_client_disconnect()?;
+        if !final_usage
+            && usage.checkpoint_due(
+                self.last_checkpoint_native_usage,
+                provider_session_checkpoint_tokens(self.active),
+            )
+        {
+            self.flush_pending_delta()?;
+            self.send_checkpoint(usage.receipt_usage(), usage.attribution(self.body))?;
+        }
+        Ok(())
+    }
+
+    fn send_checkpoint(
+        &mut self,
+        usage: ReceiptUsage,
+        usage_attribution: BTreeMap<String, u64>,
+    ) -> Result<()> {
+        let output = usage.output_tokens();
+        let reasoning = usage_attribution
+            .get("reasoning_output_tokens")
+            .copied()
+            .unwrap_or(0);
+        let receipt = provider_session_receipt_for_usage_attribution(
+            self.terms,
+            self.active,
+            self.body,
+            usage,
+            usage_attribution,
+            self.receipt_seq,
+            false,
+            duration_millis_u64(self.request_started.elapsed()).max(1),
+            self.runtime_keypair,
+        )
+        .context("building live provider session checkpoint receipt")?;
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                send_provider_session_receipt_frame(
+                    self.bridge,
+                    self.active,
+                    self.request_id,
+                    &receipt,
+                    "checkpoint",
+                )
+                .await
+                .context("sending live checkpoint receipt")
+            })
+        })?;
+        // A successfully transmitted sequence is consumed even when its
+        // ACK is lost. A terminal recovery receipt must use a fresh
+        // sequence because the buyer may already have durably signed and
+        // queued this checkpoint before the transport failed.
+        self.receipt_seq = self.receipt_seq.saturating_add(1);
+        // Retain the transmitted high-water usage for the same reason.
+        // If the ACK is lost after the buyer persisted this checkpoint,
+        // terminal recovery at the fresh sequence must not regress usage
+        // or reasoning attribution below the durable checkpoint.
+        self.last_checkpoint_metered_units = output;
+        self.last_checkpoint_reasoning_units = reasoning;
+        self.last_checkpoint_native_usage = self.native_usage;
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                wait_for_provider_receipt_ack(
+                    self.bridge,
+                    self.active,
+                    &receipt,
+                    provider_session_receipt_ack_timeout(self.active),
+                    Some(self.cancellation),
+                )
+                .await
+                .context("waiting for live checkpoint receipt ack")
+            })
+        })?;
         Ok(())
     }
 
@@ -87564,6 +87688,9 @@ impl<'a> ProviderSessionLiveStream<'a> {
     }
 
     fn cancellation_receipt_state(&self) -> (ReceiptUsage, BTreeMap<String, u64>, u64) {
+        if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+            return self.native_usage_receipt_state(self.native_usage);
+        }
         let usage = if self.last_checkpoint_metered_units == 0 {
             ReceiptUsage::default()
         } else {
@@ -87578,6 +87705,23 @@ impl<'a> ProviderSessionLiveStream<'a> {
             )])
         };
         (usage, usage_attribution, self.receipt_seq)
+    }
+
+    fn failure_receipt_state(&self) -> (ReceiptUsage, BTreeMap<String, u64>, u64) {
+        if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+            return self.native_usage_receipt_state(self.last_checkpoint_native_usage);
+        }
+        self.cancellation_receipt_state()
+    }
+
+    fn native_usage_receipt_state(
+        &self,
+        usage: Option<ProviderDeepSeekUsage>,
+    ) -> (ReceiptUsage, BTreeMap<String, u64>, u64) {
+        let (usage, attribution) = usage
+            .map(|usage| (usage.receipt_usage(), usage.attribution(self.body)))
+            .unwrap_or_default();
+        (usage, attribution, self.receipt_seq)
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -87697,6 +87841,10 @@ impl<'a> ProviderSessionLiveStream<'a> {
         if frame.get("t").and_then(Value::as_str) == Some("s.close")
             && frame.get("reason").and_then(Value::as_str) == Some("client_disconnect")
         {
+            if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+                self.cancellation.cancel();
+                return Err(EngineError::Cancelled.into());
+            }
             self.send_client_disconnect_receipt()?;
             bail!("{PROVIDER_SESSION_CLIENT_DISCONNECT_ABORT}");
         }
@@ -87729,16 +87877,18 @@ impl<'a> ProviderSessionLiveStream<'a> {
     }
 
     fn into_state(self) -> Option<ProviderSessionLiveStreamState> {
-        self.streamed_any.then_some(ProviderSessionLiveStreamState {
-            next_index: self.next_index,
-            receipt_seq: self.receipt_seq,
-            last_checkpoint_metered_units: self.last_checkpoint_metered_units,
-            last_checkpoint_reasoning_units: self.last_checkpoint_reasoning_units,
-            delivered_metered_units: self.delivered_metered_units,
-            reasoning_units: metered_output_units("", &self.hidden_reasoning, &[]),
-            prompt_tokens: self.prompt_tokens,
-            compute_ms: duration_millis_u64(self.request_started.elapsed()).max(1),
-        })
+        (self.streamed_any || self.last_checkpoint_native_usage.is_some()).then_some(
+            ProviderSessionLiveStreamState {
+                next_index: self.next_index,
+                receipt_seq: self.receipt_seq,
+                last_checkpoint_metered_units: self.last_checkpoint_metered_units,
+                last_checkpoint_reasoning_units: self.last_checkpoint_reasoning_units,
+                delivered_metered_units: self.delivered_metered_units,
+                reasoning_units: metered_output_units("", &self.hidden_reasoning, &[]),
+                prompt_tokens: self.prompt_tokens,
+                compute_ms: duration_millis_u64(self.request_started.elapsed()).max(1),
+            },
+        )
     }
 }
 
@@ -87752,8 +87902,11 @@ fn provider_failed_session_receipt(
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
 ) -> Result<Option<ProviderSignedSessionReceipt>> {
+    if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID && usage.units().is_empty() {
+        return Ok(None);
+    }
     // A provider failure never invents the minimum work quantum used for a
-    // buyer cancellation. Only the last acknowledged checkpoint is billable.
+    // buyer cancellation. A transmitted checkpoint may have a durable ACK.
     // A zero-spend failure is closed through canonical reservation recovery.
     let receipt = provider_session_receipt_for_usage_attribution(
         terms,
@@ -87805,7 +87958,17 @@ async fn settle_cancelled_provider_session(
     receipt_seq: u64,
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
-) -> Result<ProviderSignedSessionReceipt> {
+) -> Result<Option<ProviderSignedSessionReceipt>> {
+    if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID && usage.units().is_empty() {
+        send_provider_session_close(
+            bridge,
+            &active.remote,
+            &active.session_id,
+            "client_disconnect_unmetered",
+        )
+        .await?;
+        return Ok(None);
+    }
     let receipt = provider_cancelled_session_receipt(
         terms,
         active,
@@ -87836,7 +87999,7 @@ async fn settle_cancelled_provider_session(
         "client_disconnect_settled",
     )
     .await?;
-    Ok(receipt)
+    Ok(Some(receipt))
 }
 
 fn provider_cancelled_session_receipt(
@@ -87849,7 +88012,14 @@ fn provider_cancelled_session_receipt(
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
 ) -> Result<ProviderSignedSessionReceipt> {
-    let usage = cancellation_settlement_usage(
+    let usage = if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+        ensure!(
+            metered_usage.prompt_tokens() > 0,
+            "missing DeepSeek cancellation usage"
+        );
+        metered_usage
+    } else {
+        cancellation_settlement_usage(
         &active.locked_rate_map,
         active.locked_per_req_au,
         active.locked_min_session_au,
@@ -87857,7 +88027,8 @@ fn provider_cancelled_session_receipt(
     )
     .context(
         "admin-locked price schedule has no nonzero fixed fee or billable cancellation quantum",
-    )?;
+        )?
+    };
     provider_session_receipt_for_usage_attribution(
         terms,
         active,
@@ -87871,6 +88042,11 @@ fn provider_cancelled_session_receipt(
     )
 }
 
+enum ProviderSessionDelivery {
+    Complete(ProviderSignedSessionReceipt),
+    Cancelled(ProviderSignedSessionReceipt),
+}
+
 async fn send_provider_session_output(
     bridge: &mut ScBridgeClient,
     active: &ActiveProviderSession,
@@ -87882,10 +88058,8 @@ async fn send_provider_session_output(
     live_stream_state: Option<ProviderSessionLiveStreamState>,
     provider_quality: Value,
     cancellation: &CancellationToken,
-) -> Result<ProviderSignedSessionReceipt> {
-    cancellation
-        .check()
-        .context("provider response delivery cancelled before publication")?;
+) -> Result<ProviderSessionDelivery> {
+    let deepseek_native = terms.model_id == managed_openai_compatible::deepseek::MODEL_ID;
     let mut index = live_stream_state
         .as_ref()
         .map(|state| state.next_index)
@@ -87899,150 +88073,179 @@ async fn send_provider_session_output(
         .as_ref()
         .map(|state| state.last_checkpoint_metered_units)
         .unwrap_or(0);
-    let mut token_ids_sent_in_deltas = live_stream_state.is_some();
-    if live_stream_state.is_none() {
-        let max_frame_bytes = provider_session_max_frame_bytes();
-        let delta_bytes = provider_session_text_delta_bytes(max_frame_bytes);
-        let parts = provider_stream_parts(&output.content, delta_bytes);
-        let reasoning_parts = provider_stream_parts(&output.reasoning_evidence, delta_bytes);
-        let token_part_count = output
-            .token_ids
-            .len()
-            .div_ceil(PROVIDER_SESSION_MAX_TOKEN_IDS_PER_DELTA);
-        let part_count = parts.len().max(reasoning_parts.len()).max(token_part_count);
-        let mut delivered_metered_bytes = 0_u64;
-        let mut delivered_reasoning_bytes = 0_u64;
-        for part_index in 0..part_count {
-            cancellation
-                .check()
-                .context("provider response delivery cancelled")?;
-            let part = parts.get(part_index).copied().unwrap_or("");
-            let reasoning_part = reasoning_parts.get(part_index).copied().unwrap_or("");
-            provider_session_debug(format!(
-                "sending content s.delta #{index} for session {} request {request_id}",
-                active.session_id
-            ));
-            let token_ids_delta =
-                provider_token_ids_delta_for_part(&output.token_ids, part_index, part_count);
-            if !token_ids_delta.is_empty() {
-                token_ids_sent_in_deltas = true;
-            }
-            let frame = provider_session_content_delta_frame(
-                request_id,
-                index,
-                part,
-                reasoning_part,
-                token_ids_delta,
-            );
-            let frame_len = provider_session_frame_json_len(&frame)?;
-            ensure!(
-                frame_len <= max_frame_bytes,
-                "content s.delta frame {frame_len} bytes exceeds session max {max_frame_bytes} bytes"
-            );
-            bridge
-                .session_send(&active.remote, &active.session_id, frame)
-                .await
-                .context("sending content s.delta")?;
-            cancellation
-                .check()
-                .context("provider response delivery cancelled")?;
-            maybe_provider_session_delta_delay(&active.session_id, request_id, index).await;
-            index = index.saturating_add(1);
-            delivered_metered_bytes = delivered_metered_bytes
-                .saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX))
-                .saturating_add(u64::try_from(reasoning_part.len()).unwrap_or(u64::MAX));
-            delivered_reasoning_bytes = delivered_reasoning_bytes
-                .saturating_add(u64::try_from(reasoning_part.len()).unwrap_or(u64::MAX));
-            let delivered_metered_units = if delivered_metered_bytes == 0 {
-                0
-            } else {
-                delivered_metered_bytes.div_ceil(VISIBLE_OUTPUT_BYTES_PER_UNIT)
-            };
-            if provider_session_checkpoint_due(
-                delivered_metered_units,
-                output.usage.output_tokens(),
-                last_checkpoint_metered_units,
-                checkpoint_tokens,
-            ) {
-                let usage = ReceiptUsage::text(output.prompt_tokens, delivered_metered_units);
-                let reasoning_units =
-                    delivered_reasoning_bytes.div_ceil(VISIBLE_OUTPUT_BYTES_PER_UNIT);
-                let usage_attribution = if reasoning_units == 0 {
-                    BTreeMap::new()
-                } else {
-                    BTreeMap::from([("reasoning_output_tokens".to_owned(), reasoning_units)])
-                };
-                let receipt = provider_session_receipt_for_usage_attribution(
-                    terms,
-                    active,
-                    body,
-                    usage,
-                    usage_attribution,
-                    receipt_seq,
-                    false,
-                    provider_session_quality_compute_ms(&provider_quality),
-                    runtime_keypair,
-                )
-                .context("building provider session checkpoint receipt")?;
-                send_provider_session_receipt_frame(
-                    bridge,
-                    active,
+    let mut token_ids_sent_in_deltas = index != 0;
+    let delivery = async {
+        cancellation
+            .check()
+            .context("provider response delivery cancelled before publication")?;
+        if index == 0 {
+            let max_frame_bytes = provider_session_max_frame_bytes();
+            let delta_bytes = provider_session_text_delta_bytes(max_frame_bytes);
+            let parts = provider_stream_parts(&output.content, delta_bytes);
+            let reasoning_parts = provider_stream_parts(&output.reasoning_evidence, delta_bytes);
+            let token_part_count = output
+                .token_ids
+                .len()
+                .div_ceil(PROVIDER_SESSION_MAX_TOKEN_IDS_PER_DELTA);
+            let part_count = parts.len().max(reasoning_parts.len()).max(token_part_count);
+            let mut delivered_metered_bytes = 0_u64;
+            let mut delivered_reasoning_bytes = 0_u64;
+            for part_index in 0..part_count {
+                cancellation
+                    .check()
+                    .context("provider response delivery cancelled")?;
+                let part = parts.get(part_index).copied().unwrap_or("");
+                let reasoning_part = reasoning_parts.get(part_index).copied().unwrap_or("");
+                provider_session_debug(format!(
+                    "sending content s.delta #{index} for session {} request {request_id}",
+                    active.session_id
+                ));
+                let token_ids_delta =
+                    provider_token_ids_delta_for_part(&output.token_ids, part_index, part_count);
+                if !token_ids_delta.is_empty() {
+                    token_ids_sent_in_deltas = true;
+                }
+                let frame = provider_session_content_delta_frame(
                     request_id,
-                    &receipt,
-                    "checkpoint",
-                )
-                .await?;
-                receipt_seq = receipt_seq.saturating_add(1);
-                wait_for_provider_receipt_ack(
-                    bridge,
-                    active,
-                    &receipt,
-                    provider_session_receipt_ack_timeout(active),
-                    Some(cancellation),
-                )
-                .await
-                .context("waiting for checkpoint receipt ack")?;
-                last_checkpoint_metered_units = delivered_metered_units;
+                    index,
+                    part,
+                    reasoning_part,
+                    token_ids_delta,
+                );
+                let frame_len = provider_session_frame_json_len(&frame)?;
+                ensure!(
+                    frame_len <= max_frame_bytes,
+                    "content s.delta frame {frame_len} bytes exceeds session max {max_frame_bytes} bytes"
+                );
+                bridge
+                    .session_send(&active.remote, &active.session_id, frame)
+                    .await
+                    .context("sending content s.delta")?;
+                cancellation
+                    .check()
+                    .context("provider response delivery cancelled")?;
+                maybe_provider_session_delta_delay(&active.session_id, request_id, index).await;
+                index = index.saturating_add(1);
+                delivered_metered_bytes = delivered_metered_bytes
+                    .saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX))
+                    .saturating_add(u64::try_from(reasoning_part.len()).unwrap_or(u64::MAX));
+                delivered_reasoning_bytes = delivered_reasoning_bytes
+                    .saturating_add(u64::try_from(reasoning_part.len()).unwrap_or(u64::MAX));
+                let delivered_metered_units = if delivered_metered_bytes == 0 {
+                    0
+                } else {
+                    delivered_metered_bytes.div_ceil(VISIBLE_OUTPUT_BYTES_PER_UNIT)
+                };
+                if !deepseek_native && provider_session_checkpoint_due(
+                    delivered_metered_units,
+                    output.usage.output_tokens(),
+                    last_checkpoint_metered_units,
+                    checkpoint_tokens,
+                ) {
+                    let usage = ReceiptUsage::text(output.prompt_tokens, delivered_metered_units);
+                    let reasoning_units =
+                        delivered_reasoning_bytes.div_ceil(VISIBLE_OUTPUT_BYTES_PER_UNIT);
+                    let usage_attribution = if reasoning_units == 0 {
+                        BTreeMap::new()
+                    } else {
+                        BTreeMap::from([("reasoning_output_tokens".to_owned(), reasoning_units)])
+                    };
+                    let receipt = provider_session_receipt_for_usage_attribution(
+                        terms,
+                        active,
+                        body,
+                        usage,
+                        usage_attribution,
+                        receipt_seq,
+                        false,
+                        provider_session_quality_compute_ms(&provider_quality),
+                        runtime_keypair,
+                    )
+                    .context("building provider session checkpoint receipt")?;
+                    send_provider_session_receipt_frame(
+                        bridge,
+                        active,
+                        request_id,
+                        &receipt,
+                        "checkpoint",
+                    )
+                    .await?;
+                    receipt_seq = receipt_seq.saturating_add(1);
+                    wait_for_provider_receipt_ack(
+                        bridge,
+                        active,
+                        &receipt,
+                        provider_session_receipt_ack_timeout(active),
+                        Some(cancellation),
+                    )
+                    .await
+                    .context("waiting for checkpoint receipt ack")?;
+                    last_checkpoint_metered_units = delivered_metered_units;
+                }
             }
         }
+
+        index = send_provider_session_artifacts(
+            bridge,
+            active,
+            request_id,
+            index,
+            &output.artifacts,
+            provider_session_max_frame_bytes(),
+            cancellation,
+        )
+        .await?;
+
+        if deepseek_native {
+            if provider_session_client_disconnect_requested(bridge, active).await? {
+                cancellation.cancel();
+            }
+        } else if let Some(state) = &live_stream_state {
+            send_provider_client_disconnect_receipt_if_requested(
+                bridge,
+                active,
+                request_id,
+                terms,
+                body,
+                state,
+                runtime_keypair,
+            )
+            .await?;
+        }
+
+        send_provider_session_final_output_frames(
+            bridge,
+            active,
+            request_id,
+            index,
+            output,
+            token_ids_sent_in_deltas,
+            &provider_quality,
+            provider_session_max_frame_bytes(),
+            cancellation,
+        )
+        .await
     }
+    .await;
 
-    index = send_provider_session_artifacts(
-        bridge,
-        active,
-        request_id,
-        index,
-        &output.artifacts,
-        provider_session_max_frame_bytes(),
-        cancellation,
-    )
-    .await?;
-
-    if let Some(state) = &live_stream_state {
-        send_provider_client_disconnect_receipt_if_requested(
+    if deepseek_native && cancellation.is_cancelled() {
+        let receipt = settle_cancelled_provider_session(
             bridge,
             active,
             request_id,
             terms,
             body,
-            state,
+            output.usage.clone(),
+            output.usage_attribution.clone(),
+            receipt_seq,
+            provider_session_quality_compute_ms(&provider_quality),
             runtime_keypair,
         )
-        .await?;
+        .await?
+        .context("validated DeepSeek output is missing cancellation usage")?;
+        return Ok(ProviderSessionDelivery::Cancelled(receipt));
     }
-
-    send_provider_session_final_output_frames(
-        bridge,
-        active,
-        request_id,
-        index,
-        output,
-        token_ids_sent_in_deltas,
-        &provider_quality,
-        provider_session_max_frame_bytes(),
-        cancellation,
-    )
-    .await?;
+    delivery?;
 
     let receipt = provider_session_receipt_for_usage_attribution(
         terms,
@@ -88057,7 +88260,7 @@ async fn send_provider_session_output(
     )
     .context("building provider session receipt")?;
     send_provider_session_receipt_frame(bridge, active, request_id, &receipt, "final").await?;
-    Ok(receipt)
+    Ok(ProviderSessionDelivery::Complete(receipt))
 }
 
 async fn send_provider_client_disconnect_receipt_if_requested(
@@ -94443,16 +94646,27 @@ fn validate_provider_session_output(
         let max_output_tokens = provider_requested_max_output_tokens(body)
             .unwrap_or(available_tokens)
             .min(available_tokens);
-        let max_visible_output_units =
-            max_output_tokens.saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN);
-        ensure!(
-            output.completion_tokens <= max_visible_output_units,
-            "provider visible output exceeded the selected session byte-derived unit budget"
-        );
-        ensure!(
-            u64::try_from(output.token_ids.len()).unwrap_or(u64::MAX) <= max_output_tokens,
-            "provider token ids exceeded the selected session token budget"
-        );
+        if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+            ensure!(
+                output.prompt_tokens > 0
+                    && output.prompt_tokens <= terms.ctx
+                    && output.usage.prompt_tokens() == output.prompt_tokens
+                    && output.usage.output_tokens() == output.completion_tokens
+                    && output.completion_tokens <= max_output_tokens,
+                "DeepSeek output exceeded the session token budget or had inconsistent usage"
+            );
+        } else {
+            let max_visible_output_units =
+                max_output_tokens.saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN);
+            ensure!(
+                output.completion_tokens <= max_visible_output_units,
+                "provider visible output exceeded the selected session byte-derived unit budget"
+            );
+            ensure!(
+                u64::try_from(output.token_ids.len()).unwrap_or(u64::MAX) <= max_output_tokens,
+                "provider token ids exceeded the selected session token budget"
+            );
+        }
         if output.finish_reason == "stop" {
             ensure!(
                 !output.content.trim().is_empty()
@@ -95258,7 +95472,12 @@ fn provider_engine_session_response_with_sampling_bounded(
     let verified = provider_verify_endpoint_request(body, expected_model_id, adapter)?;
     let endpoint_family = verified.family;
     let request_body = verified.request;
-    let protocol_prompt_tokens = provider_protocol_prompt_tokens(verified.contract, request_body)?;
+    let deepseek_native = expected_model_id == Some(managed_openai_compatible::deepseek::MODEL_ID);
+    let protocol_prompt_tokens = if deepseek_native {
+        None
+    } else {
+        provider_protocol_prompt_tokens(verified.contract, request_body)?
+    };
     if matches!(
         endpoint_family,
         mayhem_proto::ENDPOINT_OPENAI_AUDIO_TRANSCRIPTIONS
@@ -95794,14 +96013,34 @@ fn provider_engine_session_response_with_sampling_bounded(
     // Existing text models keep the established request-text estimate. A signed
     // tools-only endpoint is metered from the model-visible query and selected
     // tools so buyer and provider agree without charging transport metadata.
-    let estimated_prompt_tokens = rough_text_tokens(&provider_session_prompt_text(body, adapter));
+    let legacy_prompt_tokens = if deepseek_native {
+        0
+    } else {
+        protocol_prompt_tokens
+            .unwrap_or_else(|| rough_text_tokens(&provider_session_prompt_text(body, adapter)))
+    };
     let effective_output_limit = u64::from(request.max_new_tokens);
     if let Some(stream) = live_stream.as_deref_mut() {
         stream.stream_token_ids_are_native = backend.backend_id() != "openai-compatible";
     }
     let generated = backend.generate_with_artifacts(
         request,
-        &mut |chunk: mayhem_engine::TokenChunk| {
+        &mut ProviderChatTokenSink(|event| {
+            let chunk: TokenChunk = match event {
+                ProviderChatTokenEvent::Token(chunk) => chunk,
+                ProviderChatTokenEvent::Usage(counters, final_usage) => {
+                    if let Some(stream) = live_stream.as_deref_mut() {
+                        let result = ProviderDeepSeekUsage::from_counters(counters)
+                            .and_then(|usage| stream.on_native_usage(usage, final_usage));
+                        if let Err(error) = result {
+                            let message = format!("provider native usage stream failed: {error:#}");
+                            live_stream_error = Some(error);
+                            return Err(mayhem_engine::EngineError::InvalidConfig(message));
+                        }
+                    }
+                    return Ok(());
+                }
+            };
             if let Some(stream) = live_stream.as_deref_mut() {
                 let filtered = reasoning_stream_filter.push_split(&chunk.text);
                 let mut visible_chunk = chunk.clone();
@@ -95812,11 +96051,9 @@ fn provider_engine_session_response_with_sampling_bounded(
                 } else {
                     filtered.visible
                 };
-                if let Err(error) = stream.on_token(
-                    visible_chunk,
-                    &filtered.hidden,
-                    protocol_prompt_tokens.unwrap_or(estimated_prompt_tokens),
-                ) {
+                if let Err(error) =
+                    stream.on_token(visible_chunk, &filtered.hidden, legacy_prompt_tokens)
+                {
                     let message = format!("provider live stream failed: {error:#}");
                     live_stream_error = Some(error);
                     return Err(mayhem_engine::EngineError::InvalidConfig(message));
@@ -95824,7 +96061,7 @@ fn provider_engine_session_response_with_sampling_bounded(
             }
             token_ids.push(chunk.token_id);
             Ok(())
-        },
+        }),
         &mut |chunk: ArtifactChunk| artifact_chunks.push(chunk),
         cancellation,
     );
@@ -95920,8 +96157,7 @@ fn provider_engine_session_response_with_sampling_bounded(
         let reasoning_tokens = u64::from(output.usage.reasoning_tokens).min(completion_tokens);
         let vision_tokens = u64::from(output.usage.vision_tokens);
         let audio_tokens = u64::from(output.usage.audio_tokens);
-        let prompt_tokens = protocol_prompt_tokens.unwrap_or(estimated_prompt_tokens);
-        let billed_prompt_tokens = prompt_tokens
+        let billed_prompt_tokens = legacy_prompt_tokens
             .saturating_add(vision_tokens)
             .saturating_add(audio_tokens);
         let mut usage_attribution = BTreeMap::new();
@@ -95957,12 +96193,22 @@ fn provider_engine_session_response_with_sampling_bounded(
             mayhem_gateway::structured_schema::validate_output(&schema, &filtered_output.visible)
                 .map_err(|error| provider_session_output_error(error.to_string()))?;
         }
-        Ok(ProviderSessionOutput {
-            usage: provider_chat_receipt_usage(
-                request_body,
+        let (usage, prompt_tokens, usage_attribution) = if deepseek_native {
+            let usage = ProviderDeepSeekUsage::from_counters(output.usage)?;
+            (
+                usage.receipt_usage(),
+                usage.prompt_tokens(),
+                usage.attribution(body),
+            )
+        } else {
+            (
+                provider_chat_receipt_usage(request_body, billed_prompt_tokens, completion_tokens),
                 billed_prompt_tokens,
-                completion_tokens,
-            ),
+                usage_attribution,
+            )
+        };
+        Ok(ProviderSessionOutput {
+            usage,
             content: streamed_content.unwrap_or_else(|| {
                 if tools.is_empty() {
                     filtered_output.visible
@@ -95982,13 +96228,37 @@ fn provider_engine_session_response_with_sampling_bounded(
             transcription: None,
             artifacts,
             finish_reason,
-            prompt_tokens: billed_prompt_tokens,
+            prompt_tokens,
             completion_tokens,
             token_ids,
             usage_attribution,
         })
     })()
     .map_err(|error| with_provider_output_diagnostic(error, diagnostic))
+}
+
+enum ProviderChatTokenEvent {
+    Token(TokenChunk),
+    Usage(mayhem_engine::UsageCounters, bool),
+}
+
+struct ProviderChatTokenSink<F>(F);
+
+impl<F> mayhem_engine::TokenSink for ProviderChatTokenSink<F>
+where
+    F: FnMut(ProviderChatTokenEvent) -> mayhem_engine::Result<()>,
+{
+    fn on_token(&mut self, chunk: TokenChunk) -> mayhem_engine::Result<()> {
+        (self.0)(ProviderChatTokenEvent::Token(chunk))
+    }
+
+    fn on_native_usage(
+        &mut self,
+        counters: mayhem_engine::UsageCounters,
+        final_usage: bool,
+    ) -> mayhem_engine::Result<()> {
+        (self.0)(ProviderChatTokenEvent::Usage(counters, final_usage))
+    }
 }
 
 struct ProviderAudioTranscriptionRequest {
@@ -119708,6 +119978,126 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
+    fn deepseek_provider_signed_receipts_price_exact_prefill_and_decode() {
+        let mut terms = test_provider_session_terms();
+        terms.model_id = managed_openai_compatible::deepseek::MODEL_ID.to_owned();
+        terms.rate_map = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/initial-rate-map.json"
+        ))
+        .unwrap();
+        let active = test_active_provider_session(&terms, vec!["text".to_owned()]);
+        let body = json!({
+            "mayhem_contract":{"context_usage":1},
+            "messages":[{"role":"user","content":"cached request"}],
+        });
+        let key = RuntimeKeypair::from_seed([9; 32]);
+        let snapshot = |output| {
+            ProviderDeepSeekUsage::from_counters(mayhem_engine::UsageCounters {
+                cached_prompt_tokens: Some(2405),
+                ..mayhem_engine::UsageCounters::new(2409, output)
+            })
+            .unwrap()
+        };
+        let prefill = snapshot(0);
+        assert!(prefill.checkpoint_due(None, 8));
+        assert!(!snapshot(7).checkpoint_due(Some(prefill), 8));
+        assert!(snapshot(8).checkpoint_due(Some(prefill), 8));
+        assert!(!snapshot(13).checkpoint_due(Some(snapshot(8)), 8));
+        let checkpoint = provider_session_receipt_for_usage_attribution(
+            &terms,
+            &active,
+            &body,
+            prefill.receipt_usage(),
+            prefill.attribution(&body),
+            1,
+            false,
+            1,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            checkpoint.body.usage,
+            ReceiptUsage::text_with_cached(4, 2405, 0)
+        );
+        assert_eq!(checkpoint.body.au_owed_cum, 1_857_750_000_000);
+        assert_eq!(
+            checkpoint.body.usage_attribution,
+            BTreeMap::from([("context_input_tokens".to_owned(), 2409)])
+        );
+        assert!(!checkpoint.body.final_receipt);
+
+        assert!(provider_cancelled_session_receipt(
+            &terms,
+            &active,
+            &body,
+            ReceiptUsage::default(),
+            BTreeMap::new(),
+            1,
+            1,
+            &key,
+        )
+        .is_err());
+        assert!(provider_failed_session_receipt(
+            &terms,
+            &active,
+            &body,
+            ReceiptUsage::default(),
+            BTreeMap::new(),
+            1,
+            1,
+            &key,
+        )
+        .unwrap()
+        .is_none());
+        let interrupted = snapshot(9);
+        let cancelled = provider_cancelled_session_receipt(
+            &terms,
+            &active,
+            &body,
+            interrupted.receipt_usage(),
+            interrupted.attribution(&body),
+            2,
+            3,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            cancelled.body.usage,
+            ReceiptUsage::text_with_cached(4, 2405, 9)
+        );
+        assert_eq!(cancelled.body.au_owed_cum, 2_532_750_000_000);
+        assert!(cancelled.body.final_receipt);
+
+        let completed = snapshot(13);
+        let final_receipt = provider_session_receipt_for_usage_attribution(
+            &terms,
+            &active,
+            &body,
+            completed.receipt_usage(),
+            completed.attribution(&body),
+            2,
+            true,
+            4,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            final_receipt.body.usage,
+            ReceiptUsage::text_with_cached(4, 2405, 13)
+        );
+        assert_eq!(final_receipt.body.au_owed_cum, 2_832_750_000_000);
+        assert_eq!(final_receipt.body.seq, checkpoint.body.seq + 1);
+        assert!(final_receipt
+            .body
+            .usage
+            .is_monotonic_from(&checkpoint.body.usage));
+        assert!(
+            ProviderDeepSeekUsage::from_counters(mayhem_engine::UsageCounters::new(2409, 13))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn provider_redispatch_receipt_nets_prior_usage_and_fixed_floor() {
         let terms = test_provider_session_terms();
         let mut active = test_active_provider_session(&terms, vec!["text".to_owned()]);
@@ -124674,6 +125064,50 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             "request_invalid"
         );
         assert!(provider_response_error_message(&error).contains("8192"));
+    }
+
+    #[test]
+    fn deepseek_provider_function_returns_native_usage_and_requires_cache_evidence() {
+        let mut terms = test_provider_session_terms();
+        terms.model_id = managed_openai_compatible::deepseek::MODEL_ID.to_owned();
+        let input = json!({
+            "messages":[{"role":"user","content":"Short question"}],
+            "max_tokens": 16,
+        });
+        let mut body =
+            provider_seal_local_contract_request(&input, &terms.adapter, &terms.model_id).unwrap();
+        body["mayhem_contract"]["context_usage"] = json!(1);
+        let mut backend = FakeEngineBackend::new("One.").with_backend_id("openai-compatible");
+        backend.output.usage = mayhem_engine::UsageCounters {
+            cached_prompt_tokens: Some(2405),
+            ..mayhem_engine::UsageCounters::new(2409, 13)
+        };
+        let run = |backend: &mut FakeEngineBackend| {
+            provider_engine_session_response_with_sampling(
+                backend,
+                Some(&terms.model_id),
+                &terms.adapter,
+                &terms.sampling,
+                None,
+                &body,
+                None,
+                &CancellationToken::new(),
+            )
+        };
+        let output = run(&mut backend).unwrap();
+        validate_provider_session_output(&terms, &body, &output).unwrap();
+        assert_eq!(output.prompt_tokens, 2409);
+        assert_eq!(output.completion_tokens, 13);
+        assert_eq!(output.usage, ReceiptUsage::text_with_cached(4, 2405, 13));
+        assert_eq!(
+            output.usage_attribution,
+            BTreeMap::from([("context_input_tokens".to_owned(), 2409)])
+        );
+
+        for invalid in [None, Some(2410)] {
+            backend.output.usage.cached_prompt_tokens = invalid;
+            assert!(run(&mut backend).is_err());
+        }
     }
 
     #[test]
