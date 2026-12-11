@@ -72,6 +72,88 @@ const MUSIC_REQUEST_ALIAS_GROUPS: &[(&str, &[&str])] = &[
 
 pub const CHAT_TEMPLATE_QWEN4: &str = "qwen4";
 
+pub const DEEPSEEK_THINKING_PATHS: [&str; 3] = [
+    "chat_template_kwargs",
+    "chat_template_kwargs.enable_thinking",
+    "chat_template_kwargs.reasoning_effort",
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeepSeekReasoningEffort {
+    Off,
+    Enabled(u64),
+}
+
+impl DeepSeekReasoningEffort {
+    pub fn from_native_value(value: &Value) -> Result<Self, &'static str> {
+        match value.as_str() {
+            Some("off") => Ok(Self::Off),
+            Some("low") => Ok(Self::Enabled(50)),
+            Some("high") => Ok(Self::Enabled(75)),
+            Some("max") => Ok(Self::Enabled(100)),
+            _ => value
+                .as_u64()
+                .filter(|value| (1..=100).contains(value))
+                .map(Self::Enabled)
+                .ok_or("DeepSeek reasoning_effort must be off, low, high, max or an integer from 1 to 100"),
+        }
+    }
+
+    /// Use the next signed preset at or above the native effort for routing.
+    /// The exact integer is sent separately in the normalized endpoint request.
+    pub fn routing_level(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Enabled(1..=50) => "low",
+            Self::Enabled(51..=75) => "high",
+            Self::Enabled(_) => "max",
+        }
+    }
+}
+
+pub fn deepseek_thinking_contract(contract: &EndpointFamilyContract) -> bool {
+    DEEPSEEK_THINKING_PATHS
+        .iter()
+        .all(|path| contract.request_attribute_specs.contains_key(*path))
+}
+
+/// Interpret the explicitly supplied controls. Omission defers to the signed
+/// preset descriptor, so its default cannot conflict with a native control.
+pub fn deepseek_reasoning_effort(
+    contract: &EndpointFamilyContract,
+    preset: Option<&Value>,
+    kwargs: Option<&Value>,
+) -> Result<Option<DeepSeekReasoningEffort>, &'static str> {
+    if !deepseek_thinking_contract(contract) {
+        return Ok(None);
+    }
+    let preset = preset
+        .map(DeepSeekReasoningEffort::from_native_value)
+        .transpose()?;
+    let native = kwargs
+        .and_then(|kwargs| kwargs.get("reasoning_effort"))
+        .map(DeepSeekReasoningEffort::from_native_value)
+        .transpose()?;
+    if preset
+        .zip(native)
+        .is_some_and(|(preset, native)| preset != native)
+    {
+        return Err("reasoning_effort conflicts with chat_template_kwargs.reasoning_effort");
+    }
+    let enabled = kwargs
+        .and_then(|kwargs| kwargs.get("enable_thinking"))
+        .and_then(Value::as_bool);
+    use DeepSeekReasoningEffort::{Enabled, Off};
+    match (enabled, native.or(preset)) {
+        (Some(false), Some(Enabled(_))) | (Some(true), Some(Off)) => {
+            Err("chat_template_kwargs.enable_thinking conflicts with reasoning_effort")
+        }
+        (Some(false), None) => Ok(Some(Off)),
+        (Some(true), None) => Ok(Some(Enabled(75))),
+        (_, effort) => Ok(effort),
+    }
+}
+
 /// Apply the pinned Qwen4 encoder's effort/enable precedence. A missing
 /// result leaves the model's signed default in effect.
 pub fn qwen4_reasoning_effort<'a>(
@@ -4367,6 +4449,18 @@ pub fn validate_endpoint_request(
     )
     .err()
     .unwrap_or_default();
+    if violations.is_empty() {
+        if let Err(reason) = deepseek_reasoning_effort(
+            contract,
+            request.get("reasoning_effort"),
+            request.get("chat_template_kwargs"),
+        ) {
+            violations.push(EndpointContractViolation {
+                path: "chat_template_kwargs".to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+    }
     if matches!(
         contract.family.as_str(),
         ENDPOINT_OPENAI_IMAGE_GENERATIONS | ENDPOINT_OPENAI_VIDEOS

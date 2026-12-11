@@ -19272,6 +19272,11 @@ fn calibration_endpoint_attribute_is_handled(
     path: &str,
     _request: &Value,
 ) -> bool {
+    if mayhem_proto::deepseek_thinking_contract(contract)
+        && mayhem_proto::DEEPSEEK_THINKING_PATHS.contains(&path)
+    {
+        return true;
+    }
     if contract
         .speciality_mappings
         .values()
@@ -27511,8 +27516,8 @@ fn calibration_chat_resource_items(
     body: &Value,
 ) -> Result<BTreeMap<String, CanaryCalibrationResourceItem>> {
     let mut resources = BTreeMap::new();
-    let qwen4 =
-        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
+    let inline_mp4 = body.get("model").and_then(Value::as_str)
+        .is_some_and(mayhem_proto::uses_inline_mp4_frame_count);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -27578,9 +27583,9 @@ fn calibration_chat_resource_items(
                         .or_else(|| part.get("video_url"))
                         .or_else(|| part.get("input_video"))
                         .unwrap_or(part);
-                    if qwen4 {
+                    if inline_mp4 {
                         let (bytes, frames) =
-                            mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+                            mayhem_proto::validated_inline_mp4_video(video, u64::MAX, u64::MAX)
                                 .map_err(anyhow::Error::msg)?;
                         add_calibration_resource_item(&mut resources, "video", "frame", bytes, frames)?;
                         continue;
@@ -84427,6 +84432,8 @@ fn provider_request_speciality_selection(
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let mut selected = BTreeMap::new();
     let qwen4_effort = provider_qwen4_effort(adapter, body)?;
+    let deepseek_effort = provider_deepseek_effort(contract, body)?
+        .map(|effort| Value::from(effort.routing_level()));
     for descriptor in &adapter.specialities {
         let mapping = contract
             .speciality_mappings
@@ -84437,10 +84444,14 @@ fn provider_request_speciality_selection(
                     descriptor.name
                 )
             })?;
-        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
-            && descriptor.name == "reasoning_effort"
-        {
-            qwen4_effort.as_ref()
+        let submitted = if descriptor.name == "reasoning_effort" {
+            if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4 {
+                qwen4_effort.as_ref()
+            } else {
+                deepseek_effort
+                    .as_ref()
+                    .or_else(|| provider_request_path_value(body, &mapping.request_path))
+            }
         } else {
             provider_request_path_value(body, &mapping.request_path)
         };
@@ -84475,6 +84486,18 @@ fn provider_qwen4_effort(adapter: &catalog::CatalogAdapter, body: &Value) -> Res
         body.get("enable_thinking").and_then(Value::as_bool),
     )
     .map(|effort| effort.map(Value::from))
+    .map_err(provider_session_request_error)
+}
+
+fn provider_deepseek_effort(
+    contract: &mayhem_proto::EndpointFamilyContract,
+    body: &Value,
+) -> Result<Option<mayhem_proto::DeepSeekReasoningEffort>> {
+    mayhem_proto::deepseek_reasoning_effort(
+        contract,
+        body.get("reasoning_effort"),
+        body.get("chat_template_kwargs"),
+    )
     .map_err(provider_session_request_error)
 }
 
@@ -84563,8 +84586,8 @@ struct ProviderChatMediaStats {
 fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
     let mut stats = ProviderChatMediaStats::default();
     let mut media_parts = 0_u64;
-    let qwen4 =
-        body.get("model").and_then(Value::as_str) == Some(mayhem_proto::QWEN4_NATIVE_MODEL_ID);
+    let inline_mp4 = body.get("model").and_then(Value::as_str)
+        .is_some_and(mayhem_proto::uses_inline_mp4_frame_count);
     for message in body
         .get("messages")
         .and_then(Value::as_array)
@@ -84605,8 +84628,8 @@ fn provider_chat_media_stats(body: &Value) -> Result<ProviderChatMediaStats> {
                     let video = part
                         .get("video")
                         .context("video content is missing video")?;
-                    let (bytes, frames) = if qwen4 {
-                        mayhem_proto::validated_qwen4_inline_video(
+                    let (bytes, frames) = if inline_mp4 {
+                        mayhem_proto::validated_inline_mp4_video(
                             video,
                             MAX_PROVIDER_MODALITY_ITEM_BYTES,
                             MAX_PROVIDER_MODALITY_ITEM_UNITS,
@@ -97065,18 +97088,23 @@ fn provider_engine_speciality_parameters(
         .with_context(|| format!("catalog adapter has no endpoint family {endpoint_family}"))?;
     let selected = body.get("specialities").and_then(Value::as_object);
     let qwen4_effort = provider_qwen4_effort(adapter, body)?;
+    let deepseek_effort = provider_deepseek_effort(contract, body)?;
+    let deepseek_level = deepseek_effort.map(|effort| Value::from(effort.routing_level()));
     let mut parameters = Vec::new();
     let mut reasoning_output_cap = None;
     for descriptor in &adapter.specialities {
-        let submitted = if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4
-            && descriptor.name == "reasoning_effort"
-        {
+        let submitted = if descriptor.name != "reasoning_effort" {
+            selected
+                .and_then(|values| values.get(&descriptor.name))
+                .or_else(|| body.get(&descriptor.name))
+        } else if adapter.chat_template_id == mayhem_proto::CHAT_TEMPLATE_QWEN4 {
             qwen4_effort
                 .as_ref()
                 .or_else(|| selected.and_then(|values| values.get(&descriptor.name)))
         } else {
-            selected
-                .and_then(|values| values.get(&descriptor.name))
+            deepseek_level
+                .as_ref()
+                .or_else(|| selected.and_then(|values| values.get(&descriptor.name)))
                 .or_else(|| body.get(&descriptor.name))
         };
         let selection = provider_speciality_level(descriptor, submitted).with_context(|| {
@@ -97116,12 +97144,18 @@ fn provider_engine_speciality_parameters(
                 GenerateSpecialityTarget::BackendParameter
             }
         };
+        let value = match (descriptor.name.as_str(), deepseek_effort) {
+            ("reasoning_effort", Some(mayhem_proto::DeepSeekReasoningEffort::Enabled(effort))) => {
+                json!(effort)
+            }
+            _ => level.native_value.clone(),
+        };
         parameters.push(GenerateSpecialityParameter {
             name: descriptor.name.clone(),
             level: level.name.clone(),
             target,
             native_path: mapping.native_path.clone(),
-            value: level.native_value.clone(),
+            value,
             max_reasoning_tokens: level.max_reasoning_tokens,
         });
         if descriptor.name == "reasoning_effort" {
@@ -112580,6 +112614,29 @@ status: linked
     }
 
     #[test]
+    fn deepseek_video_fixture_has_consistent_calibration_and_provider_frame_counts() {
+        let suite: Value = serde_json::from_str(include_str!(
+            "../../../catalog/canaries/canary-deepseek-v41-flash-1017-iq2-xxs-v1.json"
+        )).unwrap();
+        let prompt = suite["prompts"].as_array().unwrap().iter()
+            .find(|row| row["id"] == "ds41-video-understanding").unwrap();
+        let mut body = json!({
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "messages": prompt["messages"],
+        });
+        let resources = calibration_chat_resource_items(&body).unwrap();
+        let provider = provider_chat_media_stats(&body).unwrap();
+        assert_eq!(provider.video_count, 1);
+        assert!(provider.video_max_frames > 0);
+        assert_eq!(resources["video"].item_units, provider.video_max_frames);
+        assert_eq!(resources["video"].item_bytes, provider.video_max_bytes);
+        let parts = body["messages"][0]["content"].as_array_mut().unwrap();
+        parts.iter_mut().find(|p| p["type"] == "video").unwrap()["video"]["num_frames"] = json!(1);
+        assert!(calibration_chat_resource_items(&body).is_err());
+        assert!(provider_chat_media_stats(&body).is_err());
+    }
+
+    #[test]
     fn calibration_resource_preflight_runs_before_backend_loading() {
         let document: CanarySetDocument = serde_json::from_value(json!({
             "set_id": "preflight-test",
@@ -119992,6 +120049,167 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert_eq!(request.frequency_penalty, Some(-0.5));
         assert_eq!(request.presence_penalty, Some(1.5));
         assert_eq!(request.seed, Some(77));
+    }
+
+    #[test]
+    fn deepseek_signed_thinking_controls_reach_provider_translation() {
+        use mayhem_gateway::openai::normalize_endpoint_request_for_provider;
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        let adapter: catalog::CatalogAdapter =
+            serde_json::from_value(surface["adapter"].clone()).unwrap();
+        let model = managed_openai_compatible::deepseek::MODEL_ID;
+        for contract in &adapter.endpoint_families {
+            let family = contract.family.as_str();
+            let cases = mayhem_proto::generate_endpoint_calibration_cases(contract).unwrap();
+            for case in cases.iter().filter(|case| {
+                case.attributes
+                    .iter()
+                    .any(|path| path.starts_with("chat_template_kwargs"))
+            }) {
+                let body =
+                    mayhem_proto::materialize_endpoint_calibration_request(case, &BTreeMap::new())
+                        .unwrap();
+                let normalized = normalize_endpoint_request_for_provider(contract, &body);
+                assert_eq!(
+                    normalized.is_ok(),
+                    case.expect_accept,
+                    "{}: {normalized:?}",
+                    case.case_id
+                );
+            }
+            let baseline = match family {
+                mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS => {
+                    json!({"model":model,"prompt":"Hello"})
+                }
+                mayhem_proto::ENDPOINT_OPENAI_RESPONSES => json!({"model":model,"input":"Hello"}),
+                _ => json!({"model":model,"messages":[{"role":"user","content":"Hello"}]}),
+            };
+            let request = |fields: Value| {
+                let mut body = baseline.clone();
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                body
+            };
+            for (fields, level, native) in [
+                (json!({}), "high", json!("high")),
+                (json!({"reasoning_effort":"off"}), "off", json!("off")),
+                (json!({"reasoning_effort":"low"}), "low", json!(50)),
+                (json!({"reasoning_effort":"high"}), "high", json!(75)),
+                (json!({"reasoning_effort":"max"}), "max", json!(100)),
+                (
+                    json!({"chat_template_kwargs":{"enable_thinking":false}}),
+                    "off",
+                    json!("off"),
+                ),
+                (
+                    json!({"chat_template_kwargs":{"enable_thinking":true}}),
+                    "high",
+                    json!(75),
+                ),
+                (
+                    json!({"chat_template_kwargs":{"reasoning_effort":1}}),
+                    "low",
+                    json!(1),
+                ),
+                (
+                    json!({"chat_template_kwargs":{"reasoning_effort":63}}),
+                    "high",
+                    json!(63),
+                ),
+                (
+                    json!({"chat_template_kwargs":{"reasoning_effort":76}}),
+                    "max",
+                    json!(76),
+                ),
+                (
+                    json!({"chat_template_kwargs":{"reasoning_effort":100}}),
+                    "max",
+                    json!(100),
+                ),
+                (
+                    json!({"reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":50,"enable_thinking":true}}),
+                    "low",
+                    json!(50),
+                ),
+                (
+                    json!({"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":false}}),
+                    "off",
+                    json!("off"),
+                ),
+            ] {
+                let body = request(fields);
+                let normalized = normalize_endpoint_request_for_provider(contract, &body)
+                    .unwrap()
+                    .normalized_request;
+                assert_eq!(
+                    normalized.get("reasoning_effort"),
+                    body.get("reasoning_effort")
+                );
+                assert_eq!(
+                    normalized.get("chat_template_kwargs"),
+                    body.get("chat_template_kwargs")
+                );
+                let transport = json!({"kind":"chat","specialities":{"reasoning_effort":level}});
+                let sealed =
+                    catalog_endpoint_calibration_seal(contract, &normalized, transport).unwrap();
+                let verified =
+                    provider_verify_endpoint_request(&sealed, Some(model), &adapter).unwrap();
+                let selected =
+                    provider_request_speciality_selection(family, verified.request, &adapter)
+                        .unwrap();
+                assert_eq!(selected["reasoning_effort"], level);
+                let generation = provider_engine_request_from_endpoint_body_with_sampling(
+                    family,
+                    verified.request,
+                    &adapter,
+                    &catalog::CatalogSamplingProfile::default(),
+                )
+                .unwrap();
+                let parameter = &generation.speciality_parameters[0];
+                assert_eq!(parameter.level, level);
+                assert_eq!(parameter.value, native);
+                assert_eq!(
+                    parameter.target,
+                    GenerateSpecialityTarget::ChatTemplateKwarg
+                );
+                assert_eq!(parameter.native_path, "reasoning_effort");
+                assert_eq!(
+                    provider_reasoning_speciality_enabled(&generation),
+                    Some(level != "off")
+                );
+            }
+            for fields in [
+                json!({"chat_template_kwargs":{"reasoning_effort":0}}),
+                json!({"chat_template_kwargs":{"reasoning_effort":101}}),
+                json!({"chat_template_kwargs":{"reasoning_effort":1.5}}),
+                json!({"chat_template_kwargs":{"reasoning_effort":"high"}}),
+                json!({"chat_template_kwargs":{"enable_thinking":"false"}}),
+                json!({"chat_template_kwargs":{"preserve_thinking":true}}),
+                json!({"chat_template_kwargs":[{"enable_thinking":false}]}),
+                json!({"reasoning_effort":63}),
+                json!({"reasoning_effort":"low","chat_template_kwargs":{"reasoning_effort":49}}),
+                json!({"reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}}),
+                json!({"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":true}}),
+                json!({"chat_template_kwargs":{"enable_thinking":false,"reasoning_effort":63}}),
+            ] {
+                let body = request(fields);
+                assert!(
+                    normalize_endpoint_request_for_provider(contract, &body).is_err(),
+                    "{body}"
+                );
+                let sealed =
+                    catalog_endpoint_calibration_seal(contract, &body, json!({"kind":"chat"}))
+                        .unwrap();
+                assert!(
+                    provider_verify_endpoint_request(&sealed, Some(model), &adapter).is_err(),
+                    "{body}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -28,6 +28,11 @@
         "family": "openai_chat_completions",
         "interaction_groups": [
           [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.reasoning_effort",
+            "reasoning_effort"
+          ],
+          [
             "tools",
             "tool_choice",
             "parallel_tool_calls"
@@ -238,11 +243,44 @@
               true
             ]
           },
+          "chat_template_kwargs": {
+            "calibration_values": [
+              {
+                "enable_thinking": true,
+                "reasoning_effort": 63
+              }
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "chat_template_kwargs.enable_thinking": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "chat_template_kwargs.reasoning_effort": {
+            "calibration_values": [
+              1,
+              50,
+              63,
+              75,
+              100
+            ],
+            "maximum": 100,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
           "reasoning_effort": {
             "value_types": [
               "string"
             ],
-            "default": "high",
             "enum_values": [
               "off",
               "low",
@@ -409,6 +447,9 @@
           "min_p",
           "model",
           "parallel_tool_calls",
+          "chat_template_kwargs",
+          "chat_template_kwargs.enable_thinking",
+          "chat_template_kwargs.reasoning_effort",
           "reasoning_effort",
           "response_format",
           "seed",
@@ -524,6 +565,11 @@
         "family": "openai_completions",
         "interaction_groups": [
           [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.reasoning_effort",
+            "reasoning_effort"
+          ],
+          [
             "temperature",
             "top_p",
             "top_k",
@@ -574,11 +620,44 @@
               "string"
             ]
           },
+          "chat_template_kwargs": {
+            "calibration_values": [
+              {
+                "enable_thinking": true,
+                "reasoning_effort": 63
+              }
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "chat_template_kwargs.enable_thinking": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "chat_template_kwargs.reasoning_effort": {
+            "calibration_values": [
+              1,
+              50,
+              63,
+              75,
+              100
+            ],
+            "maximum": 100,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
           "reasoning_effort": {
             "value_types": [
               "string"
             ],
-            "default": "high",
             "enum_values": [
               "off",
               "low",
@@ -665,6 +744,9 @@
           "min_p",
           "model",
           "prompt",
+          "chat_template_kwargs",
+          "chat_template_kwargs.enable_thinking",
+          "chat_template_kwargs.reasoning_effort",
           "reasoning_effort",
           "seed",
           "stop",
@@ -775,6 +857,11 @@
         "family": "openai_responses",
         "interaction_groups": [
           [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.reasoning_effort",
+            "reasoning_effort"
+          ],
+          [
             "temperature",
             "top_p",
             "top_k",
@@ -858,11 +945,44 @@
               true
             ]
           },
+          "chat_template_kwargs": {
+            "calibration_values": [
+              {
+                "enable_thinking": true,
+                "reasoning_effort": 63
+              }
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "chat_template_kwargs.enable_thinking": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "chat_template_kwargs.reasoning_effort": {
+            "calibration_values": [
+              1,
+              50,
+              63,
+              75,
+              100
+            ],
+            "maximum": 100,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
           "reasoning_effort": {
             "value_types": [
               "string"
             ],
-            "default": "high",
             "enum_values": [
               "off",
               "low",
@@ -966,6 +1086,9 @@
           "min_p",
           "model",
           "parallel_tool_calls",
+          "chat_template_kwargs",
+          "chat_template_kwargs.enable_thinking",
+          "chat_template_kwargs.reasoning_effort",
           "reasoning_effort",
           "stream",
           "temperature",
@@ -1088,6 +1211,11 @@
       {
         "family": "hf_multimodal_chat",
         "interaction_groups": [
+          [
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_kwargs.reasoning_effort",
+            "reasoning_effort"
+          ],
           [
             "tools",
             "tool_choice",
@@ -1333,11 +1461,44 @@
               true
             ]
           },
+          "chat_template_kwargs": {
+            "calibration_values": [
+              {
+                "enable_thinking": true,
+                "reasoning_effort": 63
+              }
+            ],
+            "value_types": [
+              "object"
+            ]
+          },
+          "chat_template_kwargs.enable_thinking": {
+            "calibration_values": [
+              false,
+              true
+            ],
+            "value_types": [
+              "boolean"
+            ]
+          },
+          "chat_template_kwargs.reasoning_effort": {
+            "calibration_values": [
+              1,
+              50,
+              63,
+              75,
+              100
+            ],
+            "maximum": 100,
+            "minimum": 1,
+            "value_types": [
+              "integer"
+            ]
+          },
           "reasoning_effort": {
             "value_types": [
               "string"
             ],
-            "default": "high",
             "enum_values": [
               "off",
               "low",
@@ -1480,6 +1641,9 @@
           "min_p",
           "model",
           "parallel_tool_calls",
+          "chat_template_kwargs",
+          "chat_template_kwargs.enable_thinking",
+          "chat_template_kwargs.reasoning_effort",
           "reasoning_effort",
           "response_format",
           "seed",
@@ -1626,7 +1790,7 @@
         ],
         "research_evidence": [
           "deepseek-ai/DeepSeek-V4.1-Flash-1017@08c8657f02291e11b6f6b63e0e16014f8e748518 documents the native enable_thinking switch and integer reasoning_effort from 1 through 100. Thinking uses effort 75 by default. The native aliases are low=50, high=75 and max=100.",
-          "runtime-probe-results.json records the distinct disabled render and matching rendered prompt hashes for all three alias/integer pairs on b13151-f7c9e791e. The adapter sends off as enable_thinking=false. The public signed speciality exposes the named levels."
+          "runtime-probe-results.json records the distinct disabled render and matching rendered prompt hashes for all three alias/integer pairs on b13151-f7c9e791e. The adapter sends off as enable_thinking=false. The signed endpoint specifications expose the native integer and boolean controls alongside the named speciality levels."
         ]
       }
     ]

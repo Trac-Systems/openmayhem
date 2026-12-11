@@ -3946,10 +3946,10 @@ fn validate_model_specialities(model: &CatalogModel, errors: &mut Vec<String>) {
                 && mapping.request_path == *name
                 && mapping.native_path == *name
                 && matches!(name.as_str(), "reasoning_effort" | "preserve_thinking");
-            let defer_to_descriptor = native_qwen4_control
-                && !contract
-                    .required_request_attributes
-                    .contains(&mapping.request_path);
+            let defer_to_descriptor = (native_qwen4_control
+                && !contract.required_request_attributes.contains(&mapping.request_path))
+                || (name == "reasoning_effort"
+                    && mayhem_proto::deepseek_thinking_contract(contract));
             let has_alternate_effort = native_qwen4_control
                 && name == "reasoning_effort"
                 && ["enable_thinking", "reasoning.effort"].iter().any(|path| {
@@ -3983,8 +3983,7 @@ fn validate_model_specialities(model: &CatalogModel, errors: &mut Vec<String>) {
                     model.model_id, contract.family
                 ));
             }
-            // An absent request default lets the Qwen4 encoder normalize explicitly
-            // supplied controls before the signed descriptor resolves omission.
+            // Alternate native controls must be resolved before the descriptor supplies a default.
             let request_default_matches = |expected: Option<&Value>| {
                 (defer_to_descriptor && spec.default.is_none()) || spec.default.as_ref() == expected
             };
@@ -4363,6 +4362,30 @@ fn endpoint_template_for_model(
     family: &str,
 ) -> Option<EndpointFamilyContract> {
     let mut template = endpoint_contract_template(family)?;
+    if model.model_id == crate::managed_openai_compatible::deepseek::MODEL_ID
+        && model.adapter.chat_template_id == crate::managed_openai_compatible::deepseek::CHAT_TEMPLATE
+        && matches!(
+            family,
+            mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS
+                | mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS
+                | mayhem_proto::ENDPOINT_OPENAI_RESPONSES
+                | mayhem_proto::ENDPOINT_HF_MULTIMODAL_CHAT
+        )
+    {
+        use mayhem_proto::{EndpointAttributeSpec, DEEPSEEK_THINKING_PATHS};
+        let mut effort = EndpointAttributeSpec::new(EndpointValueType::Integer);
+        effort.minimum = Some(1.0);
+        effort.maximum = Some(100.0);
+        for (path, spec) in DEEPSEEK_THINKING_PATHS.into_iter().zip([
+            EndpointAttributeSpec::new(EndpointValueType::Object),
+            EndpointAttributeSpec::new(EndpointValueType::Boolean),
+            effort,
+        ]) {
+            template.request_attributes.push(path.to_owned());
+            template.request_attribute_specs.insert(path.to_owned(), spec);
+        }
+        return Some(template);
+    }
     if model.adapter.chat_template_id != mayhem_proto::CHAT_TEMPLATE_QWEN4 {
         return Some(template);
     }
@@ -4767,6 +4790,26 @@ fn validate_endpoint_attribute_specs(
             standard,
             errors,
         );
+    }
+    let thinking_paths = mayhem_proto::DEEPSEEK_THINKING_PATHS;
+    if thinking_paths.iter().any(|path| request_names.contains(path))
+        && (!mayhem_proto::deepseek_thinking_contract(&template)
+            || !mayhem_proto::deepseek_thinking_contract(contract)
+            || thinking_paths
+                .into_iter()
+                .chain(["reasoning_effort"])
+                .any(|path| {
+                    contract
+                        .request_attribute_specs
+                        .get(path)
+                        .is_none_or(|spec| spec.default.is_some())
+                        || contract.required_request_attributes.iter().any(|required| required == path)
+                }))
+    {
+        errors.push(format!(
+            "{} endpoint family {} must declare all DeepSeek thinking controls as optional attributes without request defaults",
+            model.model_id, contract.family
+        ));
     }
     for (path, spec) in &contract.response_attribute_specs {
         let Some(standard) = template.response_attribute_specs.get(path) else {
@@ -9820,6 +9863,52 @@ mod tests {
                 .any(|error| error.contains("unsupported engine laya")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn deepseek_signer_keeps_thinking_defaults_in_the_preset_descriptor() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        let mut model = verification_test_model(
+            crate::managed_openai_compatible::deepseek::MODEL_ID,
+            DEFAULT_MODEL_CLASS,
+            "openai-compatible",
+            serde_json::from_value(surface["canary"].clone()).unwrap(),
+        );
+        model.adapter = serde_json::from_value(surface["adapter"].clone()).unwrap();
+        model.caps = serde_json::from_value(surface["caps"].clone()).unwrap();
+        model.speciality_assessment =
+            serde_json::from_value(surface["speciality_assessment"].clone()).unwrap();
+        for descriptor in &mut model.adapter.specialities {
+            for level in &mut descriptor.levels {
+                level.default_max_output_tokens = Some(4096);
+            }
+        }
+        model.artifacts.clear();
+        let mut errors = Vec::new();
+        validate_model_specialities(&model, &mut errors);
+        validate_endpoint_families(&model, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let contract = &mut model.adapter.endpoint_families[0];
+        contract
+            .request_attribute_specs
+            .get_mut("reasoning_effort")
+            .unwrap()
+            .default = Some(serde_json::json!("high"));
+        validate_endpoint_families(&model, &mut errors);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("without request defaults")));
+
+        model.model_id = "other/model".to_owned();
+        errors.clear();
+        validate_endpoint_families(&model, &mut errors);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("unknown request attribute chat_template_kwargs")));
     }
 
     #[test]

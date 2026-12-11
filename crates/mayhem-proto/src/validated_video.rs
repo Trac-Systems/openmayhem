@@ -7,6 +7,10 @@ use serde_json::Value;
 
 pub const QWEN4_NATIVE_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
 
+pub fn uses_inline_mp4_frame_count(model: &str) -> bool {
+    model == QWEN4_NATIVE_MODEL_ID || model == "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+}
+
 type Mp4Result<T> = Result<T, &'static str>;
 const INVALID_BOX: &str = "video.data contains an invalid MP4 box";
 const MAX_BOXES_PER_CONTAINER: usize = 4096;
@@ -22,25 +26,25 @@ struct Mp4Box<'a> {
     payload: &'a [u8],
 }
 
-pub fn validated_qwen4_inline_video(
+pub fn validated_inline_mp4_video(
     video: &Value,
     max_bytes: u64,
     max_frames: u64,
 ) -> Mp4Result<(u64, u64)> {
-    let video = video.as_object().ok_or("Qwen4 video must be an object")?;
+    let video = video.as_object().ok_or("inline video must be an object")?;
     if video.contains_key("fps") || video.contains_key("num_frames") {
         return Err(
-            "Qwen4 video uses runtime sampling and does not accept video.fps or video.num_frames",
+            "inline video uses runtime sampling and does not accept video.fps or video.num_frames",
         );
     }
     if video
         .keys()
         .any(|key| !matches!(key.as_str(), "data" | "content_type"))
     {
-        return Err("Qwen4 video accepts only inline data and content_type");
+        return Err("inline video accepts only inline data and content_type");
     }
     if video.get("content_type").and_then(Value::as_str) != Some("video/mp4") {
-        return Err("Qwen4 video.content_type must be video/mp4");
+        return Err("inline video.content_type must be video/mp4");
     }
     let encoded = video
         .get("data")
@@ -303,13 +307,13 @@ mod tests {
         let mut video = canary_video();
         let source = STANDARD.decode(video["data"].as_str().unwrap()).unwrap();
         assert_eq!(
-            validated_qwen4_inline_video(&video, 64 * 1024, 16),
+            validated_inline_mp4_video(&video, 64 * 1024, 16),
             Ok((source.len() as u64, 16))
         );
-        assert!(validated_qwen4_inline_video(&video, source.len() as u64 - 1, 16).is_err());
-        assert!(validated_qwen4_inline_video(&video, 64 * 1024, 15).is_err());
+        assert!(validated_inline_mp4_video(&video, source.len() as u64 - 1, 16).is_err());
+        assert!(validated_inline_mp4_video(&video, 64 * 1024, 15).is_err());
         video["num_frames"] = serde_json::json!(1);
-        assert!(validated_qwen4_inline_video(&video, 64 * 1024, 16).is_err());
+        assert!(validated_inline_mp4_video(&video, 64 * 1024, 16).is_err());
         assert!(mp4_video_source_frames(&source[..source.len() - 4], 16).is_err());
         let mut corrupt = source.clone();
         let run = source.windows(4).position(|word| word == b"trun").unwrap();

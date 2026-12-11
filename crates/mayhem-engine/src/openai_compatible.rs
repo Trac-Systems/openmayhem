@@ -1945,7 +1945,7 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
     let messages = if request.messages.is_empty() {
         vec![json!({"role": "user", "content": request.prompt})]
     } else {
-        normalize_openai_chat_messages(request.messages, qwen4)?
+        normalize_openai_chat_messages(request.messages, mayhem_proto::uses_inline_mp4_frame_count(model))?
     };
     let mut body = Map::from_iter([
         ("model".to_owned(), json!(model)),
@@ -2048,8 +2048,10 @@ fn apply_deepseek_thinking(kwargs: &mut Map<String, Value>) -> Result<()> {
     let Some(effort) = kwargs.get("reasoning_effort") else {
         return Ok(());
     };
-    let effort = match effort.as_str() {
-        Some("off") => {
+    let effort = match mayhem_proto::DeepSeekReasoningEffort::from_native_value(effort)
+        .map_err(invalid)?
+    {
+        mayhem_proto::DeepSeekReasoningEffort::Off => {
             if enabled == Some(true) {
                 return Err(invalid(
                     "DeepSeek enable_thinking conflicts with reasoning_effort=off",
@@ -2059,31 +2061,23 @@ fn apply_deepseek_thinking(kwargs: &mut Map<String, Value>) -> Result<()> {
             kwargs.insert("enable_thinking".to_owned(), json!(false));
             return Ok(());
         }
-        Some("low") => 50,
-        Some("high") => 75,
-        Some("max") => 100,
-        _ => effort
-            .as_u64()
-            .filter(|value| (1..=100).contains(value))
-            .ok_or_else(|| {
-                invalid("DeepSeek reasoning_effort must be off, low, high, max or an integer from 1 to 100")
-            })?,
+        mayhem_proto::DeepSeekReasoningEffort::Enabled(effort) => effort,
     };
     kwargs.insert("enable_thinking".to_owned(), json!(enabled.unwrap_or(true)));
     kwargs.insert("reasoning_effort".to_owned(), json!(effort));
     Ok(())
 }
 
-fn normalize_openai_chat_messages(mut messages: Vec<Value>, qwen4: bool) -> Result<Vec<Value>> {
+fn normalize_openai_chat_messages(mut messages: Vec<Value>, inline_mp4: bool) -> Result<Vec<Value>> {
     for (message_index, message) in messages.iter_mut().enumerate() {
         let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
         for (part_index, part) in parts.iter_mut().enumerate() {
             let part_type = part.get("type").and_then(Value::as_str);
-            if qwen4 && matches!(part_type, Some("video_url" | "input_video")) {
+            if inline_mp4 && matches!(part_type, Some("video_url" | "input_video")) {
                 return Err(invalid(
-                    "Qwen4 accepts video through the inline video content part",
+                    "this model accepts video through the inline video content part",
                 ));
             }
             if part_type != Some("video") {
@@ -2097,8 +2091,8 @@ fn normalize_openai_chat_messages(mut messages: Vec<Value>, qwen4: bool) -> Resu
                         "message {message_index} content part {part_index} has no video descriptor"
                     ))
                 })?;
-            if qwen4 {
-                mayhem_proto::validated_qwen4_inline_video(video, u64::MAX, u64::MAX)
+            if inline_mp4 {
+                mayhem_proto::validated_inline_mp4_video(video, u64::MAX, u64::MAX)
                     .map_err(invalid)?;
             }
             let url = match (
@@ -2772,7 +2766,20 @@ mod tests {
                 mayhem_proto::EndpointSpecialityTarget::ChatTemplateKwarg
             );
             let spec = &contract.request_attribute_specs[&mapping.request_path];
-            assert_eq!(spec.default, Some(json!("high")));
+            assert_eq!(spec.default, None);
+            let default = mayhem_proto::endpoint_speciality_level_for_request(
+                &descriptor,
+                mapping,
+                None,
+            )
+            .unwrap();
+            let request = preflight_request(
+                "Hello",
+                8,
+                &BTreeMap::from([(mapping.native_path.clone(), default.native_value.clone())]),
+            );
+            let body = chat_request_body(DEEPSEEK_V41_MODEL_ID, request).unwrap();
+            assert_eq!(body["chat_template_kwargs"], cases[2].1);
             for (name, expected) in &cases {
                 let submitted = json!(name);
                 mayhem_proto::validate_endpoint_attribute_value(spec, &submitted).unwrap();

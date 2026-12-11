@@ -27323,6 +27323,13 @@ fn apply_model_speciality_defaults(
         .map_err(|message| ApiError::bad_request(message, Some("reasoning_effort")))?
         .map(str::to_owned);
     }
+    let submitted_effort = request.reasoning_effort.as_ref().map(|value| json!(value));
+    let deepseek_effort = mayhem_proto::deepseek_reasoning_effort(
+        contract,
+        submitted_effort.as_ref(),
+        request.speciality_values.get("chat_template_kwargs"),
+    )
+    .map_err(|message| ApiError::bad_request(message, Some("chat_template_kwargs")))?;
     for descriptor in &model.mayhem.adapter.specialities {
         let mapping = contract
             .speciality_mappings
@@ -27337,10 +27344,9 @@ fn apply_model_speciality_defaults(
                 )
             })?;
         let submitted = if descriptor.name == "reasoning_effort" {
-            request.reasoning_effort.as_ref().map(|value| {
-                // This temporary value is used only for matching below.
-                Value::String(value.clone())
-            })
+            deepseek_effort
+                .map(|effort| Value::from(effort.routing_level()))
+                .or_else(|| submitted_effort.clone())
         } else {
             request.speciality_values.get(&descriptor.name).cloned()
         };
@@ -27384,7 +27390,9 @@ fn apply_model_speciality_defaults(
             }
         }
         if descriptor.name == "reasoning_effort" {
-            request.reasoning_effort = Some(level.name.clone());
+            if !mayhem_proto::deepseek_thinking_contract(contract) {
+                request.reasoning_effort = Some(level.name.clone());
+            }
             if request.max_tokens.is_none() && request.max_completion_tokens.is_none() {
                 request.max_completion_tokens = level.default_max_output_tokens;
             }
@@ -34534,8 +34542,8 @@ fn chat_media_stats(
                     let video = part.get("video").ok_or_else(|| {
                         ApiError::bad_request("video content is missing video", Some("messages"))
                     })?;
-                    let (bytes, frames) = if request.model == mayhem_proto::QWEN4_NATIVE_MODEL_ID {
-                        mayhem_proto::validated_qwen4_inline_video(
+                    let (bytes, frames) = if mayhem_proto::uses_inline_mp4_frame_count(&request.model) {
+                        mayhem_proto::validated_inline_mp4_video(
                             video,
                             limits.max_video_bytes,
                             limits.max_video_frames,
@@ -48233,6 +48241,74 @@ mod tests {
         assert_eq!(models[0].mayhem.rooms, 1);
         assert_eq!(models[0].mayhem.markets.len(), 1);
         assert!(models[0].mayhem.route_candidates.is_empty());
+    }
+
+    #[test]
+    fn deepseek_gateway_routes_native_thinking_without_rewriting_it() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        let mut model = test_model();
+        model.id = "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_owned();
+        model.mayhem.adapter = serde_json::from_value(surface["adapter"].clone()).unwrap();
+        model.mayhem.sampling = serde_json::from_value(surface["sampling"].clone()).unwrap();
+        let state = GatewayState::from_models(vec![model.clone()]);
+
+        for contract in &model.mayhem.adapter.endpoint_families {
+            let family = contract.family.as_str();
+            let baseline = match family {
+                mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS => {
+                    json!({"model":model.id,"prompt":"Hello"})
+                }
+                mayhem_proto::ENDPOINT_OPENAI_RESPONSES => {
+                    json!({"model":model.id,"input":"Hello"})
+                }
+                _ => json!({"model":model.id,"messages":[{"role":"user","content":"Hello"}]}),
+            };
+            for (kwargs, level) in [
+                (None, "high"),
+                (Some(json!({"enable_thinking":false})), "off"),
+                (Some(json!({"reasoning_effort":1})), "low"),
+                (Some(json!({"reasoning_effort":76})), "max"),
+            ] {
+                let mut raw = baseline.clone();
+                if let Some(kwargs) = &kwargs {
+                    raw["chat_template_kwargs"] = kwargs.clone();
+                }
+                let mut request = match family {
+                    mayhem_proto::ENDPOINT_OPENAI_COMPLETIONS => {
+                        let (request, normalized) =
+                            parse_catalog_endpoint_request(&state, &raw, family).unwrap();
+                        completion_chat_request(request, normalized).unwrap()
+                    }
+                    mayhem_proto::ENDPOINT_OPENAI_RESPONSES => {
+                        let (request, normalized) =
+                            parse_catalog_endpoint_request(&state, &raw, family).unwrap();
+                        responses_chat_request(request, normalized).unwrap()
+                    }
+                    _ => {
+                        let (mut request, normalized) =
+                            parse_catalog_endpoint_request::<ChatCompletionRequest>(
+                                &state, &raw, family,
+                            )
+                            .unwrap();
+                        request.endpoint_family = Some(family.to_owned());
+                        request.endpoint_request = Some(normalized);
+                        request
+                    }
+                };
+                apply_model_speciality_defaults(&model, &mut request).unwrap();
+                apply_model_sampling_defaults(&model, &mut request).unwrap();
+                synchronize_effective_chat_contract_request(&model, &mut request).unwrap();
+                assert_eq!(request.effective_specialities["reasoning_effort"], level);
+                let transport = direct_session_request_body(&request);
+                let normalized = direct_chat_contract_request(&request, &transport);
+                assert!(normalized.get("reasoning_effort").is_none());
+                assert_eq!(normalized.get("chat_template_kwargs"), kwargs.as_ref());
+                assert_eq!(transport.get("chat_template_kwargs"), kwargs.as_ref());
+            }
+        }
     }
 
     #[test]

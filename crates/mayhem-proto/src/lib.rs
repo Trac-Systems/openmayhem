@@ -24,7 +24,10 @@ mod validated_audio;
 mod validated_image;
 mod validated_video;
 pub use validated_image::{image_reference_metadata, ImageReferenceMetadata};
-pub use validated_video::{validated_qwen4_inline_video, QWEN4_NATIVE_MODEL_ID};
+pub use validated_video::{
+    uses_inline_mp4_frame_count, validated_inline_mp4_video,
+    validated_inline_mp4_video as validated_qwen4_inline_video, QWEN4_NATIVE_MODEL_ID,
+};
 mod reservation_close;
 pub use reservation_close::{
     canonical_usage_receipt_hash, reservation_binding_matches, usage_reservation_close_feature,
@@ -50,15 +53,16 @@ pub use comfy_workflow_media::{
 };
 pub use endpoint_contract::{
     artifact_generation_inline_audio_load, artifact_generation_input_characters,
-    canonicalize_endpoint_request_aliases, endpoint_attribute_value_matches,
+    canonicalize_endpoint_request_aliases, deepseek_reasoning_effort, deepseek_thinking_contract,
+    endpoint_attribute_value_matches,
     endpoint_contract_canonical_fingerprint, endpoint_contract_fingerprint,
     endpoint_family_contract_template, endpoint_request_fingerprint,
     generate_endpoint_calibration_cases, materialize_endpoint_calibration_request,
     materialize_endpoint_request_defaults, openai_responses_input_to_chat_messages,
     qwen4_reasoning_effort, validate_endpoint_attribute_value, validate_endpoint_request,
-    validate_endpoint_response, ArtifactGenerationInlineAudioLoad, EndpointCalibrationCase,
-    EndpointCalibrationMutation, EndpointCalibrationValue, EndpointContractViolation,
-    CHAT_TEMPLATE_QWEN4,
+    validate_endpoint_response, ArtifactGenerationInlineAudioLoad, DeepSeekReasoningEffort,
+    EndpointCalibrationCase, EndpointCalibrationMutation, EndpointCalibrationValue,
+    EndpointContractViolation, CHAT_TEMPLATE_QWEN4, DEEPSEEK_THINKING_PATHS,
 };
 pub use parts_catalog::{
     build_comfy_parts_index, comfy_part_record_hash, comfy_parts_anchor_hash, derive_comfy_part_id,
