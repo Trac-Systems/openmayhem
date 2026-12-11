@@ -79,6 +79,7 @@ fn log_native_response_shape(shape: NativeResponseShape) {
     );
 }
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(45);
+const DEEPSEEK_V41_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 const ALLOWED_CAPABILITIES: &[&str] = &[
     "cancellation",
     "image",
@@ -2026,6 +2027,9 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
             }
         }
     }
+    if model == DEEPSEEK_V41_MODEL_ID {
+        apply_deepseek_thinking(&mut template_kwargs)?;
+    }
     if !template_kwargs.is_empty() {
         body.insert(
             "chat_template_kwargs".to_owned(),
@@ -2033,6 +2037,41 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
         );
     }
     Ok(Value::Object(body))
+}
+
+fn apply_deepseek_thinking(kwargs: &mut Map<String, Value>) -> Result<()> {
+    let enabled = match kwargs.get("enable_thinking") {
+        Some(Value::Bool(enabled)) => Some(*enabled),
+        None => None,
+        Some(_) => return Err(invalid("DeepSeek enable_thinking must be a boolean")),
+    };
+    let Some(effort) = kwargs.get("reasoning_effort") else {
+        return Ok(());
+    };
+    let effort = match effort.as_str() {
+        Some("off") => {
+            if enabled == Some(true) {
+                return Err(invalid(
+                    "DeepSeek enable_thinking conflicts with reasoning_effort=off",
+                ));
+            }
+            kwargs.remove("reasoning_effort");
+            kwargs.insert("enable_thinking".to_owned(), json!(false));
+            return Ok(());
+        }
+        Some("low") => 50,
+        Some("high") => 75,
+        Some("max") => 100,
+        _ => effort
+            .as_u64()
+            .filter(|value| (1..=100).contains(value))
+            .ok_or_else(|| {
+                invalid("DeepSeek reasoning_effort must be off, low, high, max or an integer from 1 to 100")
+            })?,
+    };
+    kwargs.insert("enable_thinking".to_owned(), json!(enabled.unwrap_or(true)));
+    kwargs.insert("reasoning_effort".to_owned(), json!(effort));
+    Ok(())
 }
 
 fn normalize_openai_chat_messages(mut messages: Vec<Value>, qwen4: bool) -> Result<Vec<Value>> {
@@ -2695,6 +2734,126 @@ mod tests {
             "prompt",
         ] {
             assert!(tokenizer.get(field).is_none());
+        }
+    }
+
+    #[test]
+    fn deepseek_signed_effort_levels_map_to_native_template_kwargs() {
+        let surface: Value = serde_json::from_str(include_str!(
+            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+        ))
+        .unwrap();
+        let descriptor: mayhem_proto::ModelSpecialityDescriptor =
+            serde_json::from_value(surface["adapter"]["specialities"][0].clone()).unwrap();
+        let cases = [
+            ("off", json!({"enable_thinking": false})),
+            (
+                "low",
+                json!({"enable_thinking": true, "reasoning_effort": 50}),
+            ),
+            (
+                "high",
+                json!({"enable_thinking": true, "reasoning_effort": 75}),
+            ),
+            (
+                "max",
+                json!({"enable_thinking": true, "reasoning_effort": 100}),
+            ),
+        ];
+        assert_eq!(descriptor.levels.len(), cases.len());
+        assert_eq!(descriptor.default_level, "high");
+
+        for endpoint in surface["adapter"]["endpoint_families"].as_array().unwrap() {
+            let contract: mayhem_proto::EndpointFamilyContract =
+                serde_json::from_value(endpoint.clone()).unwrap();
+            let mapping = &contract.speciality_mappings["reasoning_effort"];
+            assert_eq!(
+                mapping.target,
+                mayhem_proto::EndpointSpecialityTarget::ChatTemplateKwarg
+            );
+            let spec = &contract.request_attribute_specs[&mapping.request_path];
+            assert_eq!(spec.default, Some(json!("high")));
+            for (name, expected) in &cases {
+                let submitted = json!(name);
+                mayhem_proto::validate_endpoint_attribute_value(spec, &submitted).unwrap();
+                let level = mayhem_proto::endpoint_speciality_level_for_request(
+                    &descriptor,
+                    mapping,
+                    Some(&submitted),
+                )
+                .unwrap();
+                let request = preflight_request(
+                    "Hello",
+                    8,
+                    &BTreeMap::from([(mapping.native_path.clone(), level.native_value.clone())]),
+                );
+                let body = chat_request_body(DEEPSEEK_V41_MODEL_ID, request).unwrap();
+                assert_eq!(&body["chat_template_kwargs"], expected);
+                assert!(body.get("reasoning_effort").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_native_effort_accepts_only_the_integer_range_and_published_aliases() {
+        let render = |kwargs| {
+            chat_request_body(
+                DEEPSEEK_V41_MODEL_ID,
+                preflight_request("Hello", 8, &kwargs),
+            )
+        };
+        for effort in 1..=100 {
+            let body = render(BTreeMap::from([(
+                "reasoning_effort".to_owned(),
+                json!(effort),
+            )]))
+            .unwrap();
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": true, "reasoning_effort": effort})
+            );
+        }
+        for invalid in [
+            json!(-1),
+            json!(0),
+            json!(101),
+            json!(1.5),
+            json!(true),
+            json!("xhigh"),
+            json!("medium"),
+            json!("75"),
+            json!(null),
+        ] {
+            assert!(render(BTreeMap::from([("reasoning_effort".to_owned(), invalid)])).is_err());
+        }
+        for enabled in [false, true] {
+            let body = render(BTreeMap::from([(
+                "enable_thinking".to_owned(),
+                json!(enabled),
+            )]))
+            .unwrap();
+            assert_eq!(
+                body["chat_template_kwargs"],
+                json!({"enable_thinking": enabled})
+            );
+        }
+        let body = render(BTreeMap::from([
+            ("enable_thinking".to_owned(), json!(false)),
+            ("reasoning_effort".to_owned(), json!(54)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false, "reasoning_effort": 54})
+        );
+        for kwargs in [
+            BTreeMap::from([("enable_thinking".to_owned(), json!("true"))]),
+            BTreeMap::from([
+                ("enable_thinking".to_owned(), json!(true)),
+                ("reasoning_effort".to_owned(), json!("off")),
+            ]),
+        ] {
+            assert!(render(kwargs).is_err());
         }
     }
 
