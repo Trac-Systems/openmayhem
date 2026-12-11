@@ -190,6 +190,7 @@ impl Recipe {
             "--top-p".into(),
             "1.0".into(),
             "--cache-prompt".into(),
+            "--metrics".into(),
             "--no-context-shift".into(),
             "--offline".into(),
             "--no-slots".into(),
@@ -548,6 +549,7 @@ mod tests {
             "--label=mayhem.managed=true",
             "--entrypoint=/app/llama-server",
             "--offline",
+            "--metrics",
             "--no-agent",
             IMAGE_REF,
         ] {
