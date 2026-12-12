@@ -1498,7 +1498,8 @@ impl StreamTextKind {
     fn deliver(self, sink: &mut dyn TokenSink, chunk: TokenChunk) -> Result<()> {
         match self {
             Self::ToolCallEnvelope => sink.on_tool_call_envelope(chunk),
-            _ => sink.on_token(chunk),
+            Self::Synthetic => sink.on_reasoning_delimiter(chunk),
+            Self::Reasoning | Self::Content => sink.on_token(chunk),
         }
     }
 
@@ -4082,6 +4083,68 @@ mod tests {
         assert!(complete.text.contains("\"name\":\"command\""));
         assert_eq!(complete.usage.prompt_tokens, 100);
         assert_eq!(complete.usage.completion_tokens, 32);
+    }
+
+    #[test]
+    fn reasoning_delimiters_do_not_consume_generation_slots() {
+        #[derive(Default)]
+        struct Sink {
+            text: String,
+            samples: usize,
+        }
+        impl TokenSink for Sink {
+            fn on_token(&mut self, chunk: TokenChunk) -> Result<()> {
+                self.samples += 1;
+                self.text.push_str(&chunk.text);
+                Ok(())
+            }
+            fn on_reasoning_delimiter(&mut self, chunk: TokenChunk) -> Result<()> {
+                self.text.push_str(&chunk.text);
+                Ok(())
+            }
+        }
+        for answer in [false, true] {
+            let (sender, receiver) = mpsc::channel();
+            let mut collector = StreamCollector::default();
+            for i in 0..150 {
+                let delta = if answer && i == 149 {
+                    json!({"content":"answer"})
+                } else {
+                    json!({"reasoning_content":"r"})
+                };
+                collector
+                    .push(json!({"choices":[{"delta":delta}]}), &sender)
+                    .unwrap();
+            }
+            collector
+                .push(
+                    json!({"choices":[{"delta":{},"finish_reason":"length"}],
+                "usage":{"prompt_tokens":40,"completion_tokens":150}}),
+                    &sender,
+                )
+                .unwrap();
+            let output = collector.finish(&sender).unwrap();
+            let mut sink = Sink::default();
+            for (index, event) in receiver.try_iter().enumerate() {
+                let StreamEvent::Text { kind, text } = event else {
+                    panic!("text expected")
+                };
+                let token_id = openai_compatible_pseudo_token_id(kind, &text);
+                kind.deliver(
+                    &mut sink,
+                    TokenChunk {
+                        index: index as u32,
+                        text,
+                        token_id,
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(sink.samples, 150);
+            assert_eq!(sink.text, output.text);
+            assert_eq!(output.usage.completion_tokens, 150);
+            assert_eq!(output.finish_reason, FinishReason::Length);
+        }
     }
 
     #[test]

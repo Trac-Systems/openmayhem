@@ -1603,6 +1603,12 @@ impl fmt::Display for FinishReason {
 pub trait TokenSink {
     fn on_token(&mut self, chunk: TokenChunk) -> Result<()>;
 
+    /// Adapter framing around a separate reasoning field. Text consumers still
+    /// see the delimiters, but they do not represent sampled model tokens.
+    fn on_reasoning_delimiter(&mut self, chunk: TokenChunk) -> Result<()> {
+        self.on_token(chunk)
+    }
+
     /// An envelope assembled from structured tool-call frames. Preserve normal stream delivery by default.
     fn on_tool_call_envelope(&mut self, chunk: TokenChunk) -> Result<()> {
         self.on_token(chunk)

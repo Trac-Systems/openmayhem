@@ -61819,8 +61819,13 @@ impl ProviderHeartbeatLoad {
     fn snapshot_at(&self, max_sessions: u32, now_ms: u64) -> ProviderLoadSnapshot {
         let active_slots = self.active_slots.load(Ordering::Relaxed);
         let exclusive_session_active = self.exclusive_session_active.load(Ordering::Acquire);
-        let active_requests = self.active_requests.load(Ordering::Relaxed);
+        let requests = self.active_requests.load(Ordering::Relaxed);
         let session_capacity = u64::from(max_sessions);
+        // Request and session counters can cross during a handoff. Never
+        // advertise an executing request's slot as free, or publish a sample
+        // that the buyer must reject (active_requests > active > max).
+        let active_slots = active_slots.max(requests).min(session_capacity);
+        let active_requests = requests.min(active_slots);
         let modality_active_items = self
             .modality_active_items
             .iter()
@@ -61842,7 +61847,7 @@ impl ProviderHeartbeatLoad {
         } else {
             session_capacity.saturating_sub(active_slots)
         };
-        let engine_backlog = active_requests.saturating_sub(session_capacity);
+        let engine_backlog = requests.saturating_sub(session_capacity);
         let rolling_turn_ms = self.rolling_turn_ms.load(Ordering::Relaxed);
         let est_wait_ms = if engine_backlog > 0 && rolling_turn_ms > 0 {
             rolling_turn_ms.saturating_mul(engine_backlog)
@@ -96309,8 +96314,9 @@ fn provider_engine_session_response_with_sampling_bounded(
     let generated = backend.generate_with_artifacts(
         request,
         &mut ProviderChatTokenSink(|event| {
-            let chunk: TokenChunk = match event {
-                ProviderChatTokenEvent::Token(chunk) => chunk,
+            let (chunk, delimiter) = match event {
+                ProviderChatTokenEvent::Token(chunk) => (chunk, false),
+                ProviderChatTokenEvent::ReasoningDelimiter(chunk) => (chunk, true),
                 ProviderChatTokenEvent::Usage(counters, final_usage) => {
                     if let Some(stream) = live_stream.as_deref_mut() {
                         let result = ProviderDeepSeekUsage::from_counters(counters)
@@ -96334,6 +96340,15 @@ fn provider_engine_session_response_with_sampling_bounded(
                 } else {
                     filtered.visible
                 };
+                // Feed adapter framing through the same filters and evidence
+                // accounting. Never emit a synthetic ID into a bounded session.
+                if delimiter {
+                    stream.append_filtered_text(ProviderReasoningFilteredText {
+                        visible: visible_chunk.text,
+                        hidden: filtered.hidden,
+                    });
+                    return Ok(());
+                }
                 if let Err(error) =
                     stream.on_token(visible_chunk, &filtered.hidden, legacy_prompt_tokens)
                 {
@@ -96342,7 +96357,9 @@ fn provider_engine_session_response_with_sampling_bounded(
                     return Err(mayhem_engine::EngineError::InvalidConfig(message));
                 }
             }
-            token_ids.push(chunk.token_id);
+            if !delimiter {
+                token_ids.push(chunk.token_id);
+            }
             Ok(())
         }),
         &mut |chunk: ArtifactChunk| artifact_chunks.push(chunk),
@@ -96378,6 +96395,13 @@ fn provider_engine_session_response_with_sampling_bounded(
         tools: None,
     };
     (|| {
+        if backend.backend_id() == "openai-compatible"
+            && u64::from(output.usage.completion_tokens) > effective_output_limit
+        {
+            return Err(provider_session_output_error(
+                "provider generation exceeded the selected session token budget",
+            ));
+        }
         if let Some(stream) = live_stream.as_deref_mut() {
             let mut trailing = reasoning_stream_filter.finish_split();
             if let Some(filter) = tool_stream_filter.as_mut() {
@@ -96522,6 +96546,7 @@ fn provider_engine_session_response_with_sampling_bounded(
 
 enum ProviderChatTokenEvent {
     Token(TokenChunk),
+    ReasoningDelimiter(TokenChunk),
     Usage(mayhem_engine::UsageCounters, bool),
 }
 
@@ -96533,6 +96558,10 @@ where
 {
     fn on_token(&mut self, chunk: TokenChunk) -> mayhem_engine::Result<()> {
         (self.0)(ProviderChatTokenEvent::Token(chunk))
+    }
+
+    fn on_reasoning_delimiter(&mut self, chunk: TokenChunk) -> mayhem_engine::Result<()> {
+        (self.0)(ProviderChatTokenEvent::ReasoningDelimiter(chunk))
     }
 
     fn on_native_usage(
@@ -125663,6 +125692,86 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
     }
 
     #[test]
+    fn compatible_generation_limit_counts_samples_not_delimiters() {
+        struct AtLimit(u32);
+        impl ConcurrentGenerationBackend for AtLimit {
+            fn backend_id(&self) -> &'static str {
+                "openai-compatible"
+            }
+            fn capacity(&self) -> usize {
+                1
+            }
+            fn generate(
+                &self,
+                request: GenerateRequest,
+                sink: &mut dyn mayhem_engine::TokenSink,
+                _: &CancellationToken,
+            ) -> mayhem_engine::Result<mayhem_engine::GenerateOutput> {
+                assert_eq!(request.max_new_tokens, 150);
+                let chunk = |index, text: &str| TokenChunk {
+                    index,
+                    token_id: index as i32 + 1,
+                    text: text.to_owned(),
+                };
+                sink.on_reasoning_delimiter(chunk(0, "<think>"))?;
+                for i in 1..=150 {
+                    sink.on_token(chunk(i, "abcd"))?;
+                }
+                sink.on_reasoning_delimiter(chunk(151, "</think>"))?;
+                Ok(mayhem_engine::GenerateOutput {
+                    text: format!("<think>{}</think>", "abcd".repeat(150)),
+                    usage: mayhem_engine::UsageCounters::new(40, self.0),
+                    finish_reason: mayhem_engine::FinishReason::Length,
+                    generation_timing: None,
+                })
+            }
+        }
+        let mut terms = test_provider_session_terms();
+        let catalog = catalog::load_document(&repo_path("catalog/models.json").unwrap()).unwrap();
+        let model = catalog
+            .models
+            .iter()
+            .find(|model| model.model_id == "hauhaucs/qwen3.6-35b-a3b-uncensored")
+            .unwrap();
+        terms.model_id = model.model_id.clone();
+        terms.adapter = model.adapter.clone();
+        let input = json!({"model":model.model_id, "messages":[{"role":"user","content":"Test"}],
+                           "max_tokens":150});
+        let body =
+            provider_seal_local_contract_request(&input, &model.adapter, &model.model_id).unwrap();
+        let run = |n| {
+            let mut backend = ConcurrentEngineBackend {
+                backend: ProviderConcurrentEngine::Generation(Arc::new(AtLimit(n))),
+            };
+            provider_engine_session_response_with_sampling(
+                &mut backend,
+                Some(&model.model_id),
+                &model.adapter,
+                &model.sampling,
+                None,
+                &body,
+                None,
+                &CancellationToken::new(),
+            )
+        };
+        let mut output = run(150).unwrap();
+        assert_eq!(output.token_ids.len(), 150);
+        assert!(output.content.is_empty());
+        assert_eq!(
+            output.reasoning_evidence,
+            format!("<think>{}</think>", "abcd".repeat(150))
+        );
+        normalize_provider_visible_output_usage(&body, &mut output).unwrap();
+        validate_provider_session_output(&terms, &body, &output).unwrap();
+        assert_eq!(output.finish_reason, "length");
+        assert_eq!(output.usage.output_tokens(), 154);
+        assert_eq!(
+            provider_response_error_code(&run(151).unwrap_err()),
+            "model_output_invalid"
+        );
+    }
+
+    #[test]
     fn openai_compatible_reasoning_mode_preserves_content_only_answer() {
         let catalog_path = repo_path("catalog/models.json").unwrap();
         let catalog = catalog::load_document(&catalog_path).unwrap();
@@ -130705,6 +130814,25 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert_eq!(recovered.measured_tok_s_milli, Some(40_000));
         assert_eq!(recovered.free_slots, 2);
         assert!(recovered.accepting_new);
+    }
+
+    #[test]
+    fn provider_heartbeat_covers_requests_during_session_handoff() {
+        let load = ProviderHeartbeatLoad::default();
+        let mut request = load.begin_request(BTreeMap::new()).unwrap();
+        let one = load.snapshot(1);
+        assert_eq!(
+            (one.active_requests, one.active_slots, one.free_slots),
+            (1, 1, 0)
+        );
+        assert!(!one.accepting_new);
+        let two = load.snapshot(2);
+        assert_eq!(
+            (two.active_requests, two.active_slots, two.free_slots),
+            (1, 1, 1)
+        );
+        request.finish();
+        assert_eq!(load.snapshot(1).free_slots, 1);
     }
 
     #[test]
