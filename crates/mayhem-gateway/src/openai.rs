@@ -49970,6 +49970,35 @@ mod tests {
     }
 
     #[test]
+    fn sealed_chat_preserves_the_sample_limit_in_both_collectors() {
+        let mut model = test_model();
+        let family = mayhem_proto::ENDPOINT_OPENAI_CHAT_COMPLETIONS;
+        model.mayhem.adapter.endpoint_families =
+            vec![mayhem_proto::endpoint_family_contract_template(family).unwrap()];
+        let invocation = test_invocation();
+        for stream in [false, true] {
+            for limit in [120_u32, 150_u32] {
+                let mut request = test_chat_request(&model.id);
+                request.stream = stream;
+                request.max_tokens = Some(limit);
+                let body = direct_session_request_body(&request);
+                let contract = direct_chat_contract_request(&request, &body);
+                let sealed =
+                    seal_direct_session_request_body(&model, family, body, contract).unwrap();
+                assert!(sealed.get("max_tokens").is_none());
+                assert_eq!(sealed["contract_request"]["max_tokens"], limit);
+                let ids = vec![1; limit as usize];
+                ensure_session_token_ids_within_limit(&ids, &request, &invocation).unwrap();
+                // The old provider sent one extra fragment per reasoning
+                // delimiter. Framing must never require a larger buyer budget.
+                let framed = vec![1; limit as usize + 2];
+                assert!(ensure_session_token_ids_within_limit(&framed, &request, &invocation)
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
     fn session_delta_token_ids_support_full_and_delta_lists() {
         let full = json!({ "token_ids": [1, 2, 3] });
         assert_eq!(
