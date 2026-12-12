@@ -96308,6 +96308,14 @@ fn provider_engine_session_response_with_sampling_bounded(
             .unwrap_or_else(|| rough_text_tokens(&provider_session_prompt_text(body, adapter)))
     };
     let effective_output_limit = u64::from(request.max_new_tokens);
+    // The buyer enforces the request's ID budget on every delta. Reject
+    // an overrun locally before sending that delta or waiting on an ACK the
+    // buyer can never sign. DeepSeek uses signed native usage, not ID counts.
+    let session_id_limit = if deepseek_native {
+        None
+    } else {
+        provider_requested_max_output_tokens(request_body)
+    };
     if let Some(stream) = live_stream.as_deref_mut() {
         stream.stream_token_ids_are_native = backend.backend_id() != "openai-compatible";
     }
@@ -96330,6 +96338,11 @@ fn provider_engine_session_response_with_sampling_bounded(
                     return Ok(());
                 }
             };
+            if !delimiter && session_id_limit.is_some_and(|max| token_ids.len() as u64 >= max) {
+                let message = "provider token ids exceeded the selected session token budget";
+                live_stream_error = Some(provider_session_output_error(message));
+                return Err(mayhem_engine::EngineError::InvalidConfig(message.to_owned()));
+            }
             if let Some(stream) = live_stream.as_deref_mut() {
                 let filtered = reasoning_stream_filter.push_split(&chunk.text);
                 let mut visible_chunk = chunk.clone();
@@ -97563,6 +97576,9 @@ fn provider_engine_request_from_endpoint_body_with_sampling(
 }
 
 fn provider_requested_max_output_tokens(body: &Value) -> Option<u64> {
+    // Session validation sees the sealed transport body. Generation sees
+    // its already verified inner request. Both must enforce the same cap.
+    let body = body.get("contract_request").unwrap_or(body);
     body.get("max_tokens")
         .filter(|value| !value.is_null())
         .or_else(|| {
@@ -125693,7 +125709,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
 
     #[test]
     fn compatible_generation_limit_counts_samples_not_delimiters() {
-        struct AtLimit(u32);
+        struct AtLimit(u32, u32);
         impl ConcurrentGenerationBackend for AtLimit {
             fn backend_id(&self) -> &'static str {
                 "openai-compatible"
@@ -125714,7 +125730,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
                     text: text.to_owned(),
                 };
                 sink.on_reasoning_delimiter(chunk(0, "<think>"))?;
-                for i in 1..=150 {
+                for i in 1..=self.1 {
                     sink.on_token(chunk(i, "abcd"))?;
                 }
                 sink.on_reasoning_delimiter(chunk(151, "</think>"))?;
@@ -125739,9 +125755,10 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
                            "max_tokens":150});
         let body =
             provider_seal_local_contract_request(&input, &model.adapter, &model.model_id).unwrap();
-        let run = |n| {
+        assert_eq!(provider_requested_max_output_tokens(&body), Some(150));
+        let run = |n, fragments| {
             let mut backend = ConcurrentEngineBackend {
-                backend: ProviderConcurrentEngine::Generation(Arc::new(AtLimit(n))),
+                backend: ProviderConcurrentEngine::Generation(Arc::new(AtLimit(n, fragments))),
             };
             provider_engine_session_response_with_sampling(
                 &mut backend,
@@ -125754,7 +125771,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
                 &CancellationToken::new(),
             )
         };
-        let mut output = run(150).unwrap();
+        let mut output = run(150, 150).unwrap();
         assert_eq!(output.token_ids.len(), 150);
         assert!(output.content.is_empty());
         assert_eq!(
@@ -125766,9 +125783,18 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         assert_eq!(output.finish_reason, "length");
         assert_eq!(output.usage.output_tokens(), 154);
         assert_eq!(
-            provider_response_error_code(&run(151).unwrap_err()),
+            provider_response_error_code(&run(151, 150).unwrap_err()),
             "model_output_invalid"
         );
+        assert_eq!(
+            provider_response_error_code(&run(150, 151).unwrap_err()),
+            "model_output_invalid"
+        );
+        output.token_ids.push(999);
+        assert!(validate_provider_session_output(&terms, &body, &output)
+            .unwrap_err()
+            .to_string()
+            .contains("token ids"));
     }
 
     #[test]
