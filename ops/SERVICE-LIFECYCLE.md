@@ -32,6 +32,31 @@ checks that the engine is active. The ordinary AFTER comparison requires that
 same installed unit to be disabled and inactive, with no pull-in from a required
 unit. The other services and existing pauses retain their original checks.
 
+## Contract alignment
+
+Before any contract cutover, inventory every native and proxy peer, helper,
+gateway, worker, timer and Windows task. Stage the target contract version and
+digest from the approved release. Include the external operator JSON selected
+by each admission unit's `PROXY_ADMISSION_WORKER_CONFIG`. Stage the new network
+version for the issuer and every verifier. Preserve the network identity,
+credentials and policy bindings. Never edit signed invoices, receipts, pending
+work or payout records to make a version check pass.
+
+Run the current inventory with sufficient permission to inspect the worker
+processes. It checks each active admission worker's loaded configuration path,
+file age, role, release and local Core health and network. Missing evidence
+fails acceptance. A changed file requires restarting that worker. Require
+the issuer and all configured rails explicitly on the writer's BEFORE capture.
+The same expectations apply to AFTER. The reference for AFTER is the running
+target contract, which may have changed since BEFORE.
+
+Independently require the target contract version and digest on all peers and
+a matching authenticated applied prefix across the fleet. Verify that every
+service uses the approved release bindings, including inactive timer jobs.
+Check the queues for verification, issuance, final receipts and each payout
+rail. Confirm later work advances even if individual outputs lack funds. Never
+release a hold or replay a transfer on the basis of elapsed time alone.
+
 The gate deliberately refuses masked/unloaded units rather than assuming their
 configuration can be inspected. Resolve or explicitly inventory those holds
 before capturing acceptance; never turn a failed gate into a healthy baseline.

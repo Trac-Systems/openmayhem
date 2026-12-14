@@ -3,24 +3,132 @@
 
 Discover installed AND loaded OpenMayhem units, including sleeping wrappers.
 Never infer the required service set from process names or a stopped baseline.
-No secrets, environment variables or command lines are collected.
+Only non-sensitive service state and contract identifiers are recorded.
 """
 import argparse
 import datetime
 import hashlib
+import http.client
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+import urllib.parse
 
 UNIT = re.compile(r"(?:openmayhem|mayhem)-[A-Za-z0-9_.@:-]+\.(?:service|timer)\Z")
 PROPERTIES = (
     "Id", "LoadState", "UnitFileState", "ActiveState", "SubState", "Type",
-    "Result", "Requires", "Wants", "PartOf", "TriggeredBy",
+    "Result", "Requires", "Wants", "PartOf", "TriggeredBy", "MainPID",
 )
 ENABLED = {"enabled", "enabled-runtime"}
 USER_MANAGER = False
+
+ADMISSION = {
+    f"openmayhem-proxy-admission-{role}.service": role
+    for role in ("issuer", "verify-fiat", "verify-tnk", "verify-tap")
+}
+
+
+def bounded_json(stream):
+    raw = stream.read(524289)
+    if len(raw) > 524288:
+        raise ValueError("oversized document")
+    obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError("object required")
+    return obj
+
+
+def local_contract(origin):
+    # Never follow redirects, forward credentials, or probe a non-local address.
+    url = urllib.parse.urlsplit(origin)
+    if (url.scheme not in {"http", "https"} or url.hostname not in {"127.0.0.1", "::1", "localhost"}
+            or url.username is not None or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("expected local Core")
+    protocol = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+    def read(endpoint):
+        conn = protocol(url.hostname, url.port, timeout=4)
+        try:
+            conn.request("GET", "/v1/" + endpoint)
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError("Core unavailable")
+                return bounded_json(response)
+        finally:
+            conn.close()
+    health, status = read("health"), read("status")
+    if (health["ok"] is not True or type(health["contract_version"]) is not int
+            or health["contract_version"] < 1 or not re.fullmatch("[0-9a-f]{64}", health["contract_code_sha256"])):
+        raise ValueError("invalid Core contract")
+    network = dict(network_id=str(status["msb"]["networkId"]), msb_bootstrap=status["msb"]["bootstrapHex"],
+                   subnet_bootstrap=status["peer"]["subnetBootstrapHex"], contract_version=health["contract_version"])
+    return network, health["contract_code_sha256"]
+
+
+def admission_binding(pid):
+    # The worker reads its JSON once. A corrected file alone cannot prove a
+    # running process has reloaded it. Neither the file nor its path is logged.
+    if pid <= 1:
+        raise ValueError("no main process")
+    proc = Path("/proc") / str(pid)
+    prefix = b"PROXY_ADMISSION_WORKER_CONFIG="
+    paths = [os.fsdecode(e[len(prefix):]) for e in (proc / "environ").read_bytes().split(b"\0")
+             if e.startswith(prefix)]
+    if len(paths) != 1 or not Path(paths[0]).is_absolute():
+        raise ValueError("no worker config")
+    start_ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+    start = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) + start_ticks / os.sysconf("SC_CLK_TCK")
+    root = (proc / "cwd").resolve(strict=True)
+    with Path(paths[0]).open("rb") as f, (root / "contract/release.json").open("rb") as manifest:
+        if max(os.fstat(f.fileno()).st_ctime, os.fstat(manifest.fileno()).st_ctime) > start:
+            raise ValueError("configuration or release newer than process")
+        config, release = bounded_json(f), bounded_json(manifest)
+    return config, release
+
+
+def check_admission(units, expected, failures):
+    active = [name for name in ADMISSION if expected.get(name) == "active"]
+    if not active:
+        return {}
+    peers, evidence = {}, {}
+    reference = None
+    for name in active:
+        try:
+            pid = int(units[name]["MainPID"])
+            config, release = admission_binding(pid)
+            origin = config["core_origin"]
+            if origin not in peers:
+                peers[origin] = local_contract(origin)
+            network, digest = peers[origin]
+            role = ADMISSION[name]
+            if role == "issuer":
+                correct_role = config["phase"] == "issue"
+            else:
+                correct_role = config["phase"] == "verify" and config["verification"]["rail"] == role[7:]
+            configured = config["network"]["contract_version"]
+            if type(configured) is not int or type(release["contract_version"]) is not int:
+                raise ValueError("invalid version")
+            evidence[name] = dict(configured=configured, release=release["contract_version"],
+                                  live=network["contract_version"], digest=digest)
+            binding = (network, digest, config["issuer_pubkey"], config["fee_policy_hash"])
+            if reference is None:
+                reference = binding
+            if (not correct_role or config["network"] != network or binding != reference
+                    or release["contract_version"] != network["contract_version"]
+                    or release["contract_code_sha256"] != digest):
+                failures.append(f"{name}: admission role, policy, network or release differs from live Core")
+        except (OSError, KeyError, ValueError, IndexError, TypeError, http.client.HTTPException):
+            failures.append(f"{name}: cannot verify loaded admission configuration against live Core")
+    # Fail closed if a restart raced the observation.
+    current = inspect(active)
+    for name in active:
+        if (current.get(name, {}).get("MainPID") != units.get(name, {}).get("MainPID")
+                or current.get(name, {}).get("ActiveState") != "active"):
+            failures.append(f"{name}: worker changed during contract verification")
+    return evidence
 
 
 def systemctl(*args):
@@ -223,8 +331,11 @@ def main():
     if "inactive" in expected.values():
         expand_pause_dependencies(units, expected)
     failures = problems(units, expected)
+    admission = check_admission(units, expected, failures)
     result = {"schema_version": 1, "scope": scope, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "units": units, "expected": expected, "failures": failures}
+    if admission:
+        result["admission_contracts"] = admission
     if args.planned_engine_pause:
         validate_planned_engine_pause(args.planned_engine_pause, scope, units, expected)
         result["planned_engine_pause"] = args.planned_engine_pause
@@ -237,7 +348,6 @@ def main():
             failures.append(f"{PAYOUT_WORKER}: restored oneshot lacks its timer relationship or successful result")
     encoded = json.dumps(result, sort_keys=True, indent=2) + "\n"
     if args.output:
-        import os
         with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
             handle.write(encoded)
     print(encoded, end="")

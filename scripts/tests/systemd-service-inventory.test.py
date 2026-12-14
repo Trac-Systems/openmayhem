@@ -25,6 +25,58 @@ def unit(name, state="active", enabled="enabled", kind="simple", **extras):
 
 
 class InventoryTest(unittest.TestCase):
+    def test_running_admission_process_must_use_the_live_contract(self):
+        spec = importlib.util.spec_from_file_location("inventory", SCRIPT)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        network = {"contract_version": 32, "network_id": "918",
+                   "msb_bootstrap": "a" * 64, "subnet_bootstrap": "b" * 64}
+        digest = "f" * 64
+        units, bindings = {}, {}
+        for i, (name, role) in enumerate(gate.ADMISSION.items(), 20):
+            units[name] = unit(name, MainPID=str(i))
+            bindings[i] = ({"core_origin": "http://127.0.0.1:49223", "network": network.copy(),
+                            "issuer_pubkey": "c" * 64, "fee_policy_hash": "d" * 64,
+                            "phase": "issue" if role == "issuer" else "verify",
+                            "verification": {"rail": role[7:]}, "secret": "never-record-this"},
+                           {"contract_version": 32, "contract_code_sha256": digest})
+        def verify(expected_failures):
+            errors = []
+            with mock.patch.object(gate, "admission_binding", side_effect=bindings.__getitem__), \
+                    mock.patch.object(gate, "local_contract", return_value=(network, digest)) as check, \
+                    mock.patch.object(gate, "inspect", return_value=units):
+                result = gate.check_admission(units, gate.expectations(units), errors)
+                self.assertEqual(len(result), 4)
+                check.assert_called_once()
+            self.assertEqual(len(errors), expected_failures)
+            self.assertNotIn("never-record-this", json.dumps([result, errors]))
+        verify(0)
+        for config, release in bindings.values():
+            config["network"]["contract_version"] = 30
+        verify(4)
+        for config, release in bindings.values():
+            config["network"]["contract_version"] = 32
+        bindings[21][0]["network"]["network_id"] = "other"
+        bindings[22][1]["contract_code_sha256"] = "0" * 64
+        bindings[23][0]["verification"]["rail"] = "fiat"
+        verify(3)
+
+    def test_admission_fails_closed_and_does_not_log_private_config(self):
+        spec = importlib.util.spec_from_file_location("inventory", SCRIPT)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        for origin in ("http://example.org", "http://secret@localhost", "http://127.0.0.1/redirect"):
+            with self.assertRaises(ValueError):
+                gate.local_contract(origin)
+        name = "openmayhem-proxy-admission-issuer.service"
+        units = {name: unit(name, MainPID="24")}
+        errors = []
+        with mock.patch.object(gate, "admission_binding", side_effect=ValueError("private-path")), \
+                mock.patch.object(gate, "inspect", return_value={name: unit(name, MainPID="25")}):
+            self.assertFalse(gate.check_admission(units, gate.expectations(units), errors))
+        self.assertEqual(len(errors), 2)
+        self.assertNotIn("private-path", str(errors))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="mayhem-inventory-test-")
         self.addCleanup(self.tmp.cleanup)
