@@ -631,3 +631,89 @@ async fn slow_continuation_uses_current_healthy_evidence_after_observation_deadl
     assert_no_purchase(&mut f).await;
     f.stop().await;
 }
+
+#[tokio::test]
+async fn missing_presence_cannot_block_a_ready_seller_or_bypass_a_key_scope() {
+    use mayhem_proxy::discovery::{Entry, Mode, Page, QueryBinding, CATALOG_PREFIX};
+    let _case = ESTIMATE_CASE.lock().await;
+    let mut f = configured(ProfileResolutionLimits::default()).await;
+    let mut input = start(&f);
+    let catalog = f.control.control.catalog();
+    let current = catalog.read().unwrap().status().committed.unwrap();
+    let mut proof = current.proof.clone();
+    proof.signed_length += 1;
+    proof.tree_hash = format!("{:064x}", proof.signed_length);
+
+    // Publish a second slot in the same market, without its own heartbeat.
+    let mut missing = f.harness.template.terms.offer.clone();
+    missing.ctx_bracket = if missing.ctx_bracket == "le128k" {
+        "le256k"
+    } else {
+        "le128k"
+    }
+    .into();
+    let id = format!(
+        "{}/{}/{}",
+        missing.market_id,
+        missing.provider_pubkey,
+        missing.slot_id().unwrap()
+    );
+    let alternate = format!("proxy/offer/{id}");
+    let page = Page {
+        ok: true,
+        lane: "proxy".into(),
+        schema_version: 1,
+        request_nonce: "c".repeat(64),
+        query: QueryBinding::catalog(),
+        context: current.context,
+        proof,
+        mode: Mode::Changes,
+        base_proof: Some(current.proof),
+        entries: vec![Entry {
+            key: format!("{CATALOG_PREFIX}offers/{id}"),
+            value: json!({"active":true,"revision":missing.revision,"digest":missing.digest().unwrap(),"offer":missing}),
+        }],
+        truncated: false,
+        next_cursor: None,
+        checkpoint: Some(format!("pdc1.resolver.{}", "e".repeat(128))),
+    };
+    catalog
+        .apply(
+            &catalog.refresh_ticket().unwrap(),
+            &page,
+            super::super::super::now_millis_u64(),
+        )
+        .unwrap();
+    let mut keys = f.tokens.clone();
+    keys.tokens[0].models.push(alternate.clone());
+    std::fs::write(
+        f.directory.path().join("tokens.json"),
+        serde_json::to_vec(&keys).unwrap(),
+    )
+    .unwrap();
+    for previous in [Value::Null, json!(alternate)] {
+        input["previous_model"] = previous;
+        let (code, value) = send(f.router.clone(), input.clone(), "owner-fixture-key").await;
+        assert_eq!(code, StatusCode::OK, "{value}");
+        assert_eq!(value["status"], "selected", "{value}");
+        assert_eq!(value["selection"]["model"], model(&f.harness));
+        assert_eq!(value["considered_candidates"], 2);
+        assert_eq!(value["exclusions"]["provider_presence_unavailable"], 1);
+        assert!(value["continuation"].is_null());
+    }
+    input["model_allowlist"] = json!([alternate]);
+    let (_, waiting) = send(f.router.clone(), input, "owner-fixture-key").await;
+    assert_eq!(waiting["pending_reason"], "presence_pending", "{waiting}");
+    assert!(waiting["selection"].is_null());
+    assert_eq!(waiting["exclusions"]["key_model_excluded"], 1);
+    let (_, retry) = send(
+        f.router.clone(),
+        waiting["continuation"].clone(),
+        "owner-fixture-key",
+    )
+    .await;
+    assert_eq!(retry["pending_reason"], "presence_pending");
+    assert_eq!(retry["index_reads"], waiting["index_reads"]);
+    assert_no_purchase(&mut f).await;
+    f.stop().await;
+}

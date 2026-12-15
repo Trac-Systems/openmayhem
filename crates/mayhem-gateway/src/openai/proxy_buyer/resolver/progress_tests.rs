@@ -89,6 +89,7 @@ fn fixture() -> (Session, Best) {
         traversal_done: false,
         taxonomy: None,
         waiting: None,
+        discovery: Discovery::default(),
         lease_until: None,
         pending_reason: None,
     };
@@ -171,4 +172,80 @@ fn unavailable_suppliers_do_not_veto_a_validated_alternative() {
         candidate_availability(Eligibility::CatalogUnavailable, true),
         Some(Checked::Excluded("catalog_unavailable", true))
     ));
+}
+
+#[test]
+fn ready_ranking_is_independent_of_missing_offer_order() {
+    for missing_first in [true, false] {
+        let (mut session, mut expensive) = fixture();
+        let (_, mut cheap) = fixture();
+        expensive.score = 90;
+        cheap.score = 10;
+        cheap.model = "cheaper".into();
+        session.page.push_back(expensive.published.clone());
+        if missing_first {
+            session.defer_presence(1);
+        }
+        session.consider(Checked::Ready(expensive));
+        if !missing_first {
+            session.defer_presence(1);
+        }
+        session.consider(Checked::Ready(cheap));
+        assert!(!session.retry_presence(Duration::from_secs(15)));
+        assert_eq!(session.considered, 3);
+        assert_eq!(session.best.unwrap().model, "cheaper");
+        assert_eq!(session.exclusions["provider_presence_unavailable"], 1);
+        assert!(session.discovery.deferred.is_empty());
+    }
+}
+
+#[test]
+fn a_cold_search_has_one_deadline_even_across_many_pages() {
+    let (mut session, template) = fixture();
+    for _ in 0..100 {
+        session.page.push_back(template.published.clone());
+        session.defer_presence(2);
+        assert!(session.discovery.deferred.len() <= 2);
+    }
+    let started = session.discovery.started;
+    session.traversal_done = true;
+    session.cursor = Some("last".into());
+    assert!(session.retry_presence(Duration::from_secs(15)));
+    assert!(session.cursor.is_none());
+    assert!(!session.traversal_done);
+    assert_eq!(session.discovery.started, started);
+    for _ in 0..100 {
+        session.page.push_back(template.published.clone());
+        session.defer_presence(2);
+    }
+    assert_eq!(session.discovery.started, started);
+    assert!(!session.retry_presence(Duration::ZERO));
+    assert_eq!(session.exclusions["provider_presence_timeout"], 100);
+    assert_eq!(session.considered, 100);
+    assert!(session.best.is_none());
+    assert_eq!(session.unknown, 0);
+}
+
+#[test]
+fn cold_page_rechecks_only_missing_offers_and_never_waives_unknown_evidence() {
+    let (mut session, candidate) = fixture();
+    session.page.push_back(candidate.published.clone());
+    session.consider(Checked::Excluded("provider_busy", false));
+    session.defer_presence(4);
+    assert!(session.retry_presence(Duration::from_secs(15)));
+    assert_eq!(session.page.len(), 1);
+    assert_eq!(session.considered, 1);
+    session.page.pop_front();
+    session.consider(Checked::Ready(candidate));
+    assert!(!session.retry_presence(Duration::from_secs(15)));
+    assert_eq!(session.considered, 2);
+    assert!(session.best.is_some());
+
+    let (mut session, candidate) = fixture();
+    session.page.push_back(candidate.published);
+    session.defer_presence(4);
+    session.consider(Checked::Excluded("observation_deadline", true));
+    assert!(!session.retry_presence(Duration::from_secs(15)));
+    assert_eq!(session.unknown, 1);
+    assert!(session.best.is_none());
 }

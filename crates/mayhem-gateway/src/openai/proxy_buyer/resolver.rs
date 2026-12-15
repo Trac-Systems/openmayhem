@@ -159,6 +159,7 @@ struct Session {
     traversal_done: bool,
     taxonomy: Option<TaxonomyTraversal>,
     waiting: Option<Waiting>,
+    discovery: Discovery,
     lease_until: Option<Instant>,
     pending_reason: Option<&'static str>,
 }
@@ -172,6 +173,15 @@ struct TaxonomyTraversal {
     query: Option<String>,
     exhausted: bool,
 }
+// Missing heartbeats must not serialize a search. Keep at most one page of
+// unresolved offers, one market lease and one deadline for the entire lookup.
+#[derive(Default)]
+struct Discovery {
+    started: Option<Instant>,
+    missing: u64,
+    deferred: VecDeque<PublishedOffer>,
+}
+
 struct Waiting {
     model: String,
     started: Instant,
@@ -626,12 +636,66 @@ async fn start(
         traversal_done: false,
         taxonomy,
         waiting: None,
+        discovery: Discovery::default(),
         lease_until: None,
         pending_reason: None,
     })
 }
 
 impl Session {
+    fn defer_presence(&mut self, limit: usize) {
+        let discovery = &mut self.discovery;
+        discovery.started.get_or_insert_with(Instant::now);
+        discovery.missing += 1;
+        let offer = self.page.pop_front().unwrap();
+        if discovery.deferred.len() < limit {
+            discovery.deferred.push_back(offer);
+        }
+    }
+
+    // Called only at the end of the pinned scope. Recheck just the deferred
+    // sellers if they fit in one page. For a larger all-cold scope, reuse the
+    // pinned index, never accumulating an offer list or extending the timer.
+    fn retry_presence(&mut self, timeout: Duration) -> bool {
+        let discovery = &mut self.discovery;
+        let missing = std::mem::take(&mut discovery.missing);
+        if missing == 0 {
+            return false;
+        }
+        let expired = discovery.started.unwrap().elapsed() >= timeout;
+        if self.best.is_some() || self.unknown > 0 || expired {
+            discovery.deferred.clear();
+            self.considered += missing;
+            let reason = if expired {
+                "provider_presence_timeout"
+            } else {
+                "provider_presence_unavailable"
+            };
+            *self.exclusions.entry(reason).or_default() += missing;
+            return false;
+        }
+        if discovery.deferred.len() as u64 == missing {
+            self.page = std::mem::take(&mut discovery.deferred);
+            // Visit the last observed market first. With a single lease this
+            // also rotates which cold market stays subscribed between polls.
+            self.page.rotate_right(1);
+        } else {
+            discovery.deferred.clear();
+            self.cursor = None;
+            self.traversal_done = false;
+            self.considered = 0;
+            self.exclusions.clear();
+            if let Some(t) = &mut self.taxonomy {
+                t.cursor = None;
+                t.current = None;
+                t.query = None;
+                t.scopes.clear();
+                t.exhausted = false;
+            }
+        }
+        true
+    }
+
     fn exclude(&mut self, reason: &'static str, unknown: bool) {
         *self.exclusions.entry(reason).or_default() += 1;
         self.unknown += u64::from(unknown);
@@ -768,6 +832,9 @@ async fn advance(
                                 Some(selected),
                             ));
                         }
+                        // Retain a compatible seller only while it is actually
+                        // usable. The full search also covers this offer.
+                        Checked::Pending("presence_pending") => (),
                         Checked::Pending(reason) => return Ok(pending(session, reason)),
                         Checked::Excluded(_, true) => {
                             session.exclude("previous_model_unresolved", true)
@@ -868,16 +935,29 @@ async fn advance(
     }
     while let Some(published) = session.page.front().cloned() {
         match check(state, runtime, session, published).await {
+            Checked::Pending("presence_pending") => {
+                session.defer_presence(runtime.resolver.limits.candidates_per_step);
+            }
             Checked::Pending(reason) => return Ok(pending(session, reason)),
             checked => {
                 session.consider(checked);
                 session.page.pop_front();
-                session.waiting = None;
+                if session.discovery.missing == 0 {
+                    session.waiting = None;
+                }
             }
         }
     }
     if !session.traversal_done {
         return Ok(pending(session, "scope_remaining"));
+    }
+    if session.retry_presence(Duration::from_millis(
+        runtime.resolver.limits.observation_timeout_ms,
+    )) {
+        session.lease_until = session.discovery.started.map(|started| {
+            started + Duration::from_millis(runtime.resolver.limits.observation_timeout_ms)
+        });
+        return Ok(pending(session, "presence_pending"));
     }
     if session.unknown > 0 || session.best.is_none() {
         session.complete = true;
@@ -995,10 +1075,15 @@ fn observe_market(
     model: &str,
 ) -> Option<Checked> {
     if session.waiting.as_ref().is_none_or(|w| w.model != model) {
+        // Keep uninterrupted interest when moving between offers in one
+        // market. Switching markets must still free the old quota first.
+        let lease = session.waiting.take().and_then(|w| w.lease).filter(|lease| {
+            matches!(proxy_request::Selector::parse(model), Ok(Some(s)) if s.market() == lease.market())
+        });
         session.waiting = Some(Waiting {
             model: model.into(),
             started: Instant::now(),
-            lease: None,
+            lease,
         });
     }
     let waiting = session.waiting.as_mut().unwrap();
