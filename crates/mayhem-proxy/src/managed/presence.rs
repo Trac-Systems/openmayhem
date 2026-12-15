@@ -15,6 +15,10 @@ pub struct Health {
     pub published: u64,
     pub canonical_failures: u64,
     pub reconnects: u64,
+    // At most one local observation per configured offer. Never publish this
+    // diagnostic map, only the pre-existing signed presence message.
+    #[serde(skip)]
+    pub(crate) latest: Arc<BTreeMap<usize, crate::setup::monitoring::Sent>>,
 }
 pub(super) struct Runner {
     pub entries: Vec<Entry>,
@@ -92,12 +96,17 @@ impl Runner {
         let mut last: BTreeMap<usize, (Instant, Signed)> = BTreeMap::new();
         let mut due = vec![Instant::now(); self.entries.len()];
         let mut rails = vec![0usize; self.entries.len()];
-        let mut queries = self.entries.iter().map(|e| e.query.clone()).collect::<Vec<_>>();
+        let mut queries = self
+            .entries
+            .iter()
+            .map(|e| e.query.clone())
+            .collect::<Vec<_>>();
         let mut cursor = 0;
         let mut timer = tokio::time::interval(Duration::from_millis(250));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut health = Health {
             connected: true,
+            latest: Arc::default(),
             ..updates.borrow().clone()
         };
         updates.send_replace(health.clone());
@@ -156,6 +165,7 @@ impl Runner {
                                 r=bridge.send(&channel,&message)=>{r.map_err(|_|Error::Transport)?;},
                                 _=stopped(&mut stop)=>break,
                             }
+                            Arc::make_mut(&mut health.latest).insert(i, crate::setup::monitoring::Sent::new(&entry.route, &message.body));
                             last.insert(i,(Instant::now(),message));health.published=health.published.saturating_add(1);
                         }
                     }

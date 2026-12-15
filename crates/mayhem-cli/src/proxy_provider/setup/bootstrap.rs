@@ -320,17 +320,23 @@ async fn choices(
             hold_expiry,
         }
     };
-    let max_attempts = number(input, output, "Cumulative probe attempt allowance", "")?;
+    writeln!(output, "The setup validation probe and automatic recovery probes share one allowance. Attempts and estimated cost count when a probe is reserved.")?;
+    let max_attempts = number(
+        input,
+        output,
+        "Initial probe attempt allowance (lifetime unless renewal is enabled)",
+        "",
+    )?;
     let max_cost_microusd = usd_to_microusd(&ask(
         input,
         output,
-        "Cumulative probe allowance in USD (up to 6 decimal places; 0 only for no-charge backend)",
+        "Absolute cumulative probe cost cap in USD (up to 6 decimal places, 0 only for a no-charge upstream)",
         "",
     )?)?;
     let per_attempt_cost_microusd = usd_to_microusd(&ask(
         input,
         output,
-        "Approved maximum estimated USD per probe",
+        "Conservative upper estimate in USD per probe (use the upstream's pricing)",
         "",
     )?)?;
     let probe_output_limit = number(
@@ -348,8 +354,29 @@ async fn choices(
     let allow_recovery_probes = yes(
         input,
         output,
-        "Allow targeted recovery probes within this same cumulative allowance? yes/no",
+        "Allow automatic recovery monitoring probes within the reviewed allowance? yes/no",
     )?;
+    let renew_every_seconds = if allow_recovery_probes {
+        let seconds = super::allowance::parse_renew_every_seconds(&ask(
+            input,
+            output,
+            "Renewal interval in seconds after the initial allowance is used (15–86400, 30 recommended for 60-second evidence, 0 disables renewal)",
+            "0",
+        )?)
+        .map_err(anyhow::Error::msg)?;
+        (seconds != 0).then_some(seconds)
+    } else {
+        None
+    };
+    let probe_budget = mayhem_proxy::capacity::probes::Budget {
+        max_attempts,
+        max_cost_microusd,
+        per_attempt_cost_microusd,
+        renew_every_seconds,
+    };
+    for warning in super::allowance::budget_warnings(&probe_budget) {
+        writeln!(output, "{warning}")?;
+    }
     let tokenizer = if endpoint != ProxyEndpoint::Decisions {
         writeln!(output, "LLM readiness requires approved local tokenizer data. This measures speed, never billing or remote model identity; no tokenizer is guessed/downloaded.")?;
         let file = match &args.tokenizer_file {
@@ -410,11 +437,7 @@ async fn choices(
         }],
         sequence,
         settlement_policy,
-        probe_budget: mayhem_proxy::capacity::probes::Budget {
-            max_attempts,
-            max_cost_microusd,
-            per_attempt_cost_microusd,
-        },
+        probe_budget,
         probe_output_limit,
         probe_timeout_ms,
         allow_recovery_probes,

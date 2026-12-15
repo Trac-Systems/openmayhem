@@ -1,13 +1,14 @@
-//! Byte-identical responses exported from actual SITE admin publication/HTTP/PG.
+//! SITE admin publication fixtures, bound to the local test peer at load time.
 use super::*;
 use axum::{extract::State, routing::any};
 use std::sync::atomic::{AtomicUsize, Ordering};
 fn fixture() -> Value {
-    serde_json::from_str(include_str!(concat!(
+    let data = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../mayhem-proxy/tests/fixtures/taxonomy-routing-v1.json"
     )))
-    .unwrap()
+    .unwrap();
+    super::taxonomy::bind_test_network(data, "original")
 }
 fn hash(domain: &str, value: &Value) -> String {
     let mut bytes = domain.as_bytes().to_vec();

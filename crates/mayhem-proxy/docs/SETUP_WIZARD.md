@@ -348,7 +348,7 @@ service for an expired permit; never create another invoice merely to retry.
 Renewal and collection remain service/canonical decisions.
 
 A changed probe file invalidates the reviewed probe-plan digest. The probe always
-uses existing shared capacity and cumulative allowance. Exhaustion or uncertain
+uses existing shared capacity and the approved monitoring allowance. Exhaustion or uncertain
 work cannot become a successful observation or reset the allowance. Publication
 requires an explicit review and separate confirmation; recovery reconciles the
 original retained operation rather than creating another identity/fee.
@@ -364,7 +364,8 @@ tokenizer references without opening a capacity authority or dispatching work.
 The original connection fingerprint, route, group, physical constraints and
 cumulative probe policy are retained. A template cannot substitute other offers,
 rates or an adapter. Setting `allow_recovery_probes` authorizes only the exact
-existing probe request within the same remaining cumulative allowance.
+existing probe request within the same reviewed policy. Recurrence requires an
+explicit renewal interval.
 
 The CLI has **Review Run**, **Begin Run**, and **Reconcile Run** actions. The
 existing authenticated dashboard has the same controls. Unattended action bodies
@@ -544,62 +545,101 @@ chat, measured streaming speed. A fresh heartbeat alone cannot grant capacity.
 Core 0.2.322 samples the guest's current UTC when signing each heartbeat.
 See [signed availability](../PRESENCE.md#evidence-and-timing) for clock checks.
 
-Recovery probes share the initial check's **cumulative** attempt and cost
-limits. Enabling recovery allows it to use the remaining budget. Five attempts
-can run out quickly on an idle provider. A restart, config reload or payment
-does not replenish these limits. For a named setup with a retained Run, use
-the same Mayhem home and wallet as the wizard. For an explicit setup file,
-replace `--name NAME` with `--config PATH`.
+### Live checks
 
-1. Inspect the configured limits with the controller running or stopped.
+Version 0.2.323 adds bounded, private monitoring snapshots. Use the existing
+home and setup name. For explicit wizard files substitute `--config PATH`.
+For a direct Serve controller use `--managed-config PATH` and inspect the
+`routes` map. No check below starts a probe, opens the live capacity store,
+or requires a restart.
+
+```sh
+mayhem provider proxy health --name NAME --json
+mayhem provider proxy doctor --name NAME --json
+mayhem provider proxy setup probe-budget --name NAME
+```
+
+A successful read may describe an unhealthy controller. Inspect the returned
+status and reason. A snapshot is specific to its Run configuration and expires
+after 15 seconds. The controller coalesces updates to one file approximately
+every five seconds. Compare local `free_slots` with `advertised_free_slots` from a current signed
+publication. Multiple offers sharing a route do not add slots. Compare
+`heartbeat_remaining_ms` and `throughput_remaining_ms` to distinguish a
+current heartbeat from expired speed evidence. Buyer delivery requires
+independent verification.
+
+| Observation | Action |
+| --- | --- |
+| Missing, stale, future-dated or changed snapshot | Check the active controller, release, setup path, permissions and UTC. Wait for a current report. |
+| Disconnected or no fresh local publication | Check peer connectivity, canonical offer, payment binding and clock. Verify buyer receipt independently. |
+| Busy or probe running | Wait for that work to complete. Avoid repeated tests. |
+| Missing or stale speed | Check actual streaming and tokenizer data. A short completion can leave speed unmeasured. |
+| Retained work | Verify the original outcome before any operator recovery. |
+| Renewal pending | Check `retry_after_ms` and the next observation. This is eligibility to try, never a guaranteed readiness time. |
+| Attempt or cost limit | Review `used_attempts`, `remaining_by_budget`, allocated cost and the operator-approved policy. |
+| Ready | Confirm the exact seller and rail from a buyer, including after an idle evidence window. |
+
+### Choosing an allowance
+
+The initial check and recovery share a connection's allowance. Omitting
+`renew_every_seconds` preserves the old cumulative limit, including on upgrade.
+With five attempts and one check per minute, setup and monitoring together
+cover roughly five minutes. Restarts, payments and idle time never refill a
+finite grant. A healthy local completion alone does not keep a listing online.
+
+For a **no-charge upstream**, use zero estimated cost and zero cost cap only
+after confirming there is no upstream charge. Enable recovery and review
+30-second renewal for the usual 60-second evidence lifetime. Renewal also
+enables earlier refresh checks while evidence is still valid. The controller
+checks for a due refresh at most every two seconds at the standard polling
+interval. A 10-second probe deadline normally leaves about 15 seconds of
+lead time. Real traffic can refresh the evidence instead. Slow or failed
+checks, occupied capacity, backoff and retained work can still cause gaps.
+
+The initial grant remains usable. After it is spent, at most **one** further
+reservation becomes eligible per interval (15 to 86,400 seconds) measured
+from the last reservation. No missed checks accumulate. The active process
+uses elapsed time and persists the reservation timestamp across restarts.
+Old exhausted grants without a timestamp permit one immediate check only
+after explicit renewal consent. The interval is a rate limit, not a timer
+that sends a request regardless of need.
+
+Metered probes reserve the approved per-attempt upper estimate at reservation.
+The **absolute** lifetime cost ceiling always applies. For example, 30,000
+micro-USD at 5,000 per probe covers six attempts total even with renewal.
+A million micro-USD equals one USD. Configure a conservative estimate based
+on the upstream's price. An external service bills under its own terms.
+
+### Changing a retained Run
+
+1. Check live health first. Only use `setup probe-budget --name NAME --usage`
+   for offline inspection with the matching controller stopped. It opens the
+   store exclusively under its restart fence. Keep the same wallet options.
+2. With recovery already enabled, preview recurrence without changing the
+   initial grant or spending cap.
 
    ```sh
-   mayhem provider proxy setup probe-budget --name NAME
+   mayhem provider proxy setup probe-budget --name NAME --renew-every-seconds 30
    ```
 
-2. To check consumption, use an idle handoff when the original controller
-   is stopped and the capacity store is free. Keep the model and peer intact.
-   Supply the original wallet options if needed, including
-   `--wallet-password-file PATH` for an encrypted wallet.
+   Use `--renew-every-seconds 0` to disable recurrence. Omitting this option
+   preserves the existing setting. To raise a finite limit, preview
+   `--max-attempts TOTAL` or `--max-cost-microusd TOTAL`. Both are absolute
+   totals. The original per-check estimate remains fixed. No preview sends
+   a probe, makes a payment or stops a controller.
+3. Review current and proposed terms. Only with approval and at an idle
+   handoff, repeat the exact preview with `--accept DIGEST` using the returned
+   `acceptance_digest`. This retires only the matching supervised controller.
+   A changed draft or stale digest requires fresh review.
+4. Open `mayhem provider proxy setup wizard --name NAME`, review the
+   replacement Run with **g**, then **b** and confirm with **run**. Keep the
+   original template, admission, published offer, payout bindings and state.
+   Check live health and buyer visibility again.
 
-   ```sh
-   mayhem provider proxy setup probe-budget --name NAME --usage
-   ```
-
-   This opens the existing store exclusively using its normal restart fence.
-   It shows used attempts, allocated cost and remaining attempts under both
-   limits. An outstanding probe requires separate investigation. A higher
-   ceiling will never clear it. If budget remains, check for failed probes,
-   stale health, missing streaming speed or a busy provider before raising it.
-
-3. When more probes are needed, review an **absolute** total. This example
-   sets a total of 100 attempts for a no-charge backend. If five have already
-   been spent, at most 95 remain. Choose totals for your own workload.
-
-   ```sh
-   mayhem provider proxy setup probe-budget --name NAME --max-attempts 100
-   ```
-
-   On a metered upstream, include `--max-cost-microusd TOTAL` if the cost
-   ceiling also needs to rise. One million units means USD 1. The original
-   per-attempt estimate stays fixed. Review the current and proposed totals.
-   The preview sends no probe and stops no process.
-
-4. Only if the proposed totals are acceptable and the controller is idle,
-   repeat the exact preview command with `--accept DIGEST`, using its
-   `acceptance_digest`. Keep the original probe plan and Run template intact.
-   The command checks the retained configuration, retires only its matching
-   controller through the running supervisor and saves the approved ceilings.
-   Stale approval or changed configuration requires a fresh review.
-
-5. Open `mayhem provider proxy setup wizard --name NAME`, review the
-   replacement Run with **g**, then choose **b** and confirm with **run**.
-   This keeps the original admission, published offer, payout terms, usage
-   and pending work. Wait for fresh evidence before checking buyer routing.
-
-For a manually managed controller, update the cumulative limits in its
-existing connection configuration under `probe_budget` and restart just that
-controller. Preserve the same group, state directory and per-attempt bound.
+For manual Serve, review the existing connection's `probe_budget` and route
+recovery configuration. Add `"renew_every_seconds": 30` to the budget only
+with consent. Remove the field to disable renewal. Preserve the same group,
+store and per-attempt cost. Restart only the affected controller when idle.
 
 A completed synchronous health-check response can fail validation without keeping
 its execution slot occupied. Core 0.2.307 retains transport completion separately

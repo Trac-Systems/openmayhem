@@ -171,3 +171,17 @@ probe. The admission service remains responsible for actual collection and permi
 issuance/renewal; status reconciles its result for the same original operation.
 Saving never starts serving. Fixture UI checks are not live payment or native
 Windows acceptance; see the [platform limits](SETUP_WIZARD.md#platform-and-acceptance-limits).
+
+## Monitoring the running provider
+
+After Run, **Refresh monitoring** reads the latest private report while
+preserving edits. It shows local publication, free slots, throughput freshness,
+probe usage and remaining cost allowance. It neither contacts the model nor
+confirms buyer delivery. The suggested terminal command is advisory.
+
+In first-time setup, review **Probe allowance and recovery**. Choose whether
+recovery may use the grant, then separately opt in to recurring checks if
+desired. For 60-second evidence a 30-second renewal interval leaves room
+for refresh. Recurrence cannot increase the operator's total cost limit.
+Existing controllers keep their original grant. See [monitoring recovery](SETUP_WIZARD.md#monitoring-recovery)
+for the preview, acceptance and replacement Run procedure.

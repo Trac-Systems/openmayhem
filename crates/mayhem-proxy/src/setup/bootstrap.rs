@@ -236,6 +236,9 @@ fn generate(
 ) -> Result<Validation> {
     require(
         (1..=1024).contains(&choices.concurrency)
+            && choices.probe_budget.valid_renewal()
+            && (choices.probe_budget.renew_every_seconds.is_none()
+                || choices.allow_recovery_probes)
             && choices.served_context > 0
             && choices.closed_retention_ms > 0
             && host.worker_program.is_absolute()

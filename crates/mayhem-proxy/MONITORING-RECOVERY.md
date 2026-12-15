@@ -67,6 +67,7 @@ The stored completion binds the operator confirmation to its evidence digest.
 This releases **only the confirmed-stopped monitoring probe**, not paid requests.
 Already allocated monitoring cost and attempt count remain consumed. No healthy
 measurement is invented. Restart the controller with its original state and
-require a fresh successful configured probe before advertising readiness. If
-the cumulative monitoring allowance is exhausted, any increase must be explicit;
-restarting does not renew it.
+require a fresh successful configured probe before advertising readiness. Restarting cannot renew a finite grant. Review an explicit increase or
+opt in to [rate-limited monitoring](docs/SETUP_WIZARD.md#monitoring-recovery).
+Use `mayhem provider proxy doctor --name NAME --json` on a running controller
+before considering manual recovery.

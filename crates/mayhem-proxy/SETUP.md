@@ -87,8 +87,9 @@ runtime's `state_dir/capacity.redb` when sharing its authority; its exclusive
 database lock rejects this command while that runtime owns the store. Never use
 a new capacity file to retry or work around retained occupancy.
 
-`budget` is the existing cumulative `max_attempts`, `max_cost_microusd` and
-`per_attempt_cost_microusd` allowance. It authorizes operator upstream use; it is
+`budget` contains the initial `max_attempts`, absolute `max_cost_microusd`
+and `per_attempt_cost_microusd`. Optional `renew_every_seconds` requires
+[explicit approval](docs/SETUP_WIZARD.md#monitoring-recovery). It authorizes operator upstream use; it is
 not an exact upstream price or a buyer balance. Repeated plans/restarts preserve
 consumed allowance. An increase is a new explicit operator authorization. Zero
 per-attempt cost is permitted only when the operator deliberately declares a

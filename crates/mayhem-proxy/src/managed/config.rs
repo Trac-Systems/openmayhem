@@ -108,6 +108,7 @@ pub struct Recovery {
 /// untrusted requests cannot manufacture startup authority from JSON.
 pub struct Prepared {
     pub(super) config: Config,
+    pub(super) source_digest: Digest,
     pub(super) identity: attempts::Identity,
     pub(super) bridge: mayhem_bridge::ScBridgeConfig,
     pub(super) connections: BTreeMap<Digest, super::Connection>,
@@ -152,9 +153,10 @@ impl Prepared {
         supervised: bool,
         expected: Option<&Digest>,
     ) -> Result<Self> {
+        let source_digest = config.digest()?;
         if let Some(expected) = expected {
             require(
-                &config.digest()? == expected
+                &source_digest == expected
                     && config
                         .connections
                         .iter()
@@ -250,7 +252,9 @@ impl Prepared {
         let mut connection_pins = BTreeSet::new();
         let mut connection_names = BTreeSet::new();
         for c in &mut config.connections {
-            require(c.ceiling > 0 && ids.insert(c.group.clone()))?;
+            require(
+                c.ceiling > 0 && ids.insert(c.group.clone()) && c.probe_budget.valid_renewal(),
+            )?;
             relative(&mut c.config_file, &parent);
             let private = ConnectionConfig::load(&c.config_file).map_err(|_| Error::Protection)?;
             if supervised {
@@ -482,6 +486,7 @@ impl Prepared {
             .require_parallel_received_limits(recovery_limits.into_values())
             .map_err(|_| Error::RecoveryCapacity)?;
         Ok(Self {
+            source_digest,
             config,
             identity,
             bridge,

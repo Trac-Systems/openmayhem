@@ -66,6 +66,32 @@ fn show(view: &FlowView) -> Result<()> {
             println!("Mainnet settlement terms differ from this setup. Review with mayhem provider proxy setup settlement-policy and the same setup name. Keep the existing admission and listing.");
         }
     }
+    if let Some(report) = &view.monitoring {
+        println!(
+            "Local monitoring {} ({}) · heartbeat {} · speed {} · free slots {}",
+            report.status,
+            report.reason,
+            report.heartbeat,
+            report.throughput_evidence,
+            report
+                .free_slots
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        );
+        if let Some(b) = &report.probe_budget {
+            println!(
+                "Probes used {} · available now {} · estimated cost reserved {}/{} micro-USD",
+                b.used_attempts,
+                b.remaining_by_budget,
+                b.allocated_cost_microusd,
+                b.max_cost_microusd
+            );
+        }
+        println!("{}", report.recommended_action);
+        if let Some(command) = &report.command {
+            println!("Review only    {command}");
+        }
+    }
     for step in &view.steps {
         println!(
             "  {}: {}",
@@ -333,7 +359,7 @@ pub async fn run(args: WizardArgs) -> Result<()> {
                     "Managed Run plan: {}",
                     serde_json::to_string_pretty(&plan.action_result)?
                 );
-                if command=="g" || prompt("Install exactly this persistent controller? Configured recovery probes may consume the existing allowance. Type run","cancel")? != "run" { continue; }
+                if command=="g" || prompt("Install exactly this persistent controller? Recovery may use the approved allowance, including any recurring attempts. Type run","cancel")? != "run" { continue; }
                 FlowAction::StartRun {
                     expected_revision,
                     plan_digest: serde_json::from_value(plan.action_result["plan_digest"].clone())?,

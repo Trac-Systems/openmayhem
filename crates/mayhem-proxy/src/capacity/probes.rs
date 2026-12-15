@@ -18,12 +18,16 @@ pub(super) const SCOPES: TableDefinition<&str, &str> =
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budget {
-    /// Cumulative allowance. Increase explicitly to renew; zero disables new probes.
+    /// Initial cumulative grant. Without explicit renewal this is a hard limit.
     pub max_attempts: u64,
     pub max_cost_microusd: u64,
     /// Operator-approved upper estimate, not a quote supplied by an untrusted API.
     /// Zero is permitted for an explicitly approved no-charge backend.
     pub per_attempt_cost_microusd: u64,
+    /// Optional minimum spacing after the grant is used. No unused intervals
+    /// accrue and the absolute cost limit always applies. Omit for legacy plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew_every_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -34,6 +38,94 @@ pub struct BudgetStatus {
     pub allocated_cost_microusd: u64,
     /// One bounded diagnostic record, not an inference history or financial receipt.
     pub last_completed: Option<Completion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_reservation: Option<ReservationTime>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReservationTime {
+    utc_ms: u64,
+    fence: u64,
+    tick_ms: u64,
+}
+impl ReservationTime {
+    fn capture(authority: &Authority) -> Result<Self> {
+        let utc_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid)?
+            .as_millis()
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
+        Ok(Self {
+            utc_ms,
+            fence: authority.fence,
+            tick_ms: authority.now()?,
+        })
+    }
+}
+impl Budget {
+    pub fn valid_renewal(&self) -> bool {
+        self.renew_every_seconds
+            .is_none_or(|s| (15..=86_400).contains(&s) && self.max_attempts > 0)
+    }
+}
+impl BudgetStatus {
+    fn financial_room(&self) -> u64 {
+        let Some(cost) = self
+            .policy
+            .max_cost_microusd
+            .checked_sub(self.allocated_cost_microusd)
+        else {
+            return 0;
+        };
+        cost.checked_div(self.policy.per_attempt_cost_microusd)
+            .unwrap_or(u64::MAX)
+            .min(u64::MAX - self.used_attempts)
+    }
+    fn initial_room(&self) -> u64 {
+        self.policy
+            .max_attempts
+            .saturating_sub(self.used_attempts)
+            .min(self.financial_room())
+    }
+    fn wait_ms(&self, elapsed: Option<u64>) -> Option<u64> {
+        if self.initial_room() > 0 || self.financial_room() == 0 || !self.policy.valid_renewal() {
+            return None;
+        }
+        let interval = self.policy.renew_every_seconds? * 1000;
+        // A pre-upgrade grant has no recorded time. The explicitly approved
+        // transition can issue one probe immediately, never a backlog.
+        Some(interval.saturating_sub(elapsed.unwrap_or(interval)))
+    }
+    /// Read-only estimate for a stopped controller. Only the atomic reservation
+    /// can confer dispatch authority.
+    pub fn retry_after_ms(&self, now_ms: u64) -> Option<u64> {
+        self.wait_ms(
+            self.last_reservation
+                .map(|v| now_ms.saturating_sub(v.utc_ms)),
+        )
+    }
+    pub fn remaining_at(&self, now_ms: u64) -> u64 {
+        self.initial_room()
+            .max(u64::from(self.retry_after_ms(now_ms) == Some(0)))
+    }
+    fn wait_live(&self, now: ReservationTime) -> Option<u64> {
+        self.wait_ms(self.last_reservation.map(|v| {
+            if v.fence == now.fence {
+                now.tick_ms.saturating_sub(v.tick_ms)
+            } else {
+                now.utc_ms.saturating_sub(v.utc_ms)
+            }
+        }))
+    }
+    fn permits(&self, now: ReservationTime) -> bool {
+        self.initial_room() > 0 || self.wait_live(now) == Some(0)
+    }
+    pub(crate) fn live_remaining(&self, authority: &Authority) -> Result<(u64, Option<u64>)> {
+        let wait = self.wait_live(ReservationTime::capture(authority)?);
+        Ok((self.initial_room().max(u64::from(wait == Some(0))), wait))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -86,6 +178,7 @@ pub struct Probe {
 
 /// In-process, non-cloneable dispatch authority. A deserialized Probe is not a permit.
 pub struct Reservation {
+    policy: Budget,
     probe: Probe,
     owner: Digest,
     admission: Admission,
@@ -247,6 +340,7 @@ impl Authority {
     /// Trusted operator configuration only. This cannot credit a customer wallet,
     /// claim a paid receipt, reset spent allowance or release an outstanding probe.
     pub fn configure_probe_budget(&self, group: &Digest, policy: Budget) -> Result<()> {
+        require(policy.valid_renewal())?;
         let tx = self.write()?;
         let mut m = meta(&tx)?;
         let _: Group = read(&db(tx.open_table(GROUPS))?, group.as_str())?;
@@ -267,6 +361,7 @@ impl Authority {
                 used_attempts: 0,
                 allocated_cost_microusd: 0,
                 last_completed: None,
+                last_reservation: None,
             }
         };
         status.policy = policy;
@@ -397,7 +492,10 @@ impl Authority {
             .allocated_cost_microusd
             .checked_add(budget.policy.per_attempt_cost_microusd)
             .ok_or(Error::ProbeBudget)?;
-        if attempts > budget.policy.max_attempts || cost > budget.policy.max_cost_microusd {
+        // The spend, rate timestamp, fence and physical capacity commit in
+        // the same transaction. Neither retries nor restarts mint permits.
+        let now = ReservationTime::capture(self)?;
+        if !budget.permits(now) || cost > budget.policy.max_cost_microusd {
             return Err(Error::ProbeBudget);
         }
         let id = match intent {
@@ -425,6 +523,7 @@ impl Authority {
             db(scopes.insert(group.id.as_str(), probe.id.as_str()))?;
         }
         route.occupied = route.occupied.checked_add(1).ok_or(Error::Invalid)?;
+        budget.last_reservation = Some(now);
         budget.used_attempts = attempts;
         budget.allocated_cost_microusd = cost;
         m.probes = m.probes.checked_add(1).ok_or(Error::Invalid)?;
@@ -442,6 +541,7 @@ impl Authority {
         drop((routes, groups, budgets, scopes, probes));
         self.commit(tx)?;
         Ok(Reservation {
+            policy: budget.policy,
             probe,
             owner: self.nonce.clone(),
             admission,
@@ -483,7 +583,7 @@ impl Authority {
             &db(tx.open_table(BUDGETS))?,
             probe.specification.budget_group.as_str(),
         )?;
-        if budget.used_attempts > budget.policy.max_attempts
+        if budget.policy != reservation.policy
             || budget.allocated_cost_microusd > budget.policy.max_cost_microusd
         {
             return Err(Error::ProbeBudget);
@@ -587,4 +687,79 @@ fn release(tx: &redb::WriteTransaction, probe: &Probe, evidence: Digest) -> Resu
         .checked_sub(ids.len() as u64)
         .ok_or(Error::Invalid)?;
     save_meta(tx, &m)
+}
+
+#[cfg(test)]
+mod renewal_tests {
+    use super::*;
+    fn time(tick_ms: u64, utc_ms: u64, fence: u64) -> ReservationTime {
+        ReservationTime {
+            tick_ms,
+            utc_ms,
+            fence,
+        }
+    }
+    fn spent() -> BudgetStatus {
+        BudgetStatus {
+            policy: Budget {
+                max_attempts: 1,
+                max_cost_microusd: 0,
+                per_attempt_cost_microusd: 0,
+                renew_every_seconds: Some(30),
+            },
+            used_attempts: 1,
+            allocated_cost_microusd: 0,
+            last_completed: None,
+            last_reservation: Some(time(1000, 10000, 1)),
+        }
+    }
+    #[test]
+    fn old_grants_preserve_bytes_and_exhaustion_until_consent() {
+        let bytes=br#"{"policy":{"max_attempts":1,"max_cost_microusd":0,"per_attempt_cost_microusd":0},"used_attempts":1,"allocated_cost_microusd":0,"last_completed":null}"#;
+        let mut b: BudgetStatus = decode(bytes).unwrap();
+        assert_eq!(encode(&b).unwrap(), bytes);
+        assert_eq!(b.remaining_at(u64::MAX), 0);
+        assert_eq!(b.retry_after_ms(u64::MAX), None);
+        b.policy.renew_every_seconds = Some(30);
+        assert_eq!(b.remaining_at(1_000), 1);
+    }
+    #[test]
+    fn renewals_use_monotonic_time_then_persist_last_charge_across_fences() {
+        let mut b = spent();
+        assert!(!b.permits(time(30999, u64::MAX, 1)));
+        assert!(b.permits(time(31000, 1, 1)));
+        assert!(!b.permits(time(0, 39999, 2)));
+        assert!(!b.permits(time(0, 5, 2)));
+        assert!(b.permits(time(0, 40000, 2)));
+        assert_eq!(b.remaining_at(u64::MAX), 1);
+        assert_eq!(b.retry_after_ms(39999), Some(1));
+        for n in 2..=10_000 {
+            let at = time(n * 1_000_000, n * 1_000_000, 2);
+            assert!(b.permits(at));
+            b.used_attempts += 1;
+            b.last_reservation = Some(at);
+            assert!(!b.permits(at));
+            assert_eq!(b.remaining_at(at.utc_ms), 0);
+        }
+        b.policy.renew_every_seconds = None;
+        assert_eq!(b.remaining_at(u64::MAX), 0);
+    }
+    #[test]
+    fn absolute_spend_and_counter_limits_dominate_elapsed_time() {
+        let mut b = spent();
+        b.policy.per_attempt_cost_microusd = 11;
+        b.policy.max_cost_microusd = 32;
+        b.allocated_cost_microusd = 11;
+        assert_eq!(b.remaining_at(40_000), 1);
+        b.allocated_cost_microusd = 22;
+        assert_eq!(b.remaining_at(u64::MAX), 0);
+        assert_eq!(b.retry_after_ms(u64::MAX), None);
+        b.policy.max_cost_microusd = 33;
+        b.used_attempts = u64::MAX;
+        assert!(!b.permits(time(u64::MAX, u64::MAX, 1)));
+        for invalid in [0, 14, 86401, u64::MAX] {
+            b.policy.renew_every_seconds = Some(invalid);
+            assert!(!b.policy.valid_renewal());
+        }
+    }
 }

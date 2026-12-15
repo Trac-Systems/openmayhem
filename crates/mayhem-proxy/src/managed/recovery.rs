@@ -6,6 +6,7 @@ pub(super) struct Entry {
     pub route: Digest,
     pub monitor: Monitor,
     pub owner: Arc<probes::Controller>,
+    pub renewable: bool,
 }
 #[derive(Clone, Default, Serialize)]
 pub struct Health {
@@ -27,6 +28,7 @@ pub struct Failure {
 
 enum ProbeRun {
     NotDue,
+    Budget(Option<u64>),
     Finished(Option<Failure>),
 }
 
@@ -106,7 +108,18 @@ impl Runner {
         let (shutdown, stopping) = watch::channel(false);
         let mut active = BTreeSet::new();
         let mut cursor = 0;
-        let mut timer = tokio::time::interval(self.interval);
+        // The default 30 s recovery polling interval can skip the entire
+        // pre-expiry window. Extra ticks are memory-only and can schedule
+        // only due refreshes for operators who consented to renewal.
+        let mut next = vec![tokio::time::Instant::now(); self.entries.len()];
+        let mut deferred = vec![None; self.entries.len()];
+        let mut exhausted = BTreeSet::new();
+        let period = if self.entries.iter().any(|e| e.renewable) {
+            self.interval.min(Duration::from_secs(2))
+        } else {
+            self.interval
+        };
+        let mut timer = tokio::time::interval(period);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut health = Health {
             running: true,
@@ -121,6 +134,17 @@ impl Runner {
                     match value {
                         Some(Ok((id, result))) => {
                             active.remove(&id);
+                            let result=if let ProbeRun::Budget(wait)=result {
+                                if let Some(ms)=wait {
+                                    deferred[id]=Some(tokio::time::Instant::now()+Duration::from_millis(ms.clamp(1_000,86_400_000)));
+                                    ProbeRun::NotDue
+                                }else{
+                                    // This controller's non-renewable attempt or cost ceiling
+                                    // cannot change without an explicitly reviewed replacement.
+                                    exhausted.insert(id);
+                                    ProbeRun::Finished(Some(Failure{code:"probe_budget_exhausted",upstream:None}))
+                                }
+                            }else{result};
                             health.record(&self.entries[id].route, result);
                         },
                         _ => break Err(Error::Task),
@@ -134,7 +158,12 @@ impl Runner {
                         let i = cursor;
                         cursor = (cursor + 1) % self.entries.len();
                         let entry = &self.entries[i];
-                        if active.contains(&i) { continue; }
+                        if active.contains(&i) || exhausted.contains(&i) { continue; }
+                        let now=tokio::time::Instant::now();
+                        if deferred[i].is_some_and(|due|now<due) { continue; }
+                        let resumed=deferred[i].take().is_some();
+                        if !resumed && now<next[i] && !(entry.renewable && entry.owner.refresh_due()) { continue; }
+                        next[i]=now+self.interval;
                         let Ok(view) = entry.monitor.snapshot(&entry.route) else { continue };
                         if view.recovery_after_ms > 0 || view.recovery_in_progress { continue; }
                         active.insert(i);
@@ -143,6 +172,10 @@ impl Runner {
                         pending.spawn(async move {
                             let result = match owner.run_until(stopped(&mut stopping)).await {
                                 Err(probes::ProbeError::Health(health::Error::RecoveryBusy)) => ProbeRun::NotDue,
+                                Err(probes::ProbeError::Execution(crate::execution::Error::Capacity(capacity::Error::ProbeBudget))) => match owner.budget_wait().await {
+                                    Ok(wait)=>ProbeRun::Budget(wait),
+                                    Err(error)=>ProbeRun::Finished(Some(failure(error.into()))),
+                                },
                                 value => ProbeRun::Finished(value.err().map(failure)),
                             };
                             (i, result)

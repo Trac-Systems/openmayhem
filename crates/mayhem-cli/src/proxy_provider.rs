@@ -1,4 +1,5 @@
 //! Provider startup uses the existing encrypted wallet and protected SC-Bridge.
+mod monitoring;
 mod recovery;
 pub(crate) mod setup;
 pub(crate) mod supervisor;
@@ -14,6 +15,10 @@ use tokio::sync::watch;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Read live local readiness, slots and remaining monitoring allowance without stopping the controller.
+    Health(monitoring::Options),
+    /// Explain why a proxy is not serving and suggest safe next steps. Never spends or restarts.
+    Doctor(monitoring::Options),
     /// Prepare a private setup, explicitly publish admitted declarations, or recover them.
     Setup {
         #[command(subcommand)]
@@ -51,6 +56,8 @@ pub struct ServeArgs {
 }
 pub async fn run(command: Command) -> Result<()> {
     let args = match command {
+        Command::Health(args) => return monitoring::inspect(args, false),
+        Command::Doctor(args) => return monitoring::inspect(args, true),
         Command::Setup { command } => return setup::run(command).await,
         Command::Catalog { command } => {
             return mayhem_proxy::cli::run(mayhem_proxy::cli::Command::Catalog { command })
@@ -93,6 +100,7 @@ pub async fn run(command: Command) -> Result<()> {
     let provider = prepared.open(signer)?;
     let (shutdown, stop) = watch::channel(false);
     let (updates, health) = watch::channel(Health::default());
+    let observer = tokio::spawn(provider.monitoring().run(health.clone()));
     let work = provider.run(stop, updates);
     tokio::pin!(work);
     let result = tokio::select! {
@@ -104,6 +112,8 @@ pub async fn run(command: Command) -> Result<()> {
             result.map_err(anyhow::Error::new)
         }
     };
+    // Monitor failure cannot change the serving result.
+    let _ = observer.await;
     // One bounded summary; never log prompts, endpoint URLs, credentials or
     // every maintenance tick. The supervisor owns restart/backoff policy.
     println!("{}", serde_json::to_string(&*health.borrow())?);

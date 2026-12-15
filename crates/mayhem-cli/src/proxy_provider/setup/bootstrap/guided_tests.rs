@@ -92,11 +92,17 @@ async fn guided_cli_prompts_discover_choose_create_or_join_and_convert_exact_pri
         lines.extend(
             [
                 "4096", "2", "fiat", "1000000", "1.25", "1000000", "2.5", "0", "0", "no", "no",
-                "no", "no", "none", "2", "0.000020", "0.000010", "32", "3000", "no", "1",
+                "no", "no", "none", "2", "0.000020", "0.000010", "32", "3000",
             ]
             .into_iter()
             .map(String::from),
         );
+        if join {
+            lines.extend(["yes".into(), "30".into()]);
+        } else {
+            lines.push("no".into());
+        }
+        lines.push("1".into());
         let mut input = io::Cursor::new(lines.join("\n") + "\n");
         let mut output = Vec::new();
         let chosen = choices(&mut input, &mut output, &args, &host, home.path())
@@ -110,6 +116,14 @@ async fn guided_cli_prompts_discover_choose_create_or_join_and_convert_exact_pri
         );
         assert_eq!(chosen.probe_budget.max_cost_microusd, 20);
         assert_eq!(chosen.probe_budget.per_attempt_cost_microusd, 10);
+        assert_eq!(chosen.allow_recovery_probes, join);
+        assert_eq!(chosen.probe_budget.renew_every_seconds, join.then_some(30));
+        assert_eq!(
+            chosen.review()["probe_budget"]
+                .get("renew_every_seconds")
+                .cloned(),
+            join.then(|| serde_json::json!(30))
+        );
         assert_eq!(
             matches!(chosen.market, ProfileMarket::JoinMarket { .. }),
             join
@@ -119,9 +133,21 @@ async fn guided_cli_prompts_discover_choose_create_or_join_and_convert_exact_pri
             .revalidate(&chosen)
             .await
             .unwrap();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .contains("Canonical next operation sequence: 8"));
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("Canonical next operation sequence: 8"));
+        assert!(output.contains("A metered upstream bills independently"));
+        assert!(output.contains("absolute 20 micro-USD cap"));
+        assert_eq!(
+            output.contains("30 recommended for 60-second evidence"),
+            join
+        );
+        if join {
+            assert!(
+                output.contains("one automatic monitoring attempt is available every 30 seconds")
+            );
+        } else {
+            assert!(output.contains("lifetime allowance is 2 attempts"));
+        }
     }
     assert_eq!(
         peer.control

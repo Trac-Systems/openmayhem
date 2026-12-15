@@ -100,10 +100,18 @@ catalog entry is not a reason to reject this path or demand native calibration.
 Keep my existing Core home, wallet, peer and supervisor. Guide me through
 the connection, tokenizer, context/concurrency, prices, rails, bounded probe,
 admission, publication, payout readiness and Run. Ask before paid or public
-actions and verify serving before calling the setup complete.
+actions. Review how monitoring will keep a quiet provider available, run
+proxy health and doctor, and verify buyer routing before declaring success.
 ```
 
 No coding agent yet? Any of the ones above installs in a minute, or drive it yourself with the manual steps below.
+
+**Already serving your own endpoint?** Check the running controller using
+`mayhem provider proxy doctor --name my-model --json`. A signed heartbeat
+can advertise zero slots when speed evidence expires. Starting in 0.2.323,
+the provider can explicitly allow recurring checks for a quiet endpoint.
+Review [monitoring and recovery](crates/mayhem-proxy/docs/SETUP_WIZARD.md#monitoring-recovery)
+before changing the allowance. Existing grants remain finite on upgrade.
 
 ### Manual install
 
@@ -830,6 +838,8 @@ mayhem provider rails get
 | `mayhem up --provider` | start native catalog serving with everything supervised |
 | `mayhem provider proxy setup init` | create a guided proxy-provider setup for your model API |
 | `mayhem provider proxy setup wizard` | resume proxy setup, admission, publication and Run |
+| `mayhem provider proxy health --name NAME --json` | inspect live local readiness, slots and probe usage |
+| `mayhem provider proxy doctor --name NAME --json` | diagnose zero slots and review the next safe action |
 | `mayhem provider list / health` | joins, ledger state, heartbeats, visibility |
 | `mayhem provider rails set/get` | which payment rails you accept |
 | `mayhem provider payout set/get/rotate` | bind or rotate a provider-signed TAP/TNK destination |

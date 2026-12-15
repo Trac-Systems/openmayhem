@@ -193,6 +193,7 @@ fn original_prepared_identity_survives_restart_but_closed_intent_stays_stale_aft
         max_attempts: 10,
         max_cost_microusd: 10000,
         per_attempt_cost_microusd: 0,
+        renew_every_seconds: None,
     };
     a.configure_probe_budget(&d(11), renewed).unwrap();
     // Even after every route referencing this budget is removed, the retained
@@ -228,6 +229,7 @@ fn maximum_counter_never_wraps_or_reopens_a_closed_intent() {
             max_attempts: u64::MAX,
             max_cost_microusd: 0,
             per_attempt_cost_microusd: 0,
+            renew_every_seconds: None,
         },
     )
     .unwrap();
@@ -293,6 +295,7 @@ fn budget() -> Budget {
         max_attempts: 2,
         max_cost_microusd: 1000,
         per_attempt_cost_microusd: 400,
+        renew_every_seconds: None,
     }
 }
 fn counts(a: &Authority, expected: u32) {
@@ -727,4 +730,44 @@ fn legacy_schema_four_preserves_layered_uncertain_work_and_grants_no_probe_budge
         a.reserve_probe(spec()),
         Err(capacity::Error::ProbeBudget)
     ));
+}
+
+#[test]
+fn renewable_probe_cannot_bank_reset_or_bypass_dispatch_revocation() {
+    let dir = directory();
+    let path = dir.path().join("capacity");
+    let mut policy = budget();
+    policy.max_attempts = 1;
+    policy.max_cost_microusd = 0;
+    policy.per_attempt_cost_microusd = 0;
+    policy.renew_every_seconds = Some(30);
+    {
+        let a = open(&path);
+        layered::layers(&a);
+        a.configure_probe_budget(&d(11), policy.clone()).unwrap();
+        let lease = a.reserve_probe(spec()).unwrap();
+        let id = lease.probe().id.clone();
+        let mut changed = policy.clone();
+        changed.renew_every_seconds = None;
+        a.configure_probe_budget(&d(11), changed).unwrap();
+        assert!(matches!(
+            a.dispatch_probe(lease),
+            Err(capacity::Error::ProbeBudget)
+        ));
+        a.cancel_prepared_probe(&id).unwrap();
+        a.configure_probe_budget(&d(11), policy.clone()).unwrap();
+        assert!(matches!(
+            a.reserve_probe(spec()),
+            Err(capacity::Error::ProbeBudget)
+        ));
+    }
+    let a = open(&path);
+    layered::layers(&a);
+    a.configure_probe_budget(&d(11), policy).unwrap();
+    assert!(matches!(
+        a.reserve_probe(spec()),
+        Err(capacity::Error::ProbeBudget)
+    ));
+    assert_eq!(a.probe_budget(&d(11)).unwrap().unwrap().used_attempts, 1);
+    counts(&a, 0);
 }

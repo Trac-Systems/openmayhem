@@ -1131,13 +1131,15 @@ async fn run_cli_real_supervisor_publication_restart() {
     assert_eq!(usage["outstanding_probe"], false);
     let mut process = spawn_daemon(&daemon, &home, address, &token, &client, &assets).await;
     let review: Value = serde_json::from_slice(
-        &budget_command(&["--max-attempts", "3", "--max-cost-microusd", "30"]).await,
+        &budget_command(&["--renew-every-seconds", "15", "--max-cost-microusd", "30"]).await,
     )
     .unwrap();
     let approve = review["acceptance_digest"].as_str().unwrap();
+    assert_eq!(review["proposed"]["renew_every_seconds"], 15);
+    assert_eq!(review["proposed"]["max_attempts"], 2);
     budget_command(&[
-        "--max-attempts",
-        "3",
+        "--renew-every-seconds",
+        "15",
         "--max-cost-microusd",
         "30",
         "--accept",
@@ -1164,7 +1166,63 @@ async fn run_cli_real_supervisor_publication_restart() {
     })
     .await
     .expect("fresh monitoring evidence after consent");
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A real running supervisor owns the store. Read both CLIs and dashboard
+    // state while it remains locked, without a key, probe, or new transaction.
+    let diagnostic = |kind: &str| {
+        let mut command = Command::new(&binary);
+        cli_assets::configure(&mut command, &assets, &home);
+        command
+            .args(["provider", "proxy", kind, "--json", "--config"])
+            .arg(&flow_path)
+            .arg("--home")
+            .arg(&home)
+            .env_remove("MAYHEM_WALLET_PASSWORD")
+            .env_remove("MAYHEM_HOME");
+        async move {
+            let out = command.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "diagnostic failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("synthetic-"));
+            report
+        }
+    };
+    let health = tokio::time::timeout(Duration::from_secs(14), async {
+        loop {
+            let report = diagnostic("health").await;
+            if report["probe_budget"]["used_attempts"] == 3 {
+                return report;
+            }
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+    })
+    .await
+    .expect("live report republished after renewal");
+    assert_eq!(health["probe_budget"]["remaining_by_budget"], 0);
+    assert_eq!(health["probe_budget"]["max_cost_microusd"], 30);
+    assert_eq!(health["probe_budget"]["renew_every_seconds"], 15);
+    assert_eq!(health["throughput_evidence"], "not_required");
+    let diagnosis = diagnostic("doctor").await;
+    assert_eq!(diagnosis["probe_budget"]["used_attempts"], 3);
+    assert!(diagnosis["recommended_action"].is_string());
+    let dashboard =
+        mayhem_proxy::setup::Flow::open(mayhem_proxy::setup::FlowConfig::load(&flow_path).unwrap())
+            .unwrap()
+            .view()
+            .unwrap();
+    assert_eq!(
+        dashboard
+            .monitoring
+            .unwrap()
+            .probe_budget
+            .unwrap()
+            .used_attempts,
+        3
+    );
+
     stop(&mut process).await;
     let usage: Value = serde_json::from_slice(&budget_command(&["--usage"]).await).unwrap();
     assert_eq!(usage["used_attempts"], 3);

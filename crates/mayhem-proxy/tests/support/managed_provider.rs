@@ -655,3 +655,60 @@ async fn managed_provider_uncertain_probe_retains_capacity_and_does_not_resend_a
 
 #[path = "managed_execution_recovery.rs"]
 mod execution_recovery;
+
+/// Uses real monotonic time and the production 60s TTL and 30s recovery cadence.
+#[tokio::test]
+#[ignore = "100s quiet-provider soak with real streaming, worker and durable reservations"]
+async fn quiet_renewal_survives_two_expiries_without_traffic_or_banking() {
+    let backend =
+        native_execution::paced(native_execution::chat_pieces(Duration::from_millis(100))).await;
+    let root = dir();
+    let bridge = bridge::Bridge::start(d(70).as_str(), &public_key()).await;
+    let mut value = config(
+        root.path(),
+        &backend.base,
+        bridge.config(false).url.as_str(),
+        ProxyEndpoint::Chat,
+    );
+    value["connections"][0]["probe_budget"] = json!({"max_attempts":1,"renew_every_seconds":30,
+        "max_cost_microusd":0,"per_attempt_cost_microusd":0});
+    value["limits"]["recovery_interval_ms"] = json!(30_000);
+    let provider = open(root.path(), &value);
+    let (stop, rx) = watch::channel(false);
+    let (updates, mut health) = watch::channel(managed::Health::default());
+    let observer = tokio::spawn(provider.monitoring().run(health.clone()));
+    let task = tokio::spawn(provider.run(rx, updates));
+    ready(&mut health).await;
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let view = health.borrow();
+        assert!(view.serving.running);
+        let route = &view.routes[&d(20)];
+        assert!(
+            route.meets_native_floor(5),
+            "readiness lost at {:?}: {:?}",
+            start.elapsed(),
+            route.reason
+        );
+        assert!(
+            backend.calls.load(Ordering::SeqCst) <= 1 + start.elapsed().as_secs() as usize / 30
+        );
+    }
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+    let reports =
+        mayhem_proxy::setup::monitoring::managed_reports(&root.path().join("provider.json"))
+            .unwrap();
+    let row = &reports[&d(20)];
+    assert_eq!(row.probe_budget.as_ref().unwrap().used_attempts, 3);
+    assert_eq!(row.throughput_evidence, "fresh");
+    // No canonical offer server in this isolated fixture. Do not equate speed with routing.
+    assert!(!row.local_ready);
+    stop.send_replace(true);
+    task.await.unwrap().unwrap();
+    observer.await.unwrap();
+    let closed =
+        mayhem_proxy::setup::monitoring::managed_reports(&root.path().join("provider.json"))
+            .unwrap();
+    assert_eq!(closed[&d(20)].reason, "controller_inactive");
+}

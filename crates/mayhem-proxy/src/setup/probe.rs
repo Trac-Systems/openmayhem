@@ -152,6 +152,7 @@ impl ProbePlan {
                     <= REQUEST_BYTES
                 && (1..=1024).contains(&self.max_output_tokens)
                 && (1..=30_000).contains(&self.timeout_ms)
+                && self.budget.valid_renewal()
                 && self.budget.max_attempts > 0
                 && self.budget.max_attempts <= mayhem_proto::proxy::PROXY_MAX_SAFE_INTEGER
                 && self.budget.max_cost_microusd <= mayhem_proto::proxy::PROXY_MAX_SAFE_INTEGER

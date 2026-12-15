@@ -64,6 +64,7 @@ fn setup_with_ttl(
             max_attempts: 3,
             max_cost_microusd: 30,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();
@@ -779,6 +780,7 @@ async fn capacity_recovery_keeps_physical_ceilings_and_operator_budget_binding()
                     max_attempts: 1,
                     max_cost_microusd: 10,
                     per_attempt_cost_microusd: 10,
+                    renew_every_seconds: None,
                 },
             )
             .unwrap();
@@ -1132,6 +1134,7 @@ async fn concurrent_demand_coalesces_to_one_operator_probe_and_missing_budget_ne
             max_attempts: 0,
             max_cost_microusd: 0,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();
@@ -1148,6 +1151,7 @@ async fn concurrent_demand_coalesces_to_one_operator_probe_and_missing_budget_ne
             max_attempts: 3,
             max_cost_microusd: 30,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();

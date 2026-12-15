@@ -5,7 +5,11 @@ use super::*;
 fn file_limit(name: &str) -> usize {
     if matches!(name, "draft.json" | "draft.next") {
         MAX_DRAFT_BYTES
-    } else if name.starts_with("wizard-managed-") || name == "wizard-managed.next" {
+    } else if name.starts_with("wizard-managed-")
+        || name == "wizard-managed.next"
+        || name == "monitoring.json"
+        || name == "monitoring.next"
+    {
         4 * 1024 * 1024
     } else {
         MAX_BYTES

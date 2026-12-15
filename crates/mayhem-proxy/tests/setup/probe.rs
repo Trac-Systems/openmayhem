@@ -647,6 +647,7 @@ async fn existing_capacity_owner_and_overlapping_alias_probe_block_new_dispatch(
             max_attempts: 1,
             max_cost_microusd: 10,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();

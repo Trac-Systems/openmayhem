@@ -117,7 +117,20 @@ mayhem provider proxy setup list --home "$MAYHEM_HOME"
 mayhem provider proxy setup wizard --name my-model --home "$MAYHEM_HOME"
 ```
 
-If buyers see a proxy as **checking** with no free slots, check the
+Keep the CLI, controller and worker on matching releases. Check a running
+setup without stopping it or sending another request.
+
+```sh
+mayhem provider proxy health --name my-model --home "$MAYHEM_HOME" --json
+mayhem provider proxy doctor --name my-model --home "$MAYHEM_HOME"
+```
+
+Look for fresh signed publication and a free slot, then confirm the exact
+offer from a buyer. On a quiet LLM, repeat after a full evidence lifetime.
+For a genuinely no-charge upstream with 60-second evidence, review recovery
+with a 30-second renewal interval. No attempts accumulate during downtime.
+Metered endpoints still need a conservative per-check estimate and an
+absolute cap. If buyers see **checking** with zero slots, check the
 [monitoring allowance](crates/mayhem-proxy/docs/SETUP_WIZARD.md#monitoring-recovery).
 A restart preserves the cumulative usage. For a virtual machine, also check
 that its current UTC clock is correct.

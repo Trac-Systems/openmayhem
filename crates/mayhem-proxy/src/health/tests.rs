@@ -231,6 +231,7 @@ fn paid_reservation_with_expansion_probe(
             max_attempts: 1,
             max_cost_microusd: 10,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();
@@ -274,6 +275,7 @@ async fn refresh_capacity_preserves_paid_alias_work_and_never_bypasses_health_or
                     max_attempts: 2,
                     max_cost_microusd: 20,
                     per_attempt_cost_microusd: 10,
+                    renew_every_seconds: None,
                 },
             )
             .unwrap();
@@ -495,6 +497,7 @@ async fn capacity_recovery_stale_after_preparation_cannot_dispatch_or_refund_bud
             max_attempts: 1,
             max_cost_microusd: 10,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
     )
     .unwrap();

@@ -71,8 +71,8 @@ struct Connection {
     http: Arc<HttpConnection>,
     monitor: Monitor,
 }
-struct Route {
-    spec: config::Route,
+pub(crate) struct Route {
+    pub(crate) spec: config::Route,
     adapter: Arc<Adapter>,
     tokenizer: Option<Arc<Source>>,
 }
@@ -97,6 +97,7 @@ pub struct Provider {
     declarations: declarations::Runner,
     capacity: Arc<capacity::Authority>,
     monitors: BTreeMap<Digest, Monitor>,
+    diagnostics: crate::setup::monitoring::Publisher,
     seed: u64,
 }
 impl Prepared {
@@ -108,6 +109,7 @@ impl Prepared {
             return Err(Error::Identity);
         }
         let Self {
+            source_digest,
             config,
             identity,
             bridge,
@@ -165,7 +167,11 @@ impl Prepared {
                 .configure_allocation_group(group.id.clone(), group.ceiling)
                 .map_err(|_| Error::Setup)?;
         }
+        let mut renewing = std::collections::BTreeSet::new();
         for connection in &config.connections {
+            if connection.probe_budget.renew_every_seconds.is_some() {
+                renewing.insert(connection.group.clone());
+            }
             let live = connections.get(&connection.group).ok_or(Error::Setup)?;
             capacity
                 .configure_group(connection.group.clone(), connection.ceiling)
@@ -184,6 +190,12 @@ impl Prepared {
         let mut recovery = Vec::new();
         let mut presence_entries = Vec::new();
         let mut declaration_entries = Vec::new();
+        let diagnostics = crate::setup::monitoring::Publisher::new(
+            source_digest,
+            &config.state_dir,
+            &capacity,
+            &routes,
+        );
         let mut monitors = BTreeMap::new();
         for Route {
             spec,
@@ -277,6 +289,7 @@ impl Prepared {
             }
             if let Some(probe) = spec.recovery {
                 let body = serde_json::to_vec(&probe.request).map_err(|_| Error::Configuration)?;
+                let renewable = renewing.contains(&spec.connection);
                 let mut owner = probes::Controller::new(
                     connection.http.clone(),
                     adapter.clone(),
@@ -301,7 +314,11 @@ impl Prepared {
                         .with_tokenizer(source)
                         .map_err(|_| Error::Configuration)?;
                 }
+                if renewable {
+                    owner.enable_renewal();
+                }
                 recovery.push(recovery::Entry {
+                    renewable,
                     route: spec.id.clone(),
                     monitor: connection.monitor.clone(),
                     owner: Arc::new(owner),
@@ -331,6 +348,7 @@ impl Prepared {
             health_ttl_ms: config.health.evidence_ttl_ms,
         };
         Ok(Provider {
+            diagnostics,
             identity,
             bridge,
             wire: exchange::Limits {
@@ -350,6 +368,9 @@ impl Prepared {
     }
 }
 impl Provider {
+    pub fn monitoring(&self) -> crate::setup::monitoring::Publisher {
+        self.diagnostics.clone()
+    }
     /// Uses the same live monitor and durable occupancy as acceptance; this is
     /// local diagnostic evidence, not a signed public availability claim.
     pub fn route_status(&self, id: &Digest) -> Result<(health::Snapshot, capacity::Status)> {

@@ -43,6 +43,7 @@ pub struct Controller {
     storage: Arc<Semaphore>,
     tokenizer: Option<Arc<health::native::Source>>,
     reservation_intent: Option<ReservationIntent>,
+    refresh_lead: Duration,
 }
 
 /// Evidence about this probe, never a certification of all advertised contexts,
@@ -203,12 +204,35 @@ impl Controller {
             request,
             request_class,
             specification,
+            refresh_lead: limits.timeout,
             limits,
             streaming,
             storage,
             tokenizer: None,
             reservation_intent: None,
         })
+    }
+    // Only the managed, explicitly renewed monitor may wake early. The
+    // existing refresh gate still caps the lead at half the evidence TTL.
+    pub(crate) fn enable_renewal(&mut self) {
+        self.refresh_lead =
+            (self.limits.timeout + Duration::from_secs(5)).max(Duration::from_secs(15));
+    }
+    pub(crate) fn refresh_due(&self) -> bool {
+        self.monitor
+            .refresh_due(&self.specification.route, self.refresh_lead)
+            .unwrap_or(false)
+    }
+    pub(crate) async fn budget_wait(&self) -> Result<Option<u64>> {
+        let group = self.specification.budget_group.clone();
+        self.storage(move |a| {
+            let b = a
+                .probe_budget(&group)?
+                .ok_or(capacity::Error::ProbeBudget)?;
+            let (remaining, wait) = b.live_remaining(a)?;
+            Ok(if remaining > 0 { Some(0) } else { wait })
+        })
+        .await
     }
     /// The trusted caller must persist this intent and its derived probe ID
     /// before run(). It grants at most one new reservation and never recreates
@@ -277,7 +301,7 @@ impl Controller {
             if status.available > 0 {
                 refresh = self
                     .monitor
-                    .refresh_due(&self.specification.route, self.limits.timeout)?;
+                    .refresh_due(&self.specification.route, self.refresh_lead)?;
                 if !refresh {
                     return Err(health::Error::RecoveryBusy.into());
                 }
@@ -291,7 +315,7 @@ impl Controller {
             self.monitor.observe_refresh(
                 &self.specification.route,
                 self.request.health_class,
-                self.limits.timeout,
+                self.refresh_lead,
             )?
         } else if expansion {
             self.monitor

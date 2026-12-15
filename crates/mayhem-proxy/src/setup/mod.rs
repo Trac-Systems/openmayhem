@@ -9,6 +9,7 @@ mod declarations;
 mod enrollment;
 mod flow;
 pub mod guided;
+pub mod monitoring;
 pub mod named;
 mod probe;
 mod profile;

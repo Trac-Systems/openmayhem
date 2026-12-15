@@ -818,8 +818,46 @@ LLMs and decision models; it does not add proxy media or embedding support.
    verified payout bindings and Run. Read the actual fee/receiver from the trusted
    admission service. Buyer credits do not pay provider admission, and an already
    admitted provider identity does not pay a new fee for each model.
-6. Verify current managed-controller health and a permitted paid request. Neither
-   a published offer nor a successful model-list request alone proves readiness.
+6. Review monitoring with the operator **before Run**. Setup and recovery share
+   one connection allowance. At one probe a minute, five attempts last about
+   five minutes including setup. For an idle, no-charge LLM with 60-second
+   evidence, recommend recovery enabled and 30-second renewal. Get explicit
+   approval for recurrence. On metered endpoints retain an approved upper cost
+   per check and an absolute cost cap. Never assume that monitoring is free.
+7. After Run or a controller upgrade use matching CLI, controller and worker
+   builds. Keep the same home and named setup. Check again across a full
+   evidence window on an idle provider. For unattended checks, sample at modest
+   intervals and report state changes. Never send paid traffic as a watchdog.
+
+   ```sh
+   mayhem provider proxy health --name my-model --home "$MAYHEM_HOME" --json
+   mayhem provider proxy doctor --name my-model --home "$MAYHEM_HOME" --json
+   ```
+
+   Read the JSON even on exit code zero. Inspect `status`, `reason`, `age_ms`,
+   `heartbeat`, `free_slots`, `throughput_evidence`, `recovery_failure` and
+   `probe_budget`. Unknown or stale data requires a controller and clock check.
+   Wait on busy or a renewal in progress. For retained work, reconcile the
+   original outcome. Do not retry it, erase state, or repeat admission.
+   For an exhausted finite grant, preview a change only after verifying the
+   recovery setting, per-attempt cost and remaining cost allowance.
+
+   ```sh
+   mayhem provider proxy setup probe-budget --name my-model --home "$MAYHEM_HOME" --renew-every-seconds 30
+   ```
+
+   The preview is read-only. Obtain operator approval for the exact policy and
+   idle handoff before accepting the digest and reviewing the replacement Run.
+   Follow [monitoring recovery](crates/mayhem-proxy/docs/SETUP_WIZARD.md#monitoring-recovery).
+   A restart cannot refill an allowance. Never increase a spending cap automatically.
+8. Verify the exact offer and payment rail from a buyer. `local_ready` records
+   local evidence only. Confirm a fresh buyer observation, then, if authorized,
+   estimate one small request, check its maximum against the approved cap,
+   and reconcile the response, selected seller and receipt. For MCP, obtain
+   the complete offer ID from `get_model` and use the same request for
+   `estimate_request` and execution. Report a failed estimate separately from
+   a failed inference. Never raise the buyer limit or repeat a paid call to
+   make a readiness check pass.
 
 The dashboard needs explicit `mayhem use --proxy-setup` activation; an ordinary
 dashboard without the button is not evidence of missing proxy support. Follow the

@@ -39,6 +39,42 @@
   el('next-step').addEventListener('click',()=>advance(Math.min(steps.length - 1,activeStep + 1)));
   showStep(0, false);
   document.querySelectorAll('.yes-no').forEach(s => { option(s,'','Choose'); option(s,'no','No'); option(s,'yes','Yes'); });
+  const renewing = () => value('recovery')==='yes' && value('renew')==='yes';
+  const renewEvery = () => { const n=Number(value('renew-every')); if(!value('renew-every')||!Number.isSafeInteger(n)||n<15||n>86400) throw new Error('Enter a renewal interval of 15 to 86400 whole seconds.'); return n; };
+  const big = raw => { try { return BigInt(raw); } catch { return null; } };
+  const micro = raw => { if(raw.length>40||!/^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$/.test(raw)) return null; const [w,f='']=raw.split('.'); return BigInt(w)*1000000n+BigInt(f.padEnd(6,'0')); };
+  const span = seconds => { const s=Number(seconds); if(s>=86400*365*100) return 'more than a century'; if(s>=172800) return `${Math.floor(s/86400)} days`; if(s>=7200) return `${Math.floor(s/3600)} hours`; if(s>=120) return `${Math.floor(s/60)} minutes`; return `${s} seconds`; };
+  // Plain explanation and warnings for the cumulative allowance. attempts: whole number; costs: BigInt micro-USD or null.
+  function budgetLines(attempts, maxCost, perAttempt, recovery, every) {
+    const lines=[];
+    if (recovery==='no') lines.push('Recovery probes are off. Only checks you start use this allowance; monitoring cannot restore capacity on its own.');
+    else if (recovery==='yes' && every==null && attempts!=null) {
+      lines.push(`The ${attempts} cumulative attempts never refill. Restarts, reloads and payments do not add more.`);
+      if (attempts<=100) lines.push('Warning: a small total can run out quickly on an idle provider. Recovery then stops until you review a larger total. Renewal avoids this.');
+    } else if (every!=null && attempts!=null) lines.push(`After the ${attempts} cumulative attempts, at most one more attempt every ${every} seconds, counted from the previous attempt.`);
+    if (attempts!=null && maxCost!=null && perAttempt!=null) {
+      if (perAttempt>0n) {
+        const cap=maxCost/perAttempt, initial=BigInt(attempts);
+        if (cap<initial) lines.push(`Warning: the USD total covers only ${cap} metered attempts, fewer than the ${attempts} cumulative attempts.`);
+        if (every!=null) lines.push(cap<=initial ? 'Warning: the USD total is reached before renewal starts, so renewal adds no metered attempts.' : `Renewal stops at the USD total after about ${cap-initial} more attempts (about ${span((cap-initial)*BigInt(every))} at one per interval).`);
+      } else if (every!=null) lines.push('With no estimated cost per probe, the USD total does not limit renewal.');
+    }
+    return lines;
+  }
+  function budgetNote() {
+    const attempts=Number(value('attempts')), known=value('attempts')&&Number.isSafeInteger(attempts)&&attempts>0;
+    let every=null; if(renewing()) { try { every=renewEvery(); } catch { every=null; } }
+    el('budget-note').textContent=budgetLines(known?attempts:null,micro(value('cost')),micro(value('attempt-cost')),value('recovery'),every).join(' ');
+  }
+  function renewalFields() {
+    const recovery=value('recovery')==='yes';
+    el('renew-label').hidden=!recovery; el('renew').disabled=!recovery; el('renew').required=recovery;
+    const renew=renewing();
+    el('renew-every-label').hidden=!renew; el('renew-every').disabled=!renew; el('renew-every').required=renew;
+    budgetNote();
+  }
+  el('recovery').addEventListener('change',renewalFields); el('renew').addEventListener('change',renewalFields);
+  renewalFields();
   const decisions = () => value('endpoint') === 'mayhem_decisions';
   const units = () => decisions() ? ['decision'] : ['input_token','output_token'];
   function rates() {
@@ -74,13 +110,13 @@
       endpoint:value('endpoint'),upstream_model:value('model'),market,
       served_context:context,concurrency:number('concurrency'),accepted_rails:rails,sequence,
       offers:[{revision:1,ctx_bracket:`ctx${context}`,outcome_class:decisions()?value('outcome-class'):'',rates:prices,per_request_au:amounts.per_request_au,min_session_au:amounts.min_session_au,accepted_rails:rails}],
-      settlement_policy:policy,probe_budget:{max_attempts:number('attempts'),max_cost_microusd:amounts.max_cost_microusd,per_attempt_cost_microusd:amounts.per_attempt_cost_microusd},
+      settlement_policy:policy,probe_budget:{max_attempts:number('attempts'),max_cost_microusd:amounts.max_cost_microusd,per_attempt_cost_microusd:amounts.per_attempt_cost_microusd,...(renewing()?{renew_every_seconds:renewEvery()}:{})},
       probe_output_limit:number('output'),probe_timeout_ms:number('timeout'),allow_recovery_probes:yes('recovery'),tokenizer_id:decisions()?'none':value('tokenizer'),closed_retention_ms:number('retention')*86400000};
   }
   el('endpoint').addEventListener('change',rates);
   el('network').addEventListener('change',()=>{el('pinned-fields').hidden=value('network')!=='pinned';el('networks').required=value('network')==='pinned';el('allow-http').required=value('network')==='pinned';});
   el('credential').addEventListener('change',()=>{el('key-label').hidden=value('credential')!=='write';el('api-key').required=value('credential')==='write';if(value('credential')!=='write')el('api-key').value='';});
-  el('create-form').addEventListener('input',()=>{el('create-review').hidden=true;ready=false;reviewed=null;});
+  el('create-form').addEventListener('input',()=>{el('create-review').hidden=true;ready=false;reviewed=null;budgetNote();});
   el('create-form').addEventListener('submit',async event=>{
     event.preventDefault();
     if (activeStep < steps.length - 1) { advance(activeStep + 1); return; }
@@ -94,8 +130,9 @@
       const lines=[`${c.endpoint} · ${c.upstream_model}`,c.market.action==='join_market'?`Join market ${c.market.market.slug} / canonical family ${c.market.market.model.family_id}`:`Create market ${c.market.slug} / canonical family ${c.market.model.family_id}`,`Context ${c.served_context}, shared concurrency ${c.concurrency}; rails ${c.accepted_rails.join(', ')}`,
         ...c.offers[0].rates.map(r=>`USD ${value(`${r.unit}-rate`)} = ${r.per_unit_au} AU per ${r.granularity} ${r.unit} units`),`${c.offers[0].per_request_au} AU per request; ${c.offers[0].min_session_au} AU minimum session`,
         `Payable outcomes: ${c.settlement_policy.payable_outcomes.join(', ')}; checkpoints ${c.settlement_policy.allow_checkpoints?'allowed':'not allowed'}; expiry ${value('hold-expiry')}`,
-        `Probe allowance: ${c.probe_budget.max_attempts} attempts, ${c.probe_budget.max_cost_microusd} micro-USD total, ${c.probe_budget.per_attempt_cost_microusd} per attempt; output ${c.probe_output_limit}, deadline ${c.probe_timeout_ms} ms`,
-        `Recovery probes ${c.allow_recovery_probes?'allowed':'not allowed'}; local journal ${value('retention')} days; sequence ${c.sequence}`,`Authentication: ${value('credential')==='write'?'write-only bearer key':value('credential')}; tokenizer ${c.tokenizer_id}`];
+        `Probe allowance: ${c.probe_budget.max_attempts} cumulative attempts, ${c.probe_budget.max_cost_microusd} micro-USD lifetime total, ${c.probe_budget.per_attempt_cost_microusd} per attempt; output ${c.probe_output_limit}, deadline ${c.probe_timeout_ms} ms`,
+        `Recovery probes ${c.allow_recovery_probes?(c.probe_budget.renew_every_seconds?`allowed, renewing one attempt every ${c.probe_budget.renew_every_seconds} seconds`:'allowed, no renewal'):'not allowed'}; local journal ${value('retention')} days; sequence ${c.sequence}`,
+        ...budgetLines(c.probe_budget.max_attempts,big(c.probe_budget.max_cost_microusd),big(c.probe_budget.per_attempt_cost_microusd),c.allow_recovery_probes?'yes':'no',c.probe_budget.renew_every_seconds??null),`Authentication: ${value('credential')==='write'?'write-only bearer key':value('credential')}; tokenizer ${c.tokenizer_id}`];
       el('review-list').replaceChildren();lines.forEach(text=>{const li=document.createElement('li');li.textContent=text;el('review-list').append(li);});
       ready=true;el('create-review').hidden=false;message('Review the exact choices, then save.');el('create-review').scrollIntoView({block:'nearest'});
     } catch(e){message(e.message);ready=false;reviewed=null;}

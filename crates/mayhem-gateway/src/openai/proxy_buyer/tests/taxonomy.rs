@@ -4,12 +4,60 @@ use super::*;
 use axum::{extract::State, routing::any};
 use std::collections::BTreeMap;
 fn fixture() -> Value {
-    serde_json::from_str(include_str!(concat!(
+    let data = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../mayhem-proxy/tests/fixtures/taxonomy-propagation-v1.json"
     )))
-    .unwrap()
+    .unwrap();
+    bind_test_network(data, "taxonomy")
 }
+// The exported admin responses use the contract at capture time. The
+// independently started test peer uses this build's contract. Validate the
+// original manifests, then bind both releases and their references to that
+// same test network. Keep the original on-disk wire fixtures unchanged.
+pub(super) fn bind_test_network(mut data: Value, first: &str) -> Value {
+    const DOMAIN: &str = "mayhem/proxy/taxonomy-release/v1";
+    for key in [first, "updated"] {
+        assert_eq!(
+            data[key]["release_hash"],
+            hash(DOMAIN, &data[key]["manifest"])
+        );
+    }
+    for key in [first, "updated"] {
+        let release = &mut data[key];
+        let old = release["release_hash"].as_str().unwrap().to_owned();
+        let version = json!(mayhem_proto::CONTRACT_VERSION);
+        release["manifest"]["network"]["contract_version"] = version.clone();
+        if release["canonical_observation"].is_object() {
+            release["canonical_observation"]["network"]["contract_version"] = version;
+        }
+        let new = hash(DOMAIN, &release["manifest"]);
+        // Includes the next release's parent_release_hash and page references.
+        rebind_hash(&mut data, &old, &new);
+    }
+    data
+}
+
+fn rebind_hash(value: &mut Value, old: &str, new: &str) {
+    match value {
+        Value::Object(map) => {
+            for (key, field) in map {
+                if matches!(key.as_str(), "release_hash" | "parent_release_hash") && field == old {
+                    *field = json!(new);
+                } else {
+                    rebind_hash(field, old, new);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for field in values {
+                rebind_hash(field, old, new);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn hash(domain: &str, v: &Value) -> String {
     let mut b = domain.as_bytes().to_vec();
     b.push(0);

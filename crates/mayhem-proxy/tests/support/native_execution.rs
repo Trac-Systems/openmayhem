@@ -118,6 +118,24 @@ fn measured(f: Fixture) -> (Fixture, health::Monitor) {
     (f, m)
 }
 
+// Verified replies return before optional tokenizer work completes. Wait for
+// the observation itself, never extend the transport or tokenizer deadline.
+async fn wait_for_stream_observation(m: &health::Monitor, route: &Digest, withdrawn: bool) -> health::Snapshot {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = m.snapshot(route).unwrap();
+            if view.last_measurement.is_some()
+                && (!withdrawn || view.reason == health::Reason::SlowGeneration)
+            {
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("validated stream did not publish its background observation")
+}
+
 #[tokio::test]
 async fn native_transport_measures_each_stream_endpoint_using_local_tokens_without_extra_posts() {
     for endpoint in [
@@ -173,7 +191,7 @@ async fn native_transport_measures_each_stream_endpoint_using_local_tokens_witho
             })
             .await
             .unwrap();
-        let v = m.snapshot(&d(90)).unwrap();
+        let v = wait_for_stream_observation(&m, &d(90), false).await;
         let rate = v.last_measurement.as_ref().unwrap().native_tok_s.unwrap();
         assert_eq!(
             v.last_measurement.as_ref().unwrap().native_interval_tokens,
@@ -347,7 +365,7 @@ async fn native_measured_slow_streams_withdraw_then_fresh_budgeted_inference_rec
             })
             .await
             .unwrap();
-        let last = m.snapshot(&d(20)).unwrap().last_measurement.unwrap();
+        let last = wait_for_stream_observation(&m, &d(20), n == 2).await.last_measurement.unwrap();
         assert_eq!(last.native_interval_tokens, Some(3));
         assert!(last.native_tok_s.unwrap() < 5.0);
         assert_eq!(last.reported_output_tokens, Some(999999));

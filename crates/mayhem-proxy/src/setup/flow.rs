@@ -217,6 +217,7 @@ pub struct FlowView {
     pub probe_plan: Option<Value>,
     pub enrollment: Option<Value>,
     pub run: Option<RunReport>,
+    pub monitoring: Option<monitoring::Report>,
     pub declaration: Option<DeclarationReport>,
     pub pending_declaration: Option<DeclarationReport>,
     pub rates: Option<RateReport>,
@@ -418,6 +419,9 @@ impl Flow {
                 ));
         }
         let run = store.inspect_run()?;
+        let monitoring = run
+            .as_ref()
+            .map(|report| monitoring::for_run(&self.config, report));
         let now = declarations::now()?;
         let mut declaration = store.inspect_data_handling(now)?;
         if let Some(declaration) = &mut declaration {
@@ -480,6 +484,7 @@ impl Flow {
             probe_plan,
             enrollment,
             run,
+            monitoring,
             declaration,
             pending_declaration,
             steps,

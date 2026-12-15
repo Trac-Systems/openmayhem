@@ -50,7 +50,67 @@
     }
     $('publish-rates').disabled = !v.rates || !['needs_confirmation','ready_to_resume_publication','recover_original_publication'].includes(v.rates.state);
   }
+  const usd = micro => !Number.isSafeInteger(micro) || micro < 0 ? 'unknown' : `USD ${Math.floor(micro / 1000000)}${micro % 1000000 ? '.' + String(micro % 1000000).padStart(6, '0').replace(/0+$/, '') : ''}`;
+  const ago = ms => { if (!Number.isSafeInteger(ms) || ms < 0) return null; const s = Math.floor(ms / 1000); return s < 120 ? `${s} s` : s < 7200 ? `${Math.floor(s / 60)} min` : s < 172800 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 86400)} days`; };
+  const monitorLabels = {
+    status:{ready:'Ready',busy:'Busy',checking:'Checking',unavailable:'Unavailable',unknown:'Unknown'},
+    heartbeat:{published:'Published',disconnected:'Disconnected',unknown:'Unknown'},
+    throughput:{fresh:'Fresh',stale:'Stale',missing:'Missing',not_required:'Not required for this endpoint',unknown:'Unknown'}
+  };
+  let monitoringReadAt = null;
+  // Read-only display of the authenticated monitoring diagnosis. Local health only, never buyer routability.
+  function renderMonitoring(m) {
+    const box = $('monitoring'); box.replaceChildren();
+    const at = monitoringReadAt ? ` Read at ${monitoringReadAt.toLocaleTimeString()}.` : '';
+    if (!m) { text('monitoring-summary', 'No Run is retained yet. Monitoring appears after the reviewed controller starts.' + at); return 'No Run is retained yet.'; }
+    const summary = `Local status: ${monitorLabels.status[m.status] || 'Unknown'}.`;
+    text('monitoring-summary', summary + at);
+    const line = value => { const p = document.createElement('p'); p.textContent = value; box.append(p); };
+    if (m.reason) line('Reason: ' + m.reason);
+    const facts = document.createElement('dl');
+    const fact = (label, value) => { const d = document.createElement('div'), t = document.createElement('dt'), v = document.createElement('dd'); t.textContent = label; v.textContent = value; d.append(t, v); facts.append(d); };
+    fact('Signed heartbeat', monitorLabels.heartbeat[m.heartbeat] || 'Unknown');
+    fact('Local health check', m.local_ready === true ? 'Passing' : 'Not passing');
+    fact('Free local slots',Number.isSafeInteger(m.free_slots) ? String(m.free_slots) : 'Not reported');
+    fact('Current published slots',Number.isSafeInteger(m.advertised_free_slots) ? String(m.advertised_free_slots) : 'Unknown');
+    fact('Report age', ago(m.age_ms) ?? 'No evidence yet');
+    fact('Throughput evidence', monitorLabels.throughput[m.throughput_evidence] || 'Unknown');
+    if (m.throughput_remaining_ms != null) fact('Time left on speed evidence', ago(m.throughput_remaining_ms) ?? 'Unknown');
+    const b = m.probe_budget, renew = Number.isSafeInteger(b?.renew_every_seconds) && b.renew_every_seconds > 0;
+    if (b) {
+      fact('Probe attempts', `${b.used_attempts} used in total, ${b.max_attempts} initially approved, ${b.remaining_by_budget} available now`);
+      fact('Renewal', renew ? `One more attempt every ${b.renew_every_seconds} s after the cumulative attempts` : 'None; the allowance does not refill');
+      if (b.retry_after_ms != null) fact('Next attempt allowed', b.retry_after_ms === 0 ? 'Now' : ago(b.retry_after_ms) ? 'In about ' + ago(b.retry_after_ms) : 'Unknown');
+      fact('Probe cost', `${usd(b.allocated_cost_microusd)} allocated of ${usd(b.max_cost_microusd)} lifetime total; ${usd(b.per_attempt_cost_microusd)} per metered attempt`);
+    } else fact('Probe allowance', 'Not reported');
+    box.append(facts);
+    if (b?.outstanding_probe) line('A probe is still outstanding. It needs separate investigation; a higher allowance will not clear it.');
+    if (b) {
+      const costSpent = b.per_attempt_cost_microusd > 0 && b.allocated_cost_microusd + b.per_attempt_cost_microusd > b.max_cost_microusd;
+      if (b.remaining_by_budget === 0 && !renew) line('Warning: the probe allowance is used up and does not refill. Recovery probes stop until you review a larger total.');
+      else if (b.remaining_by_budget === 0 && costSpent) line('Warning: the USD lifetime total is reached. Renewal adds no more metered attempts.');
+      else if (b.remaining_by_budget === 0) line('The cumulative attempts are used. Renewal allows the next attempt once the interval passes.');
+      else if (!renew && b.remaining_by_budget <= 5) line(`Warning: only ${b.remaining_by_budget} probe attempts remain and they do not refill.`);
+    }
+    if (m.recommended_action) line('Recommended: ' + m.recommended_action);
+    if (m.command) {
+      line('Run this yourself in a terminal on this host. The dashboard does not run it.');
+      const pre = document.createElement('pre'), code = document.createElement('code'); code.textContent = m.command; pre.append(code); box.append(pre);
+    }
+    return summary;
+  }
+  async function refreshMonitoring() {
+    const response = await fetch('/mayhem/dashboard/provider/setup/state', {credentials:'same-origin', cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok || !data.view) throw Error(data.error || 'Monitoring is unavailable. Retry this read.');
+    if (data.csrf) csrf = data.csrf;
+    monitoringReadAt = new Date();
+    const summary = renderMonitoring(data.view.monitoring ?? null);
+    const changed = data.view.review?.revision !== view?.review?.revision;
+    return `Monitoring refreshed. ${summary}${changed ? ' The saved setup changed elsewhere; refresh retained state before saving.' : ''}`;
+  }
   function render(v) {
+    monitoringReadAt = new Date(); renderMonitoring(v.monitoring ?? null);
     renderRates(v);
     view = v; plan = null; runPlan = null; $('publish').disabled = true; $('start-run').disabled = true;
     text('declaration-state', v.declaration ? `${v.declaration.state}. Declared, not verified. A running controller configured for these updates reads signed changes automatically; inference and prices are unchanged.` : 'No signed declarations. Missing claims remain unknown.');
@@ -140,6 +200,7 @@
   }
   async function perform(name) {
     if (name === 'refresh') return request();
+    if (name === 'monitoring_refresh') return refreshMonitoring();
     if (name === 'returns_refresh' || name === 'returns_next') {
       const revision = view.review?.revision;
       if (!revision) throw Error('Save and check your selection first.');
@@ -196,7 +257,7 @@
         if (operation !== 'status' && !confirm(operation === 'create' ? 'Create or recover the original admission invoice? No funds will be sent.' : operation === 'refresh' ? 'Reconcile this expired quote and request a new one only if it is still unpaid? If a transfer is pending, wait for status instead. No funds will be sent.' : 'Request the original FIAT checkout? Opening checkout does not prove payment.')) return;
         a = {action:'enrollment',expected_revision:revision,operation,rail:operation === 'create' ? $('invoice-rail').value : null,quote:operation === 'refresh' ? {invoice_id:view.enrollment?.invoice?.invoice_id,invoice_commitment:view.enrollment?.invoice?.invoice_commitment} : null};
       } else if (name === 'start_run') {
-        if (!runPlan || !confirm('Install exactly this retained controller? Configured recovery probes may consume the remaining cumulative allowance. Native/model-server configuration is unchanged.')) return;
+        if (!runPlan || !confirm('Install exactly this retained controller? Configured recovery probes may consume the remaining cumulative allowance and any configured renewal, within the USD lifetime total. Native/model-server configuration is unchanged.')) return;
         a.plan_digest=runPlan.plan_digest;
       } else if (name === 'publication_plan') a.offers_only = false;
       else if (name === 'publish') {
@@ -287,7 +348,7 @@
   document.addEventListener('click', async event => {
     const button = event.target.closest('button[data-action]'); if (!button || busy) return;
     busy = true; text('message','Working on the explicit action…');
-    try { await perform(button.dataset.action); text('message','Retained state refreshed.'); } catch(error) { text('message',error.message); }
+    try { const done = await perform(button.dataset.action); text('message', button.dataset.action === 'monitoring_refresh' ? done : 'Retained state refreshed.'); } catch(error) { text('message',error.message); }
     finally { busy = false; }
   });
   request().catch(error=>text('message',error.message));

@@ -125,7 +125,10 @@ and shares credential/physical capacity with ordinary inference. Healthy idle
 routes do not receive periodic paid work merely because a timer fired. When
 evidence expires, this configured monitoring policy may spend another permitted
 probe; disabling/exhausting its budget leaves capacity closed until usable fresh
-evidence exists. No budget is automatically replenished.
+evidence exists. The default grant remains finite. An explicitly reviewed
+`probe_budget.renew_every_seconds` permits one further attempt per interval
+after that grant. Unused intervals never accumulate and allocated cost stays
+charged against the same absolute cap. See [monitoring recovery](docs/SETUP_WIZARD.md#monitoring-recovery).
 
 Bridge authentication must succeed before any probe starts. A probe creates no
 buyer reservation, receipt, market-demand record or ledger publication. Unknown

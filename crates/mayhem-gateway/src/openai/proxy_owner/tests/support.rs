@@ -491,6 +491,7 @@ impl Harness {
         if observe {
             capacity.configure_probe_budget(&digest(200), capacity::probes::Budget {
                 max_attempts: 2, max_cost_microusd: 20, per_attempt_cost_microusd: 10,
+                renew_every_seconds: None,
             }).unwrap();
         }
         let provider = if let Some(monitor) = &observed {

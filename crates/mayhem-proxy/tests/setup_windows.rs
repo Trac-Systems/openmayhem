@@ -119,6 +119,7 @@ impl Fixture {
                 max_attempts: 2,
                 max_cost_microusd: 20,
                 per_attempt_cost_microusd: 10,
+                renew_every_seconds: None,
             },
             probe_output_limit: 32,
             probe_timeout_ms: 3000,

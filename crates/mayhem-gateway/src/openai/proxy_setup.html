@@ -8,12 +8,19 @@
 #provider-setup #steps, #provider-setup #identity, #provider-setup #message, #provider-setup #invoice { overflow-wrap:anywhere; }
 #provider-setup #message { position:sticky; top:0; background:var(--bg,#101115); padding:.5rem; z-index:1; }
 #provider-setup #message:empty { display:none; }
+#provider-setup #monitoring { overflow-wrap:anywhere; }
+#provider-setup #monitoring dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap:.5rem 1rem; }
+#provider-setup #monitoring dl div { min-width:0; }
+#provider-setup #monitoring dt { font-size:.9rem; opacity:.8; }
+#provider-setup #monitoring dd { margin:0; }
 </style><main id="provider-setup" class="app-main" style="max-width:1080px;margin:2rem auto;padding:1rem">
 <a href="/mayhem/dashboard/provider">← Provider dashboard</a>
 <h1>Proxy provider setup</h1><p>Connect → Discover → Select → Check → Market → Admission → Review and publish → Run</p>
 <p>Uses this host’s protected connection and loaded wallet. Every network, probe, checkout and publication action is explicit. Your existing model server stays under your control.</p>
 <div id="message" role="status" aria-live="polite"></div><section class="panel"><div class="panel-body"><h2>Progress</h2><div id="steps"></div><p id="identity"></p>
 <button data-action="connect">Check connection configuration</button> <button data-action="discover">Discover upstream models</button> <button data-action="refresh">Refresh retained state</button></div></section>
+<section class="panel" aria-labelledby="monitoring-title"><div class="panel-body"><h2 id="monitoring-title">Monitoring</h2><p>Local health of the running controller on this host. It does not show whether buyers can route to you. Reading it sends no probe.</p><p id="monitoring-summary"></p><div id="monitoring"></div>
+<button data-action="monitoring_refresh">Refresh monitoring</button><p>Refreshing reads monitoring only; your other entries on this page stay as they are.</p></div></section>
 <section class="panel"><div class="panel-body"><h2>Select and price</h2><p>Model names and identity are declarations. Discovery does not certify capabilities. Join an existing market through the protected profile; changing a new market’s identity creates a different market.</p>
 <label>Upstream model <input id="model" list="models" maxlength="512"></label><datalist id="models"></datalist>
 <div id="market-fields"><label>Public model label <input id="public-model" maxlength="512"></label><label>Market slug <input id="slug" maxlength="64"></label></div>
@@ -35,6 +42,6 @@
 <p id="rate-state"></p><div id="rate-summary"></div><details><summary>Exact rate publication record</summary><pre id="rate-review"></pre></details>
 <p>If publication is uncertain, recover the original publication above. Never create a replacement admission invoice for a rate change.</p>
 </div></section>
-<section class="panel"><div class="panel-body"><h2>Run</h2><p>Review the exact confirmed publication and retained runtime configuration before installing the existing managed controller. Recovery probes use the original cumulative allowance. A running process alone is not readiness; health and canonical admission remain required.</p><button data-action="run_plan">Review Run</button> <button id="start-run" data-action="start_run" disabled>Start reviewed controller</button> <button data-action="recover_run">Reconcile original Run</button><pre id="run"></pre></div></section>
+<section class="panel"><div class="panel-body"><h2>Run</h2><p>Review the exact confirmed publication and retained runtime configuration before installing the existing managed controller. Recovery probes use the original cumulative allowance, plus any reviewed renewal within the USD lifetime total. A running process alone is not readiness; health and canonical admission remain required.</p><button data-action="run_plan">Review Run</button> <button id="start-run" data-action="start_run" disabled>Start reviewed controller</button> <button data-action="recover_run">Reconcile original Run</button><pre id="run"></pre></div></section>
 
 </main><script src="/mayhem/dashboard/assets/proxy-setup.js" defer></script>

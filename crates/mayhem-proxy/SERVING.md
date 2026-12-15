@@ -166,9 +166,12 @@ The operator supplies cumulative attempt/cost allowances, a conservative per-att
 estimate, request/output byte limits, an explicit LLM output-token limit and a probe-only
 duration. These are permissions to use that operator's upstream account, not customer
 credits, proof of an upstream balance or a guaranteed vendor price. Reconfiguration and
-restarts preserve used allowance. Renewal requires an explicit increase. Even a cancelled
+restarts preserve used allowance. Recurrence requires explicit operator approval. Even a cancelled
 unsent attempt conservatively consumes allowance; no hidden refund or periodic reset.
-Missing/exhausted allowances prevent a POST. There is no automatic idle probing loop.
+Missing/exhausted allowances prevent a POST. For a managed controller, review
+[quiet-provider monitoring](docs/SETUP_WIZARD.md#monitoring-recovery). Renewal
+allows a single additional attempt per approved interval once the initial
+grant runs out. The same absolute cost cap applies throughout.
 
 The capacity database commits budget consumption, one probe per overlapping shared group,
 and all physical/route counters together. Only excluded health gates for the tested route

@@ -92,6 +92,7 @@ fn choices(f: &Fixture, endpoint: ProxyEndpoint) -> Choices {
             max_attempts: 2,
             max_cost_microusd: 20,
             per_attempt_cost_microusd: 10,
+            renew_every_seconds: None,
         },
         probe_output_limit: 32,
         probe_timeout_ms: 3000,
@@ -703,6 +704,7 @@ async fn bootstrap_cli_actual_guided_first_bundle_and_conflict_recovery() {
         "32",
         "3000",
         "yes",
+        "0", // finite monitoring allowance
         "7",
         "yes",
         "no",
