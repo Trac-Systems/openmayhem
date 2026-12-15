@@ -1,4 +1,4 @@
-//! Header checks for the seven-file managed DeepSeek snapshot. Core separately
+//! Header checks for the managed DeepSeek snapshots. Core separately
 //! verifies the catalog Merkle root and the launcher's signed manifest.
 use super::*;
 use crate::{ArtifactFormat, ModelArtifact};
@@ -8,12 +8,19 @@ pub(super) fn verify(
     runtime: &OpenAiCompatibleRuntimeBinding,
     artifact: &ModelArtifact,
 ) -> Result<()> {
-    if runtime.served_model != DEEPSEEK_V41_MODEL_ID || runtime.implementation != "llama.cpp" {
+    if runtime.implementation != "llama.cpp" {
         return verify_artifact(artifact);
     }
-    const MANIFEST: &str = include_str!(
-        "../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/snapshot-manifest.json"
-    );
+    let bytes = match runtime.served_model.as_str() {
+        mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID => include_bytes!(
+            "../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/snapshot-manifest.json"
+        ).as_slice(),
+        mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID => include_bytes!(
+            "../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/snapshot-manifest.json"
+        ).as_slice(),
+        _ => return verify_artifact(artifact),
+    };
+    use sha2::{Digest, Sha256};
     #[derive(Deserialize)]
     struct Manifest {
         files: Vec<Entry>,
@@ -23,11 +30,10 @@ pub(super) fn verify(
         path: String,
         size: u64,
     }
-    let manifest: Manifest = serde_json::from_str(MANIFEST)?;
+    let manifest: Manifest = serde_json::from_slice(bytes)?;
     if artifact.format != ArtifactFormat::OpenAiCompatibleModel
         || !fs::symlink_metadata(&artifact.path)?.file_type().is_dir()
-        || runtime.snapshot_manifest_sha256
-            != "1e046e8876f9c9092cbba0eb78093bd7d193c6df4100d67417a19c203f5c97c0"
+        || runtime.snapshot_manifest_sha256 != format!("{:x}", Sha256::digest(bytes))
         || runtime.model_snapshot_file_count as usize != manifest.files.len()
     {
         return Err(invalid(
@@ -70,11 +76,19 @@ mod tests {
 
     #[test]
     fn deepseek_managed_snapshot_verifies_headers_and_incomplete_layout() {
-        let runtime = serde_json::from_str(include_str!("../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/runtime-binding.bootstrap.json")).unwrap();
-        let manifest: Value = serde_json::from_str(include_str!(
-            "../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/snapshot-manifest.json"
-        ))
-        .unwrap();
+        check_deepseek_files(
+            include_str!("../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/runtime-binding.bootstrap.json"),
+            include_str!("../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/snapshot-manifest.json"),
+        );
+        check_deepseek_files(
+            include_str!("../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/runtime-binding.bootstrap.json"),
+            include_str!("../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/snapshot-manifest.json"),
+        );
+    }
+
+    fn check_deepseek_files(binding: &str, snapshot: &str) {
+        let runtime = serde_json::from_str(binding).unwrap();
+        let manifest: Value = serde_json::from_str(snapshot).unwrap();
         let root = std::env::temp_dir().join(format!("deepseek-gguf-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         struct Clean(std::path::PathBuf);

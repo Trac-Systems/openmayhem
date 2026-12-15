@@ -64383,7 +64383,7 @@ impl ProviderSessionResponder for DeterministicProviderSessionResponder {
     ) -> Result<ProviderSessionOutput> {
         cancellation.check().context("provider request cancelled")?;
         ensure!(
-            terms.model_id != managed_openai_compatible::deepseek::MODEL_ID,
+            !mayhem_proto::is_native_deepseek_v41(&terms.model_id),
             "DeepSeek provider requests require native usage evidence"
         );
         Ok(provider_session_response(terms, body))
@@ -86946,7 +86946,7 @@ where
                             .saturating_add(output.reasoning_evidence.len()),
                         tools: Some(output.tools.len()),
                     };
-                    if terms.model_id != managed_openai_compatible::deepseek::MODEL_ID {
+                    if !mayhem_proto::is_native_deepseek_v41(&terms.model_id) {
                         provider_session_output_result(normalize_provider_visible_output_usage(
                             &body,
                             &mut output,
@@ -87797,7 +87797,7 @@ impl<'a> ProviderSessionLiveStream<'a> {
         self.pending_token_ids.push(chunk.token_id);
         self.generated_tokens = self.generated_tokens.saturating_add(1);
 
-        let checkpoint_due = self.terms.model_id != managed_openai_compatible::deepseek::MODEL_ID
+        let checkpoint_due = !mayhem_proto::is_native_deepseek_v41(&self.terms.model_id)
             && provider_session_checkpoint_due(
                 self.projected_metered_units(),
                 u64::MAX,
@@ -87823,7 +87823,7 @@ impl<'a> ProviderSessionLiveStream<'a> {
 
     fn on_native_usage(&mut self, usage: ProviderDeepSeekUsage, final_usage: bool) -> Result<()> {
         ensure!(
-            self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID,
+            mayhem_proto::is_native_deepseek_v41(&self.terms.model_id),
             "unexpected DeepSeek native usage for another provider model"
         );
         let ctx = u64::from(self.active.served_ctx);
@@ -87984,7 +87984,7 @@ impl<'a> ProviderSessionLiveStream<'a> {
     }
 
     fn cancellation_receipt_state(&self) -> (ReceiptUsage, BTreeMap<String, u64>, u64) {
-        if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+        if mayhem_proto::is_native_deepseek_v41(&self.terms.model_id) {
             return self.native_usage_receipt_state(self.native_usage);
         }
         let usage = if self.last_checkpoint_metered_units == 0 {
@@ -88004,7 +88004,7 @@ impl<'a> ProviderSessionLiveStream<'a> {
     }
 
     fn failure_receipt_state(&self) -> (ReceiptUsage, BTreeMap<String, u64>, u64) {
-        if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+        if mayhem_proto::is_native_deepseek_v41(&self.terms.model_id) {
             return self.native_usage_receipt_state(self.last_checkpoint_native_usage);
         }
         self.cancellation_receipt_state()
@@ -88137,7 +88137,7 @@ impl<'a> ProviderSessionLiveStream<'a> {
         if frame.get("t").and_then(Value::as_str) == Some("s.close")
             && frame.get("reason").and_then(Value::as_str) == Some("client_disconnect")
         {
-            if self.terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+            if mayhem_proto::is_native_deepseek_v41(&self.terms.model_id) {
                 self.cancellation.cancel();
                 return Err(EngineError::Cancelled.into());
             }
@@ -88198,7 +88198,7 @@ fn provider_failed_session_receipt(
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
 ) -> Result<Option<ProviderSignedSessionReceipt>> {
-    if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID && usage.units().is_empty() {
+    if mayhem_proto::is_native_deepseek_v41(&terms.model_id) && usage.units().is_empty() {
         return Ok(None);
     }
     // A provider failure never invents the minimum work quantum used for a
@@ -88255,7 +88255,7 @@ async fn settle_cancelled_provider_session(
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
 ) -> Result<Option<ProviderSignedSessionReceipt>> {
-    if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID && usage.units().is_empty() {
+    if mayhem_proto::is_native_deepseek_v41(&terms.model_id) && usage.units().is_empty() {
         send_provider_session_close(
             bridge,
             &active.remote,
@@ -88308,7 +88308,7 @@ fn provider_cancelled_session_receipt(
     compute_ms: u64,
     runtime_keypair: &RuntimeKeypair,
 ) -> Result<ProviderSignedSessionReceipt> {
-    let usage = if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+    let usage = if mayhem_proto::is_native_deepseek_v41(&terms.model_id) {
         ensure!(
             metered_usage.prompt_tokens() > 0,
             "missing DeepSeek cancellation usage"
@@ -88355,7 +88355,7 @@ async fn send_provider_session_output(
     provider_quality: Value,
     cancellation: &CancellationToken,
 ) -> Result<ProviderSessionDelivery> {
-    let deepseek_native = terms.model_id == managed_openai_compatible::deepseek::MODEL_ID;
+    let deepseek_native = mayhem_proto::is_native_deepseek_v41(&terms.model_id);
     let mut index = live_stream_state
         .as_ref()
         .map(|state| state.next_index)
@@ -94942,7 +94942,7 @@ fn validate_provider_session_output(
         let max_output_tokens = provider_requested_max_output_tokens(body)
             .unwrap_or(available_tokens)
             .min(available_tokens);
-        if terms.model_id == managed_openai_compatible::deepseek::MODEL_ID {
+        if mayhem_proto::is_native_deepseek_v41(&terms.model_id) {
             ensure!(
                 output.prompt_tokens > 0
                     && output.prompt_tokens <= terms.ctx
@@ -95768,7 +95768,7 @@ fn provider_engine_session_response_with_sampling_bounded(
     let verified = provider_verify_endpoint_request(body, expected_model_id, adapter)?;
     let endpoint_family = verified.family;
     let request_body = verified.request;
-    let deepseek_native = expected_model_id == Some(managed_openai_compatible::deepseek::MODEL_ID);
+    let deepseek_native = expected_model_id.is_some_and(mayhem_proto::is_native_deepseek_v41);
     let protocol_prompt_tokens = if deepseek_native {
         None
     } else {
@@ -120315,12 +120315,30 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
 
     #[test]
     fn deepseek_provider_signed_receipts_price_exact_prefill_and_decode() {
+        check_deepseek_receipt_schedule(
+            managed_openai_compatible::deepseek::MODEL_ID,
+            include_str!(
+                "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/initial-rate-map.json"
+            ),
+            [1_857_750_000_000, 2_532_750_000_000, 2_832_750_000_000],
+        );
+        check_deepseek_receipt_schedule(
+            mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID,
+            include_str!(
+                "../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/initial-rate-map.json"
+            ),
+            [4_425_000_000_000, 4_695_000_000_000, 4_815_000_000_000],
+        );
+    }
+
+    fn check_deepseek_receipt_schedule(
+        model_id: &str,
+        rates: &str,
+        [prompt_au, interrupted_au, completed_au]: [u128; 3],
+    ) {
         let mut terms = test_provider_session_terms();
-        terms.model_id = managed_openai_compatible::deepseek::MODEL_ID.to_owned();
-        terms.rate_map = serde_json::from_str(include_str!(
-            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/initial-rate-map.json"
-        ))
-        .unwrap();
+        terms.model_id = model_id.to_owned();
+        terms.rate_map = serde_json::from_str(rates).unwrap();
         let active = test_active_provider_session(&terms, vec!["text".to_owned()]);
         let body = json!({
             "mayhem_contract":{"context_usage":1},
@@ -120355,7 +120373,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             checkpoint.body.usage,
             ReceiptUsage::text_with_cached(4, 2405, 0)
         );
-        assert_eq!(checkpoint.body.au_owed_cum, 1_857_750_000_000);
+        assert_eq!(checkpoint.body.au_owed_cum, prompt_au);
         assert_eq!(
             checkpoint.body.usage_attribution,
             BTreeMap::from([("context_input_tokens".to_owned(), 2409)])
@@ -120401,7 +120419,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             cancelled.body.usage,
             ReceiptUsage::text_with_cached(4, 2405, 9)
         );
-        assert_eq!(cancelled.body.au_owed_cum, 2_532_750_000_000);
+        assert_eq!(cancelled.body.au_owed_cum, interrupted_au);
         assert!(cancelled.body.final_receipt);
 
         let completed = snapshot(13);
@@ -120421,7 +120439,7 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             final_receipt.body.usage,
             ReceiptUsage::text_with_cached(4, 2405, 13)
         );
-        assert_eq!(final_receipt.body.au_owed_cum, 2_832_750_000_000);
+        assert_eq!(final_receipt.body.au_owed_cum, completed_au);
         assert_eq!(final_receipt.body.seq, checkpoint.body.seq + 1);
         assert!(final_receipt
             .body
@@ -125451,8 +125469,13 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
 
     #[test]
     fn deepseek_provider_function_returns_native_usage_and_requires_cache_evidence() {
+        check_deepseek_provider_function_returns_native_usage_and_requires_cache_evidence(mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID);
+        check_deepseek_provider_function_returns_native_usage_and_requires_cache_evidence(mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID);
+    }
+
+    fn check_deepseek_provider_function_returns_native_usage_and_requires_cache_evidence(model_id: &str) {
         let mut terms = test_provider_session_terms();
-        terms.model_id = managed_openai_compatible::deepseek::MODEL_ID.to_owned();
+        terms.model_id = model_id.to_owned();
         let input = json!({
             "messages":[{"role":"user","content":"Short question"}],
             "max_tokens": 16,

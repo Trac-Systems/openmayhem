@@ -21332,7 +21332,7 @@ fn reconcile_final_chat_prompt_usage(
     vision_tokens: u64,
     audio_tokens: u64,
 ) -> Result<(), GatewaySessionError> {
-    if model.id == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+    if mayhem_proto::is_native_deepseek_v41(&model.id) {
         *usage = native_billing::verified_attempt(invocation, provider_usage)?;
         return Ok(());
     }
@@ -23978,7 +23978,7 @@ fn expected_chat_usage_for_invocation(
     locked_rate_map: &[RateMapEntry],
     invocation: &GatewaySessionInvocation,
 ) -> Result<ReceiptUsage, GatewaySessionError> {
-    if model.id == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+    if mayhem_proto::is_native_deepseek_v41(&model.id) {
         return native_billing::verified_usage(invocation, provider_usage, observed_completion_tokens);
     }
     let protocol_prompt_tokens =
@@ -37466,7 +37466,7 @@ impl GatewayState {
         route: Option<&GatewayRouteCandidate>,
         options: &GatewayRequestOptions,
     ) -> Result<GatewaySessionInvocation, ApiError> {
-        if model.id != mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+        if !mayhem_proto::is_native_deepseek_v41(&model.id) {
             return self.prepare_chat_invocation_for_route(model, request, route, options);
         }
         let route = route.ok_or_else(|| ApiError::service_unavailable("Native token billing requires a selected provider", Some("model")))?;
@@ -42467,7 +42467,7 @@ fn estimate_max_spend_au(
         .max(request.max_completion_tokens)
         .unwrap_or(1024)
         .max(1);
-    let max_visible_output_units = if request.model == mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID {
+    let max_visible_output_units = if mayhem_proto::is_native_deepseek_v41(&request.model) {
         u64::from(max_output_tokens).min(served_ctx.saturating_sub(max_input_tokens))
     } else {
         u64::from(max_output_tokens).min(served_ctx).saturating_mul(MAX_VISIBLE_OUTPUT_UNITS_PER_REQUEST_TOKEN)
@@ -48374,12 +48374,21 @@ mod tests {
 
     #[test]
     fn deepseek_gateway_routes_native_thinking_without_rewriting_it() {
-        let surface: Value = serde_json::from_str(include_str!(
-            "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
-        ))
-        .unwrap();
+        for (id, raw) in [
+            (mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID, include_str!(
+                "../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/model-surface.json"
+            )),
+            (mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID, include_str!(
+                "../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/model-surface.json"
+            )),
+        ] {
+            check_deepseek_thinking(id, serde_json::from_str(raw).unwrap());
+        }
+    }
+
+    fn check_deepseek_thinking(id: &str, surface: Value) {
         let mut model = test_model();
-        model.id = "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_owned();
+        model.id = id.to_owned();
         model.mayhem.adapter = serde_json::from_value(surface["adapter"].clone()).unwrap();
         model.mayhem.sampling = serde_json::from_value(surface["sampling"].clone()).unwrap();
         let state = GatewayState::from_models(vec![model.clone()]);

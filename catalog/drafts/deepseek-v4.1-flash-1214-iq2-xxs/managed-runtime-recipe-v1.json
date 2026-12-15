@@ -1,0 +1,26 @@
+{
+  "kind": "rtx_deepseek_v41_llama_cpp_v1",
+  "schema_version": 1,
+  "public_model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "artifact": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+    "revision": "253fc5128d161f8824a2f3a52f7335dfdf71685f",
+    "snapshot_manifest_sidecar": "snapshot_manifest",
+    "snapshot_manifest_sha256": "8b73a426d0390428212c104520b752dce9f114018d0af5726fff0177831651b5",
+    "file_count": 8,
+    "total_bytes": 249963750848
+  },
+  "runtime_id": "llama-cpp-deepseek-v41-rtx",
+  "container_image": "ghcr.io/ggml-org/llama.cpp@sha256:a40a63f3714fb74a3a1fc9b95d78bf96560fc7c56e90b7ec2f29f5e358e8bbe3",
+  "build_revision": "f7c9e791ea1695e3c3ae5912e387d707d37284d3",
+  "build_info": "b13151-f7c9e791e",
+  "model_file": "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+  "projector_file": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+  "context": 262144,
+  "max_concurrent": 1,
+  "fit_target_mib": 4608,
+  "memory_bytes": 120259084288,
+  "memory_swap_bytes": 120259084288,
+  "server_library_sha256": "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94",
+  "inference_library_sha256": "0ea64771f2fe8c3ca37b166654930ca2eb9c0cf80a003616db847e2fa214b3e6"
+}

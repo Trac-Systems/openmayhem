@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+#[cfg(test)]
 use mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID as DEEPSEEK_V41_MODEL_ID;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -1391,7 +1392,7 @@ fn generate(
     if loaded.runtime.implementation == "vllm" {
         normalize_vllm_reasoning_history(&mut request.messages)?;
     }
-    let native_usage = loaded.runtime.served_model == DEEPSEEK_V41_MODEL_ID;
+    let native_usage = mayhem_proto::is_native_deepseek_v41(&loaded.runtime.served_model);
     let body = generation_request_body(&loaded.runtime, request)?;
     let non_reasoning_kwargs = loaded
         .runtime
@@ -1543,7 +1544,7 @@ enum StreamEvent {
 
 fn uses_deepseek_stream_usage(body: &Value) -> bool {
     body.get("return_progress") == Some(&Value::Bool(true))
-        && body.get("model").and_then(Value::as_str) == Some(DEEPSEEK_V41_MODEL_ID)
+        && body.get("model").and_then(Value::as_str).is_some_and(mayhem_proto::is_native_deepseek_v41)
 }
 
 async fn stream_completion(
@@ -2056,7 +2057,7 @@ fn generation_request_body(
     request: GenerateRequest,
 ) -> Result<Value> {
     let mut body = chat_request_body(&runtime.served_model, request)?;
-    if runtime.served_model == DEEPSEEK_V41_MODEL_ID {
+    if mayhem_proto::is_native_deepseek_v41(&runtime.served_model) {
         if runtime.implementation != "llama.cpp"
             || runtime.runtime_id != DEEPSEEK_RUNTIME_ID
             || runtime.runtime_revision != DEEPSEEK_RUNTIME_REVISION
@@ -2158,7 +2159,7 @@ fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
             }
         }
     }
-    if model == DEEPSEEK_V41_MODEL_ID {
+    if mayhem_proto::is_native_deepseek_v41(model) {
         apply_deepseek_thinking(&mut template_kwargs)?;
     }
     if !template_kwargs.is_empty() {
@@ -3924,13 +3925,18 @@ mod tests {
 
     #[test]
     fn deepseek_generation_requests_enable_native_measures_on_the_pinned_runtime() {
+        check_deepseek_generation_requests_enable_native_measures_on_the_pinned_runtime(DEEPSEEK_V41_MODEL_ID);
+        check_deepseek_generation_requests_enable_native_measures_on_the_pinned_runtime(mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID);
+    }
+
+    fn check_deepseek_generation_requests_enable_native_measures_on_the_pinned_runtime(model_id: &str) {
         let mut runtime = runtime();
         let request = GenerateRequest::new("cached request").with_max_new_tokens(32);
         let ordinary = generation_request_body(&runtime, request.clone()).unwrap();
         assert!(ordinary.get("return_progress").is_none());
         assert!(ordinary.get("timings_per_token").is_none());
 
-        runtime.served_model = DEEPSEEK_V41_MODEL_ID.to_owned();
+        runtime.served_model = model_id.to_owned();
         runtime.implementation = "llama.cpp".to_owned();
         runtime.runtime_id = DEEPSEEK_RUNTIME_ID.to_owned();
         assert!(generation_request_body(&runtime, request.clone()).is_err());

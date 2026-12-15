@@ -2,7 +2,7 @@
 use super::*;
 use crate::OpenAiCompatibleSnapshotManifest;
 
-pub(crate) const MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
+pub(crate) use mayhem_proto::DEEPSEEK_V41_NATIVE_MODEL_ID as MODEL_ID;
 pub(crate) const CHAT_TEMPLATE: &str = "deepseek-v4.1";
 pub(crate) const RUNTIME_ID: &str = "llama-cpp-deepseek-v41-rtx";
 const IMAGE_REF: &str =
@@ -29,16 +29,55 @@ const FIT_TARGET_MIB: u32 = 4_608;
 const MEMORY_BYTES: u64 = 112 * 1024 * 1024 * 1024;
 const SERVER_PORT: &str = "8080";
 
+struct Snapshot {
+    repo: &'static str,
+    revision: &'static str,
+    recipe_sha256: &'static str,
+    manifest_sha256: &'static str,
+    files: u32,
+    bytes: u64,
+    model: &'static str,
+    projector: &'static str,
+}
+
+fn snapshot(id: &str) -> Option<Snapshot> {
+    match id {
+        MODEL_ID => Some(Snapshot {
+            repo: REPO,
+            revision: REVISION,
+            recipe_sha256: RECIPE_SHA256,
+            manifest_sha256: SNAPSHOT_SHA256,
+            files: SNAPSHOT_FILE_COUNT,
+            bytes: SNAPSHOT_BYTES,
+            model: MODEL_FILE,
+            projector: PROJECTOR_FILE,
+        }),
+        mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID => Some(Snapshot {
+            repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+            revision: "253fc5128d161f8824a2f3a52f7335dfdf71685f",
+            recipe_sha256: "3a975d7c57f413c44bf6f3b2fc79c26fd987abffe3d5949529ce7ced39153efe",
+            manifest_sha256: "8b73a426d0390428212c104520b752dce9f114018d0af5726fff0177831651b5",
+            files: 8,
+            bytes: 249_963_750_848,
+            model: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+            projector: "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+        }),
+        _ => None,
+    }
+}
+
 pub(crate) fn matches_catalog_binding(binding: &mayhem_engine::OpenAiCompatibleRuntimeBinding) -> bool {
-    binding.served_model == MODEL_ID
-        && binding.runtime_id == RUNTIME_ID
+    let Some(profile) = snapshot(&binding.served_model) else {
+        return false;
+    };
+    binding.runtime_id == RUNTIME_ID
         && binding.implementation == "llama.cpp"
         && binding.implementation_version == BUILD_INFO
         && binding.runtime_revision == BUILD_REVISION
         && IMAGE_REF.split_once('@').map(|(_, digest)| digest) == Some(binding.container_image_digest.as_str())
-        && binding.snapshot_manifest_sha256 == SNAPSHOT_SHA256
-        && binding.model_snapshot_file_count == SNAPSHOT_FILE_COUNT
-        && binding.runtime_recipe_sha256 == RECIPE_SHA256
+        && binding.snapshot_manifest_sha256 == profile.manifest_sha256
+        && binding.model_snapshot_file_count == profile.files
+        && binding.runtime_recipe_sha256 == profile.recipe_sha256
         && binding.served_context == CONTEXT
         && binding.native_context == 1_048_576
         && binding.max_concurrent == SLOT_COUNT
@@ -69,11 +108,11 @@ pub(crate) struct Recipe {
 
 impl Recipe {
     fn validate(&self, inputs: &ManagedRuntimeInputs<'_>) -> Result<()> {
+        let profile = snapshot(inputs.public_model_id).context("unknown DeepSeek snapshot")?;
         ensure!(
             self.schema_version == 1
-                && inputs.recipe_sha256 == RECIPE_SHA256
-                && self.public_model_id == MODEL_ID
-                && inputs.public_model_id == MODEL_ID,
+                && inputs.recipe_sha256 == profile.recipe_sha256
+                && self.public_model_id == inputs.public_model_id,
             "DeepSeek recipe must bind the exact signed public model ID"
         );
         ensure!(
@@ -89,20 +128,20 @@ impl Recipe {
         );
         let a = &self.artifact;
         ensure!(
-            a.repo == REPO
-                && inputs.artifact_repo == REPO
-                && a.revision == REVISION
-                && inputs.artifact_revision == REVISION
+            a.repo == profile.repo
+                && inputs.artifact_repo == profile.repo
+                && a.revision == profile.revision
+                && inputs.artifact_revision == profile.revision
                 && a.snapshot_manifest_sidecar == SNAPSHOT_SIDECAR
                 && inputs.snapshot_manifest_sidecar == SNAPSHOT_SIDECAR
-                && a.snapshot_manifest_sha256 == SNAPSHOT_SHA256
-                && inputs.snapshot_manifest_sha256 == SNAPSHOT_SHA256
-                && a.file_count == SNAPSHOT_FILE_COUNT
-                && inputs.snapshot_file_count == SNAPSHOT_FILE_COUNT
-                && a.total_bytes == SNAPSHOT_BYTES
-                && inputs.snapshot_total_bytes == SNAPSHOT_BYTES
-                && self.model_file == MODEL_FILE
-                && self.projector_file == PROJECTOR_FILE,
+                && a.snapshot_manifest_sha256 == profile.manifest_sha256
+                && inputs.snapshot_manifest_sha256 == profile.manifest_sha256
+                && a.file_count == profile.files
+                && inputs.snapshot_file_count == profile.files
+                && a.total_bytes == profile.bytes
+                && inputs.snapshot_total_bytes == profile.bytes
+                && self.model_file == profile.model
+                && self.projector_file == profile.projector,
             "DeepSeek recipe requires the signed IQ2_XXS snapshot and BF16 projector"
         );
         ensure!(
@@ -263,6 +302,7 @@ pub(super) fn prepare(
 fn read_snapshot_manifest(
     inputs: &ManagedRuntimeInputs<'_>,
 ) -> Result<OpenAiCompatibleSnapshotManifest> {
+    let profile = snapshot(inputs.public_model_id).context("unknown DeepSeek snapshot")?;
     const MANIFEST_MAX_BYTES: u64 = 4096;
     let path = inputs
         .sidecars
@@ -277,7 +317,7 @@ fn read_snapshot_manifest(
         .take(MANIFEST_MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() as u64 <= MANIFEST_MAX_BYTES && sha256_bytes(&bytes) == SNAPSHOT_SHA256,
+        bytes.len() as u64 <= MANIFEST_MAX_BYTES && sha256_bytes(&bytes) == profile.manifest_sha256,
         "DeepSeek snapshot manifest differs from the signed IQ2_XXS snapshot"
     );
     serde_json::from_slice(&bytes).context("parsing pinned DeepSeek snapshot manifest")
@@ -437,6 +477,59 @@ mod tests {
             snapshot_dir: path,
             sidecars,
         }
+    }
+
+    #[test]
+    fn deepseek_1214_accepts_its_own_files_and_rejects_mixed_snapshots() {
+        let binding: mayhem_engine::OpenAiCompatibleRuntimeBinding = serde_json::from_slice(include_bytes!(
+            "../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/runtime-binding.bootstrap.json"
+        )).unwrap();
+        binding.validate().unwrap();
+        assert!(matches_catalog_binding(&binding));
+        let id = mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID;
+        let profile = snapshot(id).unwrap();
+        let data = include_bytes!(
+            "../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/managed-runtime-recipe-v1.json"
+        );
+        let manifest = include_bytes!(
+            "../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/snapshot-manifest.json"
+        );
+        assert_eq!(sha256_bytes(data), profile.recipe_sha256);
+        assert_eq!(sha256_bytes(manifest), profile.manifest_sha256);
+        let files: OpenAiCompatibleSnapshotManifest = serde_json::from_slice(manifest).unwrap();
+        assert_eq!(files.files.len(), profile.files as usize);
+        assert_eq!(files.files[0].path, profile.model);
+        assert_eq!(files.files.last().unwrap().path, profile.projector);
+        assert_eq!(files.files.iter().map(|f| f.size).sum::<u64>(), profile.bytes);
+        let sidecars = BTreeMap::new();
+        let next = ManagedRuntimeInputs {
+            public_model_id: id,
+            artifact_repo: profile.repo,
+            artifact_revision: profile.revision,
+            recipe_sha256: profile.recipe_sha256,
+            snapshot_manifest_sha256: profile.manifest_sha256,
+            snapshot_file_count: profile.files,
+            snapshot_total_bytes: profile.bytes,
+            ..inputs(&sidecars)
+        };
+        let approved = recipe(data);
+        approved.validate(&next).unwrap();
+        assert!(recipe(RECIPE).validate(&next).is_err());
+        assert!(approved.validate(&inputs(&sidecars)).is_err());
+        assert!(approved.validate(&ManagedRuntimeInputs {
+            artifact_revision: REVISION,
+            ..next
+        }).is_err());
+        let mut mixed = binding.clone();
+        mixed.served_model = MODEL_ID.to_owned();
+        assert!(!matches_catalog_binding(&mixed));
+        let mut mixed = binding.clone();
+        mixed.snapshot_manifest_sha256 = SNAPSHOT_SHA256.to_owned();
+        assert!(!matches_catalog_binding(&mixed));
+        let mut mixed = binding;
+        mixed.runtime_recipe_sha256 = RECIPE_SHA256.to_owned();
+        assert!(!matches_catalog_binding(&mixed));
+        assert!(snapshot("deepseek-ai/DeepSeek-V4.1-Flash-1214-alt").is_none());
     }
 
     #[test]

@@ -3765,7 +3765,7 @@ fn validate_model_adapter(model: &CatalogModel, errors: &mut Vec<String>) {
         ));
     }
     if adapter.chat_template_id == crate::managed_openai_compatible::deepseek::CHAT_TEMPLATE
-        && (model.model_id != crate::managed_openai_compatible::deepseek::MODEL_ID
+        && (!mayhem_proto::is_native_deepseek_v41(&model.model_id)
             || model.artifacts.values().any(|artifact| artifact.engine != "openai-compatible"))
     {
         errors.push(format!("{} DeepSeek rendering requires its signed native runtime", model.model_id));
@@ -4362,7 +4362,7 @@ fn endpoint_template_for_model(
     family: &str,
 ) -> Option<EndpointFamilyContract> {
     let mut template = endpoint_contract_template(family)?;
-    if model.model_id == crate::managed_openai_compatible::deepseek::MODEL_ID
+    if mayhem_proto::is_native_deepseek_v41(&model.model_id)
         && model.adapter.chat_template_id == crate::managed_openai_compatible::deepseek::CHAT_TEMPLATE
         && matches!(
             family,
@@ -5276,10 +5276,13 @@ fn validate_artifact_with_engine_policy(
 ) {
     use crate::managed_openai_compatible::deepseek;
     if model_id.eq_ignore_ascii_case(deepseek::MODEL_ID)
+        || model_id.eq_ignore_ascii_case(mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID)
         || artifact.openai_compatible.as_ref().is_some_and(|binding| binding.runtime_id == deepseek::RUNTIME_ID)
     {
-        if model_id != deepseek::MODEL_ID || name != "iq2-xxs" || artifact.engine != "openai-compatible"
-            || !artifact.openai_compatible.as_ref().is_some_and(deepseek::matches_catalog_binding)
+        if !mayhem_proto::is_native_deepseek_v41(model_id) || name != "iq2-xxs" || artifact.engine != "openai-compatible"
+            || !artifact.openai_compatible.as_ref().is_some_and(|binding| {
+                binding.served_model == model_id && deepseek::matches_catalog_binding(binding)
+            })
         {
             errors.push(format!("{model_id}/{name} requires the signed DeepSeek IQ2_XXS single-slot RTX runtime with image and prefix cache support"));
         }

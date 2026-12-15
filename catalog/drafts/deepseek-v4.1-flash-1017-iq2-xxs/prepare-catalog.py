@@ -24,6 +24,8 @@ import tempfile
 
 
 DRAFT = Path(__file__).resolve().parent
+if globals().get("CHECKPOINT") == "1214":
+    DRAFT = DRAFT.parent / "deepseek-v4.1-flash-1214-iq2-xxs"
 CATALOG = DRAFT.parents[1]
 # These helpers do not depend on Qwen4's runtime, prices, or draft lifecycle.
 SHARED = runpy.run_path(str(DRAFT.parent / "qwen4-35b-a3b-uncensored" / "prepare-catalog.py"))
@@ -54,6 +56,14 @@ SERVER_LICENSE = "LICENSE.llama.cpp"
 SERVER_LICENSE_SHA256 = "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
 CREATOR_REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
 FIRST_DEEPSEEK_VERSION = (0, 2, 318)  # Released Core 0.2.317 predates the runtime.
+if DRAFT.name == "deepseek-v4.1-flash-1214-iq2-xxs":
+    MODEL_ID = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    CANARY_ID = "canary-deepseek-v41-flash-1214-iq2-xxs-v1"
+    MANIFEST_SHA256 = "8b73a426d0390428212c104520b752dce9f114018d0af5726fff0177831651b5"
+    RECIPE_SHA256 = "3a975d7c57f413c44bf6f3b2fc79c26fd987abffe3d5949529ce7ced39153efe"
+    BINDING_SHA256 = "137a3d58277114335c8c1d0d6ae452ad23c6a4bbc6d7bc7b87ba98c91d8628be"
+    CREATOR_REVISION = "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    FIRST_DEEPSEEK_VERSION = (0, 2, 320)
 GIB = 1024**3
 RTX_MEMORY_BYTES = 97_887 * 1024**2
 GPU_PEAK = "calibrated_peak_gpu_memory_bytes"
@@ -240,7 +250,7 @@ def check_staged_upload(upload, inputs, rows):
     entries = list(upload.iterdir())
     require({entry.name for entry in entries} == inputs.keys()
             and all(entry.is_file() and not entry.is_symlink() for entry in entries),
-            "staged upload must contain exactly the seven payload files and their signed sidecars")
+            "staged upload must contain exactly the snapshot files and their signed sidecars")
     for row in rows:
         target = upload / row["path"]
         require(target.stat().st_size == row["size"]
@@ -476,7 +486,7 @@ def main():
     parser.add_argument("--mayhem", default="mayhem", help="local Core CLI with the DeepSeek runtime schema")
     parser.add_argument("--base", required=True, type=Path, help="released cache with models.json, its signature and canaries/")
     parser.add_argument("--base-hash", required=True, help="independently verified released catalog BLAKE3 hash")
-    parser.add_argument("--snapshot-dir", required=True, type=Path, help="clean directory of the seven pinned GGUFs")
+    parser.add_argument("--snapshot-dir", required=True, type=Path, help="clean directory of the pinned GGUFs")
     mirror = parser.add_mutually_exclusive_group()
     mirror.add_argument("--mirror-inventory", type=Path, help="retained HF immutable-revision API JSON with blobs=true")
     mirror.add_argument("--mirror-plan", metavar="REPO", help="stage-only check of an existing TracNetwork upload directory")
@@ -522,7 +532,7 @@ def main():
             parser.error("--final requires approval and its digest, measured binding and floors, Core version, and canary evidence")
         version = re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", args.min_app_version)
         if not version or tuple(map(int, version[0].split("."))) < FIRST_DEEPSEEK_VERSION:
-            parser.error("--min-app-version must be a stable Core version at least 0.2.318")
+            parser.error("--min-app-version must be a stable Core version at least " + ".".join(map(str, FIRST_DEEPSEEK_VERSION)))
     if args.output.exists() or args.output.is_symlink() or args.output.resolve().is_relative_to(args.snapshot_dir.resolve()):
         parser.error("--output must be a new path outside the verified snapshot directory")
     try:
