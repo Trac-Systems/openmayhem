@@ -13,6 +13,7 @@ use crate::{
 pub(crate) use measurement::meaningful;
 pub use measurement::{Measurement, Sample};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -188,12 +189,43 @@ impl Snapshot {
             })
     }
 }
+// Retain the observation on both timelines. A forward UTC correction
+// must not extend an existing observation when the publisher re-signs.
+// A backward correction cannot defeat monotonic expiry. This is sampled
+// per completed measurement, never per token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct EvidenceTime {
+    mono: Instant,
+    utc: SystemTime,
+}
+impl EvidenceTime {
+    fn now() -> Self {
+        Self {
+            utc: SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+    // Backdate the last measured token from network completion, never from
+    // the (possibly much later) completion of counting or durable writes.
+    fn at_or_before(self, mono: Instant) -> Self {
+        let mono = mono.min(self.mono);
+        let utc = self
+            .utc
+            .checked_sub(self.mono.duration_since(mono))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Self { mono, utc }
+    }
+    fn age(self, now: Instant, utc: SystemTime) -> Duration {
+        now.saturating_duration_since(self.mono)
+            .max(utc.duration_since(self.utc).unwrap_or_default())
+    }
+}
 struct Gate {
     generation: u64,
     allowance: u32,
     state: State,
     reason: Reason,
-    observed: Option<Instant>,
+    observed: Option<EvidenceTime>,
     retry_start: Instant,
     retry_ms: u64,
     failures: u32,
@@ -217,15 +249,16 @@ impl Gate {
             performance_class: None,
         }
     }
-    fn fresh(&self, now: Instant, ttl: u64) -> bool {
+    fn fresh(&self, now: Instant, utc: SystemTime, ttl: u64) -> bool {
         self.observed
-            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(ttl))
+            .is_some_and(|t| t.age(now, utc) < Duration::from_millis(ttl))
     }
-    fn block(&mut self, reason: Reason, now: Instant, delay: u64) {
+    fn block(&mut self, reason: Reason, observed: EvidenceTime, delay: u64) {
+        let now = observed.mono;
         self.generation = self.generation.saturating_add(1);
         self.allowance = 0;
         self.reason = reason;
-        self.observed = Some(now);
+        self.observed = Some(observed);
         self.successes = 0;
         self.failures = self.failures.saturating_add(1);
         self.retry_start = now;
@@ -238,21 +271,22 @@ impl Gate {
             _ => State::Unavailable,
         };
     }
-    fn degrade(&mut self, now: Instant, class: Class) {
+    fn degrade(&mut self, observed: EvidenceTime, class: Class) {
         self.generation = self.generation.saturating_add(1);
         self.allowance = (self.allowance / 2).max(1);
         self.state = State::Degraded;
         self.reason = Reason::SlowResponse;
-        self.observed = Some(now);
+        self.observed = Some(observed);
         self.successes = 0;
         self.performance_class = Some(class);
     }
-    fn good(&mut self, now: Instant, ceiling: u32, policy: &Policy) {
+    fn good(&mut self, observed: EvidenceTime, ceiling: u32, policy: &Policy) {
+        let now = observed.mono;
         // A different route may already have refreshed this shared connection.
-        if self.observed.is_some_and(|observed| observed > now) {
+        if self.observed.is_some_and(|observed| observed.mono > now) {
             return;
         }
-        if !self.fresh(now, policy.evidence_ttl_ms) {
+        if !self.fresh(now, observed.utc, policy.evidence_ttl_ms) {
             self.allowance = 0;
             self.successes = 0;
         }
@@ -269,7 +303,7 @@ impl Gate {
         }
         self.state = State::Ready;
         self.reason = Reason::Fresh;
-        self.observed = Some(now);
+        self.observed = Some(observed);
         self.retry_start = now;
         self.retry_ms = 0;
         self.slow = 0;
@@ -288,7 +322,7 @@ struct Route {
     gate: Gate,
     classes: BTreeMap<Class, Baseline>,
     last: Option<Measurement>,
-    native: Option<(Instant, f64, Digest)>,
+    native: Option<(EvidenceTime, f64, Digest)>,
     required_tokenizer: Option<Digest>,
 }
 struct Data {
@@ -503,8 +537,9 @@ fn snapshot(data: &Data, id: &Digest, policy: &Policy, now: Instant) -> Result<S
     let route = data.routes.get(id).ok_or(Error::Invalid)?;
     let group = &data.connection;
     let own = &route.gate;
+    let utc = SystemTime::now();
     let fresh_fault = |gate: &Gate| {
-        gate.fresh(now, policy.evidence_ttl_ms)
+        gate.fresh(now, utc, policy.evidence_ttl_ms)
             && matches!(
                 gate.state,
                 State::Busy | State::Unavailable | State::Degraded
@@ -516,14 +551,14 @@ fn snapshot(data: &Data, id: &Digest, policy: &Policy, now: Instant) -> Result<S
         group
     } else if fresh_fault(own) {
         own
-    } else if group.state != State::Ready || !group.fresh(now, policy.evidence_ttl_ms) {
+    } else if group.state != State::Ready || !group.fresh(now, utc, policy.evidence_ttl_ms) {
         group
     } else {
         own
     };
-    let fresh = gate.fresh(now, policy.evidence_ttl_ms);
-    let all_fresh =
-        group.fresh(now, policy.evidence_ttl_ms) && own.fresh(now, policy.evidence_ttl_ms);
+    let fresh = gate.fresh(now, utc, policy.evidence_ttl_ms);
+    let all_fresh = group.fresh(now, utc, policy.evidence_ttl_ms)
+        && own.fresh(now, utc, policy.evidence_ttl_ms);
     let mut ready = group.state == State::Ready
         && matches!(own.state, State::Ready | State::Degraded)
         && own.allowance > 0
@@ -543,7 +578,7 @@ fn snapshot(data: &Data, id: &Digest, policy: &Policy, now: Instant) -> Result<S
         (gate.state, gate.reason)
     };
     if ready {
-        if let Some(missing) = native_requirement(route, policy, now) {
+        if let Some(missing) = native_requirement(route, policy, now, utc) {
             ready = false;
             state = if missing == Reason::SlowGeneration {
                 State::Degraded
@@ -570,15 +605,13 @@ fn snapshot(data: &Data, id: &Digest, policy: &Policy, now: Instant) -> Result<S
         },
         evidence_age_ms: match (group.observed, own.observed) {
             (Some(a), Some(b)) => {
-                let at = if route.required_tokenizer.is_some() && ready {
-                    route
-                        .native
-                        .as_ref()
-                        .map_or(a.min(b), |(at, _, _)| a.min(b).min(*at))
-                } else {
-                    a.min(b)
-                };
-                Some(millis(now.saturating_duration_since(at)))
+                let mut age = a.age(now, utc).max(b.age(now, utc));
+                if route.required_tokenizer.is_some() && ready {
+                    if let Some((at, _, _)) = &route.native {
+                        age = age.max(at.age(now, utc));
+                    }
+                }
+                Some(millis(age))
             }
             _ => None,
         },
@@ -591,20 +624,23 @@ fn snapshot(data: &Data, id: &Digest, policy: &Policy, now: Instant) -> Result<S
             .map(|(at, rate, tokenizer)| NativeSpeed {
                 tok_s: *rate,
                 tokenizer: tokenizer.clone(),
-                age_ms: millis(now.saturating_duration_since(*at)),
+                age_ms: millis(at.age(now, utc)),
                 valid_for_ms: policy.evidence_ttl_ms,
             }),
     })
 }
 
-fn native_requirement(route: &Route, policy: &Policy, now: Instant) -> Option<Reason> {
+fn native_requirement(
+    route: &Route,
+    policy: &Policy,
+    now: Instant,
+    utc: SystemTime,
+) -> Option<Reason> {
     let required = route.required_tokenizer.as_ref()?;
     match &route.native {
         None => Some(Reason::UnverifiedThroughput),
         Some((_, _, tokenizer)) if tokenizer != required => Some(Reason::UnverifiedThroughput),
-        Some((at, _, _))
-            if millis(now.saturating_duration_since(*at)) >= policy.evidence_ttl_ms =>
-        {
+        Some((at, _, _)) if millis(at.age(now, utc)) >= policy.evidence_ttl_ms => {
             Some(Reason::StaleThroughput)
         }
         Some((_, rate, _)) if *rate < f64::from(policy.min_native_tok_s) => {
@@ -637,7 +673,7 @@ impl Monitor {
                 || route
                     .gate
                     .observed
-                    .is_some_and(|at| at > measurement.observed_at))
+                    .is_some_and(|at| at.mono > measurement.observed_at.mono))
         {
             return;
         }
@@ -659,16 +695,17 @@ impl Monitor {
                     .retry(failures.saturating_add(1))
                     .max(failure.retry_after_ms.unwrap_or(0));
                 if connection {
-                    data.connection.block(reason, now, delay)
+                    data.connection.block(reason, EvidenceTime::now(), delay)
                 } else if let Some(route) = data.routes.get_mut(&sample.route) {
-                    route.gate.block(reason, now, delay)
+                    route.gate.block(reason, EvidenceTime::now(), delay)
                 }
             }
             Outcome::Success => {
                 // Tokenization and durable local writes must not renew network
                 // evidence or replace a newer observation with an older result.
                 let evaluated_at = now;
-                let now = measurement.observed_at;
+                let observed = measurement.observed_at;
+                let now = observed.mono;
                 data.revision = data.revision.saturating_add(1);
                 let mut slow_reason = None;
                 let route = data.routes.get_mut(&sample.route).expect("route checked");
@@ -761,7 +798,7 @@ impl Monitor {
                     // recovery. Only a real recovery observation can reopen it;
                     // good() resets stale allowance to one and native checks
                     // below still require fresh approved-tokenizer evidence.
-                    || (sample.recovery && !route.gate.fresh(evaluated_at, policy.evidence_ttl_ms));
+                    || (sample.recovery && !route.gate.fresh(evaluated_at,SystemTime::now(), policy.evidence_ttl_ms));
                 let speed_recovery = measurement
                     .native_tok_s
                     .is_some_and(|rate| rate >= f64::from(policy.min_native_tok_s));
@@ -770,8 +807,12 @@ impl Monitor {
                     (measurement.native_tok_s, &measurement.tokenizer)
                 {
                     let at = measurement.native_observed_at.unwrap_or(now);
-                    if route.native.as_ref().is_none_or(|(old, _, _)| at >= *old) {
-                        route.native = Some((at, rate, tokenizer.clone()));
+                    if route
+                        .native
+                        .as_ref()
+                        .is_none_or(|(old, _, _)| at >= old.mono)
+                    {
+                        route.native = Some((observed.at_or_before(at), rate, tokenizer.clone()));
                     }
                 }
                 if sample.refresh_lead.is_some()
@@ -794,28 +835,30 @@ impl Monitor {
                 // the required speed. Back off instead of repeatedly charging
                 // operator probes or claiming that a timer proves recovery.
                 if sample.recovery {
-                    if let Some(reason) = native_requirement(route, policy, evaluated_at) {
+                    if let Some(reason) =
+                        native_requirement(route, policy, evaluated_at, SystemTime::now())
+                    {
                         let failures = route.gate.failures.saturating_add(1);
                         let delay = data.schedule.retry(failures);
                         let route = data.routes.get_mut(&sample.route).expect("route checked");
-                        route.gate.block(reason, now, delay);
+                        route.gate.block(reason, observed, delay);
                         route.gate.retry_start = evaluated_at;
                         data.connection
-                            .good(now, self.inner.connection_ceiling, policy);
+                            .good(observed, self.inner.connection_ceiling, policy);
                         return;
                     }
                 }
                 if let Some(reason) = slow_reason {
                     if reason == Reason::SlowResponse {
-                        route.gate.degrade(now, sample.class);
+                        route.gate.degrade(observed, sample.class);
                         data.connection
-                            .good(now, self.inner.connection_ceiling, policy);
+                            .good(observed, self.inner.connection_ceiling, policy);
                         return;
                     }
                     let failures = route.gate.failures;
                     let delay = data.schedule.retry(failures.saturating_add(1));
                     let route = data.routes.get_mut(&sample.route).expect("route checked");
-                    route.gate.block(reason, now, delay);
+                    route.gate.block(reason, observed, delay);
                     route.gate.retry_start = evaluated_at;
                     route.gate.performance_class = Some(sample.class);
                 } else if recovery_class_matches && (!was_slow || speed_recovery) && !latency_bad {
@@ -824,12 +867,12 @@ impl Monitor {
                     // existing allowance while gathering a second observation.
                     let slow = route.gate.slow;
                     if slow == 0 {
-                        route.gate.good(now, route.ceiling, policy)
+                        route.gate.good(observed, route.ceiling, policy)
                     } else {
-                        route.gate.observed = Some(now)
+                        route.gate.observed = Some(observed)
                     }
                     data.connection
-                        .good(now, self.inner.connection_ceiling, policy);
+                        .good(observed, self.inner.connection_ceiling, policy);
                 }
             }
         }

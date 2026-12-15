@@ -50,7 +50,7 @@ impl ProbeScope {
                 && self.constraints.windows(2).all(|v| v[0].id < v[1].id),
         )
     }
-    fn canonicalize(&mut self) -> Result<()> {
+    pub(super) fn canonicalize(&mut self) -> Result<()> {
         self.validate()?;
         let parent = self.capacity_file.parent().ok_or(Error::Protection)?;
         protected_directory(parent)?;
@@ -450,6 +450,7 @@ fn prepare(directory: PathBuf, expected: u64, mut plan: ProbePlan) -> Result<Pre
     if record.input.connection()? != record.connection {
         return Err(Error::ConnectionChanged);
     }
+    allowance::apply(&record, &mut plan)?;
     require(plan.scope.connection_group.as_str() == record.input.membership.capacity_group)?;
     if let Some(scope) = &record.probe_scope {
         require(scope == &plan.scope)?;

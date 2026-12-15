@@ -1043,7 +1043,7 @@ async fn run_cli_real_supervisor_publication_restart() {
         .success());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     // Recovery needs the original retained config, not a new template or plan.
-    std::fs::remove_file(runtime_path).unwrap();
+    std::fs::remove_file(&runtime_path).unwrap();
     let mut process = spawn_daemon(&daemon, &home, address, &token, &client, &assets).await;
     let recovered = action(
         &binary,
@@ -1090,6 +1090,87 @@ async fn run_cli_real_supervisor_publication_restart() {
     if let Some(path) = std::env::var_os("MAYHEM_SETUP_CLI_RUN_EVIDENCE") {
         std::fs::write(path,serde_json::to_vec_pretty(&json!({"schema_version":1,"fixture":"actual_cli_mayhemd_encrypted_synthetic_wallet_canonical_publication_and_worker_with_loopback_bridge_double","reviewed":reviewed["action_result"],"started":started["action_result"],"recovered":recovered["action_result"],"upstream_calls":2,"child_count":1,"budget":budget,"native_children_created":0})).unwrap()).unwrap();
     }
+
+    // A replacement needs the initial template, unlike pure restart recovery.
+    private(&runtime_path, &serde_json::to_vec(&runtime).unwrap());
+    // Real stopped capacity store, then a targeted replacement through the
+    // supervisor. Neither a preview nor accepting it may run a probe.
+    let budget_command = |options: &[&str]| {
+        let kind = options.first().unwrap().to_string();
+        let mut command = Command::new(&binary);
+        cli_assets::configure(&mut command, &assets, &home);
+        command
+            .args(["provider", "proxy", "setup", "probe-budget", "--config"])
+            .arg(&flow_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--keypair")
+            .arg(&keypair)
+            .arg("--wallet-password-file")
+            .arg(home.join("synthetic-password"))
+            .args(options)
+            .env_remove("MAYHEM_WALLET_PASSWORD")
+            .env_remove("MAYHEM_HOME");
+        async move {
+            let out = tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "budget command {:?} failed: {}",
+                kind,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        }
+    };
+    let usage: Value = serde_json::from_slice(&budget_command(&["--usage"]).await).unwrap();
+    assert_eq!(usage["used_attempts"], 2);
+    assert_eq!(usage["remaining_by_budget"], 0);
+    assert_eq!(usage["outstanding_probe"], false);
+    let mut process = spawn_daemon(&daemon, &home, address, &token, &client, &assets).await;
+    let review: Value = serde_json::from_slice(
+        &budget_command(&["--max-attempts", "3", "--max-cost-microusd", "30"]).await,
+    )
+    .unwrap();
+    let approve = review["acceptance_digest"].as_str().unwrap();
+    budget_command(&[
+        "--max-attempts",
+        "3",
+        "--max-cost-microusd",
+        "30",
+        "--accept",
+        approve,
+    ])
+    .await;
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 2);
+    let next = f.store().inspect().unwrap().revision;
+    let reviewed = action(
+        &binary,
+        &home,
+        &keypair,
+        &flow_path,
+        json!({"action":"run_plan","expected_revision":next}),
+        &assets,
+    )
+    .await;
+    let resumed=action(&binary,&home,&keypair,&flow_path,json!({"action":"start_run","expected_revision":next,"plan_digest":reviewed["action_result"]["plan_digest"]}),&assets).await;
+    assert_eq!(resumed["action_result"]["state"], "installed");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while backend.calls.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("fresh monitoring evidence after consent");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop(&mut process).await;
+    let usage: Value = serde_json::from_slice(&budget_command(&["--usage"]).await).unwrap();
+    assert_eq!(usage["used_attempts"], 3);
+    assert_eq!(usage["allocated_cost_microusd"], 30);
+    assert_eq!(usage["remaining_by_budget"], 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
     peer.close().await;
 }
 
@@ -1342,6 +1423,156 @@ async fn settlement_repair_preserves_published_identity_budget_and_restarts_exac
         .used_attempts,
         1
     );
+    assert_eq!(peer.call("status", json!({})).await, counts);
+    peer.close().await;
+}
+
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "requires isolated native Windows private NTFS fixture parent"
+)]
+async fn renewal_is_bound_to_the_run_and_carries_usage_into_the_new_controller() {
+    let mut f = publication::owned(ProxyEndpoint::Decisions, 143);
+    let peer = publication::Peer::start(&mut f).await;
+    let _backend = probes::backend(
+        &mut f,
+        200,
+        serde_json::to_vec(&json!({"id":"u","answers":{"q":{"type":"noul","noul":0.7}}})).unwrap(),
+        false,
+        Duration::ZERO,
+    );
+    let probe = || {
+        probes::plan(
+            &f,
+            json!({"model":"public-model","state":"synthetic","questions":{"q":{"type":"noul","instructions":"hello?"}}}),
+        )
+    };
+    let host = Host::new();
+    let store = f.store();
+    store.create(f.input.clone()).unwrap();
+    let checked = store.check(1).unwrap();
+    let probed = store.probe(checked.revision, probe()).await.unwrap();
+    let publication = store.publication_plan(probed.revision, false).unwrap();
+    let permit = peer.permit(&publication, "fiat").await;
+    let published = store
+        .publish(
+            probed.revision,
+            &peer.rpc(),
+            10000,
+            publication
+                .authorize(&publication::signer(143), Some(permit))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let original = store
+        .run_plan(
+            published.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &host,
+        )
+        .unwrap();
+    let installed = store
+        .start_run(
+            published.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &original.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(installed.state, "installed");
+    let draft = || std::fs::read(f.store.join("draft.json")).unwrap();
+    let before = draft();
+
+    let counts = peer.call("status", json!({})).await;
+    let review = store.probe_budget_review(None, None).unwrap();
+    assert!(review.acceptance_digest.is_none());
+    assert_eq!(review.current.max_attempts, 2);
+    for args in [(1, 50), (5, 20), (5, 19), (u64::MAX, 50)] {
+        assert!(store
+            .probe_budget_review(Some(args.0), Some(args.1))
+            .is_err());
+    }
+    let digest = store
+        .probe_budget_review(Some(5), Some(50))
+        .unwrap()
+        .acceptance_digest
+        .unwrap();
+    let rpc = peer.rpc();
+    let accept = |attempts, plan| {
+        store.accept_probe_budget(
+            &digest,
+            Some(attempts),
+            Some(50),
+            template(&f),
+            plan,
+            &rpc,
+            &host,
+        )
+    };
+    assert!(matches!(accept(4, probe()).await, Err(Error::Conflict)));
+    let mut changed = probe();
+    changed.timeout_ms += 1;
+    assert!(accept(5, changed).await.is_err());
+    *host.mode.lock().unwrap() = "mismatch";
+    assert!(matches!(accept(5, probe()).await, Err(Error::RunConflict)));
+    assert_eq!(draft(), before);
+    assert!(host.retained.lock().unwrap().is_some());
+    *host.mode.lock().unwrap() = "normal";
+    accept(5, probe()).await.unwrap();
+    assert!(accept(5, probe()).await.is_err());
+    let store = f.store();
+    let after = store.inspect().unwrap();
+    assert_eq!(after.offers, published.offers);
+    assert_eq!(after.membership, published.membership);
+    assert!(after.publication.unwrap().for_current_configuration);
+    let replacement = store
+        .run_plan(after.revision, template(&f), probe(), &rpc, &host)
+        .unwrap();
+    assert_ne!(replacement.config_digest, original.config_digest);
+    assert_eq!(replacement.probe_budget.max_attempts, 5);
+    assert_eq!(replacement.probe_budget.max_cost_microusd, 50);
+    let report = store
+        .start_run(
+            after.revision,
+            template(&f),
+            probe(),
+            &rpc,
+            &replacement.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.state, "installed");
+    let file = f.store.join(format!(
+        "wizard-managed-{}.json",
+        replacement.config_digest.as_str()
+    ));
+    let prepared =
+        managed::Prepared::load_supervised_pinned(&file, &replacement.config_digest).unwrap();
+    let signer =
+        Arc::new(Authority::from_unlocked_wallet(publication::signer(143), identity(&f)).unwrap());
+    drop(prepared.open(signer).unwrap());
+    let retained = capacity::Authority::open_existing(
+        f.dir.path().join("capacity.redb"),
+        identity(&f),
+        limits(),
+    )
+    .unwrap()
+    .probe_budget(&d(2))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (retained.used_attempts, retained.allocated_cost_microusd),
+        (1, 10)
+    );
+    assert_eq!(retained.policy, replacement.probe_budget);
     assert_eq!(peer.call("status", json!({})).await, counts);
     peer.close().await;
 }

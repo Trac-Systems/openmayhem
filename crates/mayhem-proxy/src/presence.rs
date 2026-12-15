@@ -204,8 +204,6 @@ impl Signed {
 pub(crate) struct Publisher {
     signer: Arc<signing::Authority>,
     capacity: Arc<capacity::Authority>,
-    started: Instant,
-    wall_ms: u64,
     sequence: u64,
 }
 impl Publisher {
@@ -220,8 +218,6 @@ impl Publisher {
         Ok(Self {
             signer,
             capacity,
-            started: Instant::now(),
-            wall_ms: unix_ms()?,
             sequence: 0,
         })
     }
@@ -234,11 +230,16 @@ impl Publisher {
         previous: Option<&Signed>,
         refresh_due: bool,
     ) -> Result<Option<Signed>> {
-        let (network, offer, member, canonical_remaining) = observation.presence_binding()?;
-        let issued_ms = self
-            .wall_ms
-            .checked_add(self.started.elapsed().as_millis() as u64)
-            .ok_or_else(|| invalid("presence clock overflow"))?;
+        let slots = self
+            .capacity
+            .status(route)
+            .map_err(|_| invalid("presence capacity unavailable"))?;
+        let (fence, boot) = self.capacity.presence_fence();
+        // Issue on the current UTC timeline, even if a VM corrected wall time
+        // since startup. Only durations and scheduling use monotonic elapsed time.
+        let utc = SystemTime::now();
+        let issued_ms = timestamp_ms(utc)?;
+        let (network, offer, member, canonical_remaining) = observation.presence_binding(utc)?;
         require(
             canonical_remaining > 0 && health_ttl_ms > 0 && health_ttl_ms <= 3_600_000,
             "presence evidence expired",
@@ -246,11 +247,6 @@ impl Publisher {
         let view = monitor
             .snapshot(route)
             .map_err(|_| invalid("presence health unavailable"))?;
-        let slots = self
-            .capacity
-            .status(route)
-            .map_err(|_| invalid("presence capacity unavailable"))?;
-        let (fence, boot) = self.capacity.presence_fence();
         let evidence_expires_ms = view
             .evidence_age_ms
             .and_then(|age| health_ttl_ms.checked_sub(age))
@@ -340,9 +336,9 @@ impl Publisher {
             .checked_add(1)
             .ok_or_else(|| invalid("presence sequence exhausted"))?;
         body.sequence = self.sequence;
-        body.issued_ms = self
-            .wall_ms
-            .saturating_add(self.started.elapsed().as_millis() as u64);
+        body.issued_ms = unix_ms()?;
+        body.speed = None;
+        body.evidence_expires_ms = body.issued_ms;
         body.expires_ms = body.issued_ms.saturating_add(TTL_MS);
         body.state = if draining {
             State::Draining
@@ -440,8 +436,10 @@ pub fn channel(network: &discovery::Identity, market: &Digest) -> Result<String>
     Ok(format!("proxy-presence-{}", digest.as_str()))
 }
 fn unix_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    timestamp_ms(SystemTime::now())
+}
+fn timestamp_ms(utc: SystemTime) -> Result<u64> {
+    utc.duration_since(UNIX_EPOCH)
         .map(|n| n.as_millis() as u64)
         .map_err(|_| invalid("presence clock unavailable"))
 }

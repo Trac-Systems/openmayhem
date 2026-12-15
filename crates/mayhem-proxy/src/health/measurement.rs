@@ -4,7 +4,7 @@ use serde_json::Value;
 #[derive(Clone, Debug, Serialize)]
 pub struct Measurement {
     #[serde(skip)]
-    pub(super) observed_at: Instant,
+    pub(super) observed_at: EvidenceTime,
     #[serde(skip)]
     pub(super) native_observed_at: Option<Instant>,
     pub headers_ms: Option<u64>,
@@ -36,7 +36,7 @@ pub struct Sample {
     native_first: Option<(Instant, u64)>,
     native_last: Option<(Instant, u64)>,
     native: Option<native::Capture>,
-    completed: Option<Instant>,
+    completed: Option<EvidenceTime>,
     finished: bool,
 }
 /// Captured network timing, published after any required durable local transition.
@@ -144,7 +144,7 @@ impl Sample {
         self.native.as_ref().map(native::Capture::backpressure)
     }
     pub(crate) async fn finish_native(&mut self) {
-        self.completed.get_or_insert_with(Instant::now);
+        self.completed.get_or_insert_with(EvidenceTime::now);
         if let Some(capture) = self.native.take() {
             if let Some(evidence) = capture.finish().await {
                 self.tokenizer = Some(evidence.digest);
@@ -154,10 +154,11 @@ impl Sample {
         }
     }
     pub(crate) fn network_complete(&mut self, at: Instant) {
-        self.completed = Some(at);
+        self.completed
+            .get_or_insert_with(|| EvidenceTime::now().at_or_before(at));
     }
     fn measurement(&self, reported_output_tokens: Option<u64>) -> Measurement {
-        let now = self.completed.unwrap_or_else(Instant::now);
+        let observed_at = self.completed.unwrap_or_else(EvidenceTime::now);
         let rate = match (self.native_first, self.native_last) {
             (Some((a, first)), Some((b, last))) if b > a && last > first => {
                 Some((last - first) as f64 / b.duration_since(a).as_secs_f64())
@@ -165,11 +166,11 @@ impl Sample {
             _ => None,
         };
         Measurement {
-            observed_at: now,
+            observed_at,
             native_observed_at: self.native_last.map(|(at, _)| at),
             headers_ms: self.headers.map(|t| millis(t.duration_since(self.start))),
             first_output_ms: self.first.map(|t| millis(t.duration_since(self.start))),
-            total_ms: millis(now.duration_since(self.start)),
+            total_ms: millis(observed_at.mono.duration_since(self.start)),
             native_tok_s: rate.filter(|v| v.is_finite()),
             native_interval_tokens: rate.and_then(|_| {
                 self.native_last
@@ -196,7 +197,7 @@ impl Sample {
     /// counting; it keeps the original network times and bounded capture permit.
     /// Probes continue to await their required evidence via finish_native.
     pub(crate) fn success_background(mut self, reported_output_tokens: Option<u64>) {
-        self.completed.get_or_insert_with(Instant::now);
+        self.completed.get_or_insert_with(EvidenceTime::now);
         if let Some(capture) = self.native.take() {
             capture.finish_background(move |evidence| {
                 if let Some(evidence) = evidence {

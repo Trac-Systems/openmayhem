@@ -47,6 +47,7 @@ impl Store {
             admission: None,
             publication: None,
             retired_run: None,
+            probe_allowance: None,
         };
         guard.write(&record)?;
         record.review()
@@ -73,6 +74,17 @@ impl Store {
         )?;
         record.next(expected_revision)?;
         record.retain_probe_configuration()?;
+        // An authorization for monitoring one backend cannot follow a
+        // change to its connection or model adapter.
+        if record.probe_allowance.is_some()
+            && (connection != record.connection
+                || input.membership.connection_revision
+                    != record.input.membership.connection_revision
+                || serde_json::to_value(&input.adapter).map_err(|_| Error::Invalid)?
+                    != serde_json::to_value(&record.input.adapter).map_err(|_| Error::Invalid)?)
+        {
+            record.probe_allowance = None;
+        }
         record.input = input;
         record.connection = connection;
         record.checked = None;

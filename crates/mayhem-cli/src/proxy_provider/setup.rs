@@ -9,6 +9,7 @@ use mayhem_proxy::setup::{
     Store,
 };
 use std::path::PathBuf;
+mod allowance;
 mod bootstrap;
 mod payments;
 mod settlement;
@@ -97,6 +98,8 @@ pub enum Command {
     List(ListArgs),
     /// Review mainnet terms. Only --accept retires a matching Run and updates the local draft.
     SettlementPolicy(settlement::Args),
+    /// Inspect or explicitly increase the cumulative monitoring allowance for one published Run.
+    ProbeBudget(allowance::Args),
     /// Prepare shared payment registration after paid proxy admission. Does not select payout targets.
     PaymentRegistration(payments::Args),
     /// Create protected standard-profile setup through explicit prompts; no hand-authored JSON.
@@ -309,6 +312,7 @@ pub async fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&view)?);
             return Ok(());
         }
+        Command::ProbeBudget(args) => return allowance::run(args).await,
         Command::SettlementPolicy(args) => return settlement::run(args).await,
         Command::List(args) => {
             let page = named::list(
@@ -555,6 +559,7 @@ pub async fn run(command: Command) -> Result<()> {
             | Command::Probe { args, .. }
             | Command::Inspect(args) => args,
             Command::List(_)
+            | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)
             | Command::Init(_)
             | Command::Wizard(_)
@@ -593,6 +598,7 @@ pub async fn run(command: Command) -> Result<()> {
             Command::Probe { .. } => unreachable!("handled before the blocking operation"),
             Command::Inspect(_) => store.inspect(),
             Command::List(_)
+            | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)
             | Command::Init(_)
             | Command::Wizard(_)

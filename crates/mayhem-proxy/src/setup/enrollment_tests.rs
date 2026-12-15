@@ -279,6 +279,7 @@ impl Server {
         let provider = Digest::new(hex(&key.verifying_key().to_bytes())).unwrap();
         let operation = Digest::new("33".repeat(32)).unwrap();
         let client = EnrollmentClient {
+            settlement_compatible: true,
             client: http,
             base,
             network: network.clone(),

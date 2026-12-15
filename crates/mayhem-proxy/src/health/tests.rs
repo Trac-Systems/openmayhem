@@ -1084,3 +1084,38 @@ async fn route_and_class_memory_is_bounded_and_rates_do_not_apply_to_decisions()
     }
     assert!(m.snapshot(&d(2)).unwrap().allowance > 0);
 }
+
+#[test]
+fn evidence_uses_the_older_age_across_wall_steps_and_monotonic_delays() {
+    let mono = Instant::now();
+    let utc = SystemTime::now();
+    let t = EvidenceTime { mono, utc };
+    let elapsed = Duration::from_secs(2);
+    let forward = Duration::from_secs(13);
+    assert_eq!(t.age(mono + elapsed, utc + forward), forward);
+    assert_eq!(t.age(mono + elapsed, utc - forward), elapsed);
+    assert_eq!(t.age(mono + forward, utc + elapsed), forward);
+}
+
+#[tokio::test(start_paused = true)]
+async fn forward_utc_step_expires_both_the_slot_and_native_speed_without_a_mono_tick() {
+    let m = measured_monitor();
+    rate(m.observe_recovery(&d(1), class()).unwrap(), 0, 10, 100).await;
+    assert!(m.snapshot(&d(1)).unwrap().meets_native_floor(5));
+    // Move the stored UTC origins only, as if the guest caught up after sleep.
+    {
+        let mut data = m.inner.data.lock().unwrap();
+        let delta = Duration::from_secs(61);
+        data.connection.observed.as_mut().unwrap().utc -= delta;
+        let route = data.routes.get_mut(&d(1)).unwrap();
+        route.gate.observed.as_mut().unwrap().utc -= delta;
+        route.native.as_mut().unwrap().0.utc -= delta;
+    }
+    let view = m.snapshot(&d(1)).unwrap();
+    assert_eq!(view.reason, Reason::Stale);
+    assert_eq!(view.allowance, 0);
+    assert!(!view.meets_native_floor(5));
+    assert!(view.native_speed.unwrap().age_ms >= 61_000);
+    m.observe_recovery(&d(1), class()).unwrap().success(None);
+    assert!(!m.snapshot(&d(1)).unwrap().meets_native_floor(5));
+}

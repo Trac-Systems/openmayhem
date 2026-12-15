@@ -16,17 +16,23 @@ pub struct StatusArgs {
 }
 
 pub async fn status(args: StatusArgs) -> Result<()> {
-    let prepared = Prepared::load_supervised(&args.config)?;
-    let keypair = resolve_wallet_keypair_path(&args.wallet)?;
+    let result = read_status(Prepared::load_supervised(&args.config)?, &args.wallet).await?;
+    println!("{}", serde_json::to_string(&result)?);
+    Ok(())
+}
+
+pub(super) async fn read_status(
+    prepared: Prepared,
+    wallet: &WalletLocatorArgs,
+) -> Result<Vec<mayhem_proxy::managed::RecoveryStatus>> {
+    let keypair = resolve_wallet_keypair_path(wallet)?;
     let key = cached_wallet_signing_key(
         &keypair,
-        args.wallet.wallet_password.as_deref().unwrap_or_default(),
+        wallet.wallet_password.as_deref().unwrap_or_default(),
     )
     .await?;
     let signer = Authority::from_unlocked_wallet(key, prepared.identity().clone())?;
-    let result = tokio::task::spawn_blocking(move || prepared.recovery_status(&signer)).await??;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+    Ok(tokio::task::spawn_blocking(move || prepared.recovery_status(&signer)).await??)
 }
 
 #[derive(Debug, ClapArgs)]

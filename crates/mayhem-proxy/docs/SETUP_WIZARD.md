@@ -538,6 +538,69 @@ For a historical contract-version error during first sync, see
 
 ## Monitoring recovery
 
+A healthy upstream can still have **zero** advertised slots. Check whether
+the latest signed heartbeat is fresh, then look for current health and, for
+chat, measured streaming speed. A fresh heartbeat alone cannot grant capacity.
+Core 0.2.322 samples the guest's current UTC when signing each heartbeat.
+See [signed availability](../PRESENCE.md#evidence-and-timing) for clock checks.
+
+Recovery probes share the initial check's **cumulative** attempt and cost
+limits. Enabling recovery allows it to use the remaining budget. Five attempts
+can run out quickly on an idle provider. A restart, config reload or payment
+does not replenish these limits. For a named setup with a retained Run, use
+the same Mayhem home and wallet as the wizard. For an explicit setup file,
+replace `--name NAME` with `--config PATH`.
+
+1. Inspect the configured limits with the controller running or stopped.
+
+   ```sh
+   mayhem provider proxy setup probe-budget --name NAME
+   ```
+
+2. To check consumption, use an idle handoff when the original controller
+   is stopped and the capacity store is free. Keep the model and peer intact.
+   Supply the original wallet options if needed, including
+   `--wallet-password-file PATH` for an encrypted wallet.
+
+   ```sh
+   mayhem provider proxy setup probe-budget --name NAME --usage
+   ```
+
+   This opens the existing store exclusively using its normal restart fence.
+   It shows used attempts, allocated cost and remaining attempts under both
+   limits. An outstanding probe requires separate investigation. A higher
+   ceiling will never clear it. If budget remains, check for failed probes,
+   stale health, missing streaming speed or a busy provider before raising it.
+
+3. When more probes are needed, review an **absolute** total. This example
+   sets a total of 100 attempts for a no-charge backend. If five have already
+   been spent, at most 95 remain. Choose totals for your own workload.
+
+   ```sh
+   mayhem provider proxy setup probe-budget --name NAME --max-attempts 100
+   ```
+
+   On a metered upstream, include `--max-cost-microusd TOTAL` if the cost
+   ceiling also needs to rise. One million units means USD 1. The original
+   per-attempt estimate stays fixed. Review the current and proposed totals.
+   The preview sends no probe and stops no process.
+
+4. Only if the proposed totals are acceptable and the controller is idle,
+   repeat the exact preview command with `--accept DIGEST`, using its
+   `acceptance_digest`. Keep the original probe plan and Run template intact.
+   The command checks the retained configuration, retires only its matching
+   controller through the running supervisor and saves the approved ceilings.
+   Stale approval or changed configuration requires a fresh review.
+
+5. Open `mayhem provider proxy setup wizard --name NAME`, review the
+   replacement Run with **g**, then choose **b** and confirm with **run**.
+   This keeps the original admission, published offer, payout terms, usage
+   and pending work. Wait for fresh evidence before checking buyer routing.
+
+For a manually managed controller, update the cumulative limits in its
+existing connection configuration under `probe_budget` and restart just that
+controller. Preserve the same group, state directory and per-attempt bound.
+
 A completed synchronous health-check response can fail validation without keeping
 its execution slot occupied. Core 0.2.307 retains transport completion separately
 from output validity. Invalid output still fails the health check; it does not

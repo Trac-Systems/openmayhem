@@ -156,7 +156,7 @@ struct Retained {
     state: String,
     observation: Option<LifecycleObservation>,
 }
-fn digest(domain: &'static str, value: &impl Serialize) -> Result<Digest> {
+pub(super) fn digest(domain: &'static str, value: &impl Serialize) -> Result<Digest> {
     let bytes =
         mayhem_proto::stable_json_bytes(&serde_json::to_value(value).map_err(|_| Error::Invalid)?)
             .map_err(|_| Error::Invalid)?;
@@ -249,7 +249,7 @@ impl Retained {
         })
     }
 }
-fn build(
+pub(super) fn build(
     record: &Record,
     data_handling: Vec<crate::declaration::Signed>,
     template: RunTemplate,
@@ -268,7 +268,7 @@ fn build(
         return Err(Error::RunPrerequisite);
     }
     let scope = record.probe_scope.as_ref().ok_or(Error::RunPrerequisite)?;
-    let budget = probe.budget.clone();
+
     let file = probe
         .scope
         .capacity_file
@@ -284,7 +284,10 @@ fn build(
     )
     .map_err(|_| Error::Protection)?;
     probe.scope.capacity_file = parent.join(file);
-    // No new capacity database, group alias, route or refreshed cumulative budget.
+    // A grant can change only the two explicitly reviewed ceilings, never
+    // the capacity database, group, route, per-attempt bound or usage history.
+    allowance::apply(record, &mut probe)?;
+    let budget = probe.budget.clone();
     require(
         probe.scope == *scope
             && scope
@@ -376,19 +379,37 @@ fn build(
 fn retained_plan(
     guard: &store::Guard,
     record: &Record,
-    mut candidate: managed::Config,
+    candidate: managed::Config,
     saved: &Retained,
     host: &dyn RunLifecycle,
     directory: &Path,
 ) -> Result<RunPlan> {
     saved.validate()?;
-    if !current(record, &saved.plan)? {
+    check_candidate(guard, record, candidate, &saved.plan)?;
+    if host.binding(
+        &identity(record)?,
+        &directory.join(filename(&saved.plan.config_digest)),
+        &saved.plan.config_digest,
+    )? != saved.plan.launch
+    {
+        return Err(Error::RunConflict);
+    }
+    Ok(saved.plan.clone())
+}
+
+pub(super) fn check_candidate(
+    guard: &store::Guard,
+    record: &Record,
+    mut candidate: managed::Config,
+    plan: &RunPlan,
+) -> Result<()> {
+    if !current(record, plan)? {
         return Err(Error::RunConflict);
     }
     let original: managed::Config = guard
-        .read_json(&filename(&saved.plan.config_digest))?
+        .read_json(&filename(&plan.config_digest))?
         .ok_or(Error::RunConflict)?;
-    if digest("mayhem/proxy/setup-managed-config/v1", &original)? != saved.plan.config_digest
+    if digest("mayhem/proxy/setup-managed-config/v1", &original)? != plan.config_digest
         || candidate.routes.len() != original.routes.len()
     {
         return Err(Error::RunConflict);
@@ -405,16 +426,10 @@ fn retained_plan(
         }
         next.offers = old.offers.clone();
     }
-    if digest("mayhem/proxy/setup-managed-config/v1", &candidate)? != saved.plan.config_digest
-        || host.binding(
-            &identity(record)?,
-            &directory.join(filename(&saved.plan.config_digest)),
-            &saved.plan.config_digest,
-        )? != saved.plan.launch
-    {
+    if digest("mayhem/proxy/setup-managed-config/v1", &candidate)? != plan.config_digest {
         return Err(Error::RunConflict);
     }
-    Ok(saved.plan.clone())
+    Ok(())
 }
 // A renewed declaration must not replace the original installed Run identity.
 // Its configured source supplies fresh metadata independently of the retained

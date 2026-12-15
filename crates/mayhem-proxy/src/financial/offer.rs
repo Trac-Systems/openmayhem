@@ -66,6 +66,7 @@ struct Wire {
 pub struct Observation {
     wire: Wire,
     started: Instant,
+    started_utc: std::time::SystemTime,
 }
 impl Observation {
     /// Canonically observed effective offer, never a local rate suggestion.
@@ -112,9 +113,17 @@ impl Observation {
     }
     pub(crate) fn presence_binding(
         &self,
+        utc: std::time::SystemTime,
     ) -> Result<(Identity, &ProxyOffer, &ProxyMembership, u64)> {
         self.fresh()?;
-        let remaining = FRESHNESS.saturating_sub(self.started.elapsed()).as_millis() as u64;
+        // Do not re-date a canonical observation when the guest clock steps.
+        // Clock rollback also requires a fresh observation before advertising.
+        let elapsed = utc
+            .duration_since(self.started_utc)
+            .map_err(|_| invalid("presence clock moved backwards"))?;
+        let remaining = FRESHNESS
+            .saturating_sub(self.started.elapsed().max(elapsed))
+            .as_millis() as u64;
         Ok((
             self.wire.context.identity(),
             &self.wire.offer,
@@ -190,6 +199,7 @@ impl Client {
             .slots
             .try_acquire()
             .map_err(|_| invalid("offer observation capacity unavailable"))?;
+        let started_utc = std::time::SystemTime::now();
         let started = Instant::now();
         let deadline = tokio::time::Instant::from_std(started + FRESHNESS);
         for attempt in 0..OFFER_ATTEMPTS {
@@ -201,7 +211,7 @@ impl Client {
             // and transport failures never become HTTP backpressure.
             let result = tokio::time::timeout_at(
                 deadline,
-                self.observe_offer_once(query, follow_rates, started),
+                self.observe_offer_once(query, follow_rates, started, started_utc),
             )
             .await
             .map_err(|_| observation_timeout())?;
@@ -228,6 +238,7 @@ impl Client {
         query: &Query,
         follow_rates: bool,
         started: Instant,
+        started_utc: std::time::SystemTime,
     ) -> Result<Observation> {
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| invalid("offer challenge unavailable"))?;
@@ -311,7 +322,11 @@ impl Client {
                 && w.rules_ver > 0,
             "provider payment state differs",
         )?;
-        Ok(Observation { wire: w, started })
+        Ok(Observation {
+            wire: w,
+            started,
+            started_utc,
+        })
     }
 }
 

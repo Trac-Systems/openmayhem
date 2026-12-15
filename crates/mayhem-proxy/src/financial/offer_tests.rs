@@ -341,3 +341,19 @@ async fn retries_and_response_body_share_the_original_fifteen_second_deadline() 
     assert_eq!(f.requests.lock().await.len(), 2);
     assert_eq!(f.client.slots.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn utc_steps_cannot_extend_the_canonical_offer_observation() {
+    let f = Fixture::new(vec![Reply::Valid], 1).await;
+    let view = f.client.offer_state(&f.query).await.unwrap();
+    let start = view.started_utc;
+    assert!(view
+        .presence_binding(start - Duration::from_secs(1))
+        .is_err());
+    let remaining = view
+        .presence_binding(start + Duration::from_millis(10_900))
+        .unwrap()
+        .3;
+    assert!(remaining <= 4_100);
+    assert_eq!(view.presence_binding(start + FRESHNESS).unwrap().3, 0);
+}

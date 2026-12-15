@@ -2,6 +2,7 @@
 //! admission, publication, or serving authority. Only an explicit probe invokes
 //! the existing bounded upstream controller; setup never opens a wallet.
 mod admission;
+mod allowance;
 pub mod bootstrap;
 mod connection;
 mod declarations;
@@ -13,6 +14,7 @@ mod probe;
 mod profile;
 mod publication;
 mod settlement;
+pub use allowance::ProbeBudgetReview;
 pub use settlement::{platform_policy, SettlementReview};
 mod rates;
 mod review;
@@ -69,6 +71,8 @@ const MAX_DRAFT_BYTES: usize = MAX_BYTES + 17 * 65536 + 32768;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Increase the cumulative attempt limit or cost ceiling enough for another probe. Neither limit can decrease and the approved cost per attempt is fixed.")]
+    ProbeLimit,
     #[error("Setup names must contain 1 to 32 lowercase letters, digits or hyphens.")]
     Name,
     #[error("OpenMayhem mainnet requires verified complete, partial, refused and cancelled usage, no running checkpoints and release_unfinalized_and_block_retry. Review the terms with mayhem provider proxy setup settlement-policy before serving.")]
@@ -270,6 +274,8 @@ struct Record {
     // retained Run plans remain pinned and must still pass their normal checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retired_run: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    probe_allowance: Option<allowance::Grant>,
 }
 impl Record {
     fn binding(&self) -> Result<Digest> {

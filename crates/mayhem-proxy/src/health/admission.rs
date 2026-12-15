@@ -57,7 +57,7 @@ impl ReadinessSource for Source {
                 gate.state,
                 gate.allowance,
                 gate.observed
-                    .map(|at| millis(now.saturating_duration_since(at))),
+                    .map(|at| millis(at.age(now, SystemTime::now()))),
             )
         };
         let Some(age) = age else {

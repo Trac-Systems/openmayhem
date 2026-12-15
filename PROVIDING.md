@@ -117,6 +117,11 @@ mayhem provider proxy setup list --home "$MAYHEM_HOME"
 mayhem provider proxy setup wizard --name my-model --home "$MAYHEM_HOME"
 ```
 
+If buyers see a proxy as **checking** with no free slots, check the
+[monitoring allowance](crates/mayhem-proxy/docs/SETUP_WIZARD.md#monitoring-recovery).
+A restart preserves the cumulative usage. For a virtual machine, also check
+that its current UTC clock is correct.
+
 If a published offer has no heartbeat and reports **settlement policy is not
 enabled**, review the [settlement terms and provider recovery steps](crates/mayhem-proxy/docs/SETUP_WIZARD.md#settlement-policy-recovery).
 Keep the existing listing and paid admission. The controller must agree with

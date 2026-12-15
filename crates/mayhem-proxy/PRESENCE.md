@@ -15,6 +15,18 @@ policy; other channels' invitation requirements are not disabled.
 
 ## Evidence and timing
 
+Core 0.2.322 samples UTC for each signed heartbeat and withdrawal. A guest
+can accumulate large timestamp errors if UTC is reconstructed from process
+uptime after sleep or clock corrections. Monotonic time still schedules
+refreshes, measures throughput and bounds retries. Keep both host and guest
+clocks synchronized. An inaccurate current UTC clock can still cause rejection.
+
+Health, speed and canonical offer observations age by the greater of elapsed
+UTC and monotonic time. The controller retains the original network completion
+time through delayed token counting and local persistence. A UTC rollback
+past the start of an offer read requires a fresh observation. Buyer expiry,
+signature validation, throughput requirements and slot checks are unchanged.
+
 Only configured offers are read through the canonical provider-offer RPC. A
 configuration file plus healthy upstream cannot publish availability: fee
 admission, membership, exact offer, network and payout linkage must first pass
