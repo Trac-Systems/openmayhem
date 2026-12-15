@@ -1787,7 +1787,7 @@ test('read-only provider relays a signed rails preference through the existing l
   assert.deepEqual(writer.appended[0].value.dispatch.value, value);
 });
 
-test('read-only provider relays a verified payout binding only to the sole admin writer', async () => {
+const payoutRelay = async (rail, currency = null) => {
   const participant = peerFor(providerKey);
   const writer = peerFor(adminKey, { writable: true });
   const participantFeature = new MayhemFeature(participant.peer, { timeoutMs: 1_000, retryMs: 100 });
@@ -1799,7 +1799,8 @@ test('read-only provider relays a verified payout binding only to the sole admin
   connect(participant.peer, participantFeature, writer.peer, writerFeature);
   connect(writer.peer, writerFeature, participant.peer, participantFeature);
 
-  const target = PeerWallet.encodeBech32mSafe('trac', b4a.from(providerKey, 'hex'));
+  const fiat = rail === 'fiat';
+  const target = fiat ? 'acct_verified' : PeerWallet.encodeBech32mSafe('trac', b4a.from(providerKey, 'hex'));
   const intent = {
     op: 'bind_provider_payout',
     network: 'mainnet',
@@ -1807,21 +1808,23 @@ test('read-only provider relays a verified payout binding only to the sole admin
     bootstrap: '11'.repeat(32),
     context_revision: '22'.repeat(32),
     provider: providerKey,
-    rail: 'tnk',
-    currency: null,
+    rail,
+    currency,
     chain_id: null,
     target,
-    target_wallet: providerKey,
+    target_wallet: fiat ? null : providerKey,
     target_signature: null,
     previous_revision: null,
     payment_config_version: 7,
     nonce: '55'.repeat(32),
     expires_after_epoch: 10,
   };
-  intent.target_signature = fakeSignature(
-    providerKey,
-    b4a.from(providerPayoutTargetBindingMessage(intent))
-  );
+  if (!fiat) {
+    intent.target_signature = fakeSignature(
+      providerKey,
+      b4a.from(providerPayoutTargetBindingMessage(intent))
+    );
+  }
   const value = {
     op: 'bind_provider_payout',
     intent,
@@ -1834,9 +1837,10 @@ test('read-only provider relays a verified payout binding only to the sole admin
     await blake3(b4a.from(providerPayoutBindingMessage(intent))),
     'hex'
   );
-  const key = `payout/binding/tnk/${providerKey}/${revision}`;
+  const key = `payout/binding/${rail}/${providerKey}/${revision}`;
   writer.state.set('payments/current', {
     rails: ['fiat', 'tap', 'tnk'],
+    fiat: { payout_currencies: ['eur', 'gbp', 'usd'] },
     tap: { chain_id: 1 },
     tnk: { network: 'mainnet' },
     ver: 7,
@@ -1859,8 +1863,63 @@ test('read-only provider relays a verified payout binding only to the sole admin
   writer.state.set(`prov/${providerKey}`, {
     provider: providerKey,
     status: 'active',
-    accepted_rails: ['tnk'],
+    accepted_rails: [rail],
   });
+  return { participant, writer, participantFeature, key, value, revision, intent };
+};
+
+test('fiat relay checks signed payout currency against current policy and Stripe verification', async () => {
+  for (const [currency, changes = {}, expected = false] of [
+    ['gbp', {}, true],
+    ['usd', {}, true],
+    ['eur', {}, true],
+    ['cad', { currencies: ['cad', 'eur', 'gbp', 'usd'] }, true],
+    ['cad'],
+    ['gbp', { currencies: 'gbp' }],
+    ['gbp', { currencies: null }],
+    ['GBP', { currencies: ['GBP'] }],
+    ['gbp', { verification: { currency: 'eur' } }],
+    ['gbp', { verification: { transfers_enabled: false } }],
+    ['gbp', { verification: { payment_config_version: 6 } }],
+    ['gbp', { verification: { provider: outsiderKey } }],
+    ['gbp', { rails: ['tnk'] }],
+  ]) {
+    const { writer, participantFeature, key, value, intent } = await payoutRelay('fiat', currency);
+    const payments = writer.state.get('payments/current');
+    if ('currencies' in changes) payments.fiat.payout_currencies = changes.currencies;
+    if (changes.rails) payments.rails = changes.rails;
+    const pointer = {
+      provider: providerKey,
+      target: intent.target,
+      revision: '33'.repeat(32),
+      processor_revision: '44'.repeat(32),
+    };
+    const recordKey = `payout/stripe-verified/${providerKey}/${pointer.revision}`;
+    writer.state.set(`payout/stripe-verified/target/${providerKey}/${intent.target}`, {
+      ...pointer, record_key: recordKey,
+    });
+    writer.state.set(recordKey, {
+      ...pointer,
+      type: 'stripe_payout_verification',
+      currency,
+      context_revision: intent.context_revision,
+      payment_config_version: intent.payment_config_version,
+      details_submitted: true,
+      transfers_enabled: true,
+      payouts_enabled: true,
+      verified_by: adminKey,
+      verified_by_role: 'admin',
+      ...changes.verification,
+    });
+    const result = await participantFeature.relay(key, value);
+    assert.equal(result.ok, expected, JSON.stringify({ currency, changes }));
+    assert.equal(writer.appended.length, expected ? 1 : 0);
+    if (!expected) assert.match(result.message, /failed relay verification/);
+  }
+});
+
+test('read-only provider relays a verified payout binding only to the sole admin writer', async () => {
+  const { participant, writer, key, value, revision, intent } = await payoutRelay('tnk');
   const result = await submitMayhemFeature(participant.peer, { feature: 'mayhem', key, value });
 
   assert.equal(result.ok, true);

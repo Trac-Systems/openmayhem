@@ -1590,7 +1590,8 @@ class MayhemFeature extends Feature {
     }
     if (intent.rail === 'fiat') {
       if (!/^acct_[A-Za-z0-9._-]+$/.test(intent.target) ||
-          !['usd', 'eur'].includes(intent.currency) ||
+          typeof intent.currency !== 'string' ||
+          !/^[a-z]{3}$/.test(intent.currency) ||
           intent.chain_id !== null ||
           intent.target_wallet !== null ||
           intent.target_signature !== null) {
@@ -1732,6 +1733,8 @@ class MayhemFeature extends Feature {
     )?.value;
     if (intent.previous_revision !== (pointer?.latest_revision ?? null)) return false;
     if (intent.rail === 'fiat') {
+      const currencies = payments.fiat?.payout_currencies;
+      if (!Array.isArray(currencies) || !currencies.includes(intent.currency)) return false;
       const verifiedPointer = (
         await this.peer.base.view.get(
           `payout/stripe-verified/target/${intent.provider}/${intent.target}`

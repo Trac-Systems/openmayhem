@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "release_version": "0.2.318",
+  "release_version": "0.2.319",
   "contract_version": 32,
-  "contract_code_sha256": "3b630146f7011f6306ea52878d0481554223ef172cc077d0c7d5391be301fba5",
+  "contract_code_sha256": "15715a96c402c35b8791a8153dcdf5dcf387a76ec0be3b09fd09d1e76dacb21c",
   "files": [
     {
       "path": "contract/contract.js",
@@ -142,7 +142,7 @@
     },
     {
       "path": "features/mayhem/index.js",
-      "sha256": "7b7891ec408642bf400980915924e9a6760c03f364d9a780b93acbed59907c59"
+      "sha256": "6aad6c7b1f16731a42eed413c6d952b81c1eb9864b1f5a5e08c22721cf59d8ae"
     },
     {
       "path": "features/mayhem/proxy-admission.js",
