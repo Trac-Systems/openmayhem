@@ -17,6 +17,8 @@ mod proxy_provider;
 mod proxy_setup;
 mod python_runtime;
 mod release_bundle;
+#[cfg(any(windows, test))]
+mod wddm;
 
 use payout_dispatch::{
     booked_payout, confirmed_payout_close, confirmed_payout_output, ensure_payout_history,
@@ -62780,11 +62782,17 @@ async fn provider_engine_gpu_memory_observation(
                 Command::new("nvidia-smi").args(NVIDIA_PROCESS_MEMORY_QUERY),
             )
             .await?;
-            let bytes =
-                parse_nvidia_compute_process_memory_bytes(&String::from_utf8_lossy(&output), &pids)
-                    .context(
-                        "nvidia-smi returned missing or invalid memory for the engine processes",
-                    )?;
+            let rows = String::from_utf8_lossy(&output);
+            let reading = parse_nvidia_compute_process_memory_bytes(&rows, &pids);
+            #[cfg(windows)]
+            let bytes = match reading {
+                Ok(bytes) => bytes,
+                Err(_) => wddm::process_bytes(&rows, &pids).await?,
+            };
+            #[cfg(not(windows))]
+            let bytes = reading.context(
+                "nvidia-smi returned missing or invalid memory for the engine processes",
+            )?;
             (pids, bytes)
         }
         ProviderMemoryProbe::AmdDevice => {
