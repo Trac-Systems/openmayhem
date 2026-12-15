@@ -27,6 +27,7 @@ impl Store {
     }
     pub fn create(&self, input: Input) -> Result<Review> {
         input.validate()?;
+        settlement::check(&input.network, &input.settlement_policy)?;
         let connection = input.connection()?;
         let guard = Guard::open(&self.directory)?;
         if guard.read()?.is_some() {
@@ -45,6 +46,7 @@ impl Store {
             probe: None,
             admission: None,
             publication: None,
+            retired_run: None,
         };
         guard.write(&record)?;
         record.review()
@@ -57,6 +59,7 @@ impl Store {
     }
     pub fn update(&self, expected_revision: u64, input: Input) -> Result<Review> {
         input.validate()?;
+        settlement::check(&input.network, &input.settlement_policy)?;
         let connection = input.connection()?;
         let guard = Guard::open(&self.directory)?;
         let mut record = guard.read()?.ok_or(Error::Missing)?;

@@ -246,6 +246,7 @@ fn generate(
                 .is_none_or(|p| p.is_absolute()),
     )?;
     host.network.validate().map_err(|_| Error::Invalid)?;
+    settlement::check(&host.network, &choices.settlement_policy)?;
     if let Some(path) = &host.wallet_password_file {
         let bytes = private_file(path, 8192).map_err(|_| Error::Protection)?;
         require(std::str::from_utf8(&bytes).is_ok_and(|v| !v.trim_end().is_empty()))?;

@@ -557,3 +557,71 @@ Set `MAYHEM_PROXY_DIAGNOSTICS=1` in the controller's environment to record bound
 probe/route IDs, fixed failure categories and execution-end status. It records no
 prompts, responses, credentials or arbitrary upstream messages. Unset the variable
 and restart the controller to disable it. The limit is shared across its routes.
+
+## Settlement policy recovery
+
+A published offer can have no heartbeat even when the upstream model is healthy.
+The message **Proxy offer state: settlement policy is not enabled** refers to
+the charging terms the running controller requested from its peer. Stripe
+registration and payout currency are separate checks. Keep the existing setup,
+admission and payment registration. Do not send a second fee.
+
+Install Core v0.2.321 or newer with its matching worker and assets. Check
+`mayhem --version` in the same home used for serving. An upgrade never accepts
+new charging terms for the operator.
+
+### Named wizard or dashboard setup
+
+1. Run `mayhem provider proxy setup list` and select the name of the affected
+   provider. Replace `NAME` in the commands below. Use the same `--home` throughout
+   if you have a custom home. An explicit `--config /path/to/wizard.json` can
+   replace `--name NAME`.
+2. Run `mayhem provider proxy setup settlement-policy --name NAME`. This prints
+   the current and platform policies, provider, market and any controller that
+   would stop. It sends no payment and starts no model.
+3. If the hashes match, leave the policy alone. Confirm which managed file
+   the running process actually uses, check its hash as described below, and
+   check local peer synchronization. Share only the two policy hashes, Core
+   version, public offer ID and UTC error time with support.
+4. If they differ, review the terms below and wait until the listed controller
+   is idle. Only if you accept, replace `DIGEST` with the exact
+   `acceptance_digest` from step 2 and run
+   `mayhem provider proxy setup settlement-policy --name NAME --accept DIGEST`.
+   Use the same wallet locator as the original wizard. Do not use the platform
+   hash in place of the acceptance digest.
+5. For a published setup, open `mayhem provider proxy setup wizard --name NAME`.
+   Review the new Run with **g**, then choose **b** and confirm the exact
+   controller with **run**. Keep the model server and peer running. An
+   unpublished setup can continue from its existing step.
+
+For a published setup the repair checks the exact offers and terms against
+the original peer before retiring the matching supervised controller. A
+different controller, an unfinished publication or a failed check prevents
+replacement. The original signed operations, rate schedule, probe allowance
+and accounting stores stay intact. If interrupted, repeat the inspection
+before taking any further action. A matching policy with a stopped controller
+only needs the reviewed Run step.
+
+### Standalone controller
+
+For `mayhem provider proxy serve` or `mayhem provider proxy add`, use the exact
+provider configuration passed to that command. Inspect it with
+`mayhem provider proxy setup settlement-policy --managed-config PATH`.
+This mode is read-only. For an independently managed file, review the terms
+and, if accepted, copy the reported `platform_policy` object into only the
+affected route's `settlement_policy` field. Preserve private file permissions
+and all other settings. Recheck the file and restart only that idle provider
+controller through the existing supervisor. Never edit a generated
+`wizard-managed-*.json` file. Use the original named wizard for those.
+
+### Current mainnet terms
+
+Verified usage may be payable for complete, partial, cancelled and valid
+model-refusal outcomes. Transport and authentication failures do not count as
+model refusals. Running financial checkpoints are disabled. Expired uncertain
+attempts release only their unfinalized exposure and block a blind retry.
+The exact policy is in the
+[commercial reference](../../../config/proxy/platform-commercial-policy-v1.json).
+
+Before announcing a listing, check for a fresh heartbeat for that specific
+offer and verify a small authorized buyer request through settlement.

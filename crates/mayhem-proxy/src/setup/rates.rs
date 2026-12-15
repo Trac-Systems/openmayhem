@@ -171,7 +171,11 @@ impl RatePlan {
 
 // One bounded pass, using the existing authenticated exact-key services. A
 // changed provider sequence between the surrounding reads invalidates the pass.
-async fn current(record: &Record, peer: &str, timeout_ms: u64) -> Result<(u64, Vec<ProxyOffer>)> {
+pub(super) async fn current(
+    record: &Record,
+    peer: &str,
+    timeout_ms: u64,
+) -> Result<(u64, Vec<ProxyOffer>)> {
     require((1..=10_000).contains(&timeout_ms))?;
     let (http, base) = admission::peer(peer, timeout_ms)?;
     let client = Client::new(

@@ -11,6 +11,7 @@ use mayhem_proxy::setup::{
 use std::path::PathBuf;
 mod bootstrap;
 mod payments;
+mod settlement;
 mod wizard;
 use mayhem_proxy::setup::named::{self, Name};
 
@@ -94,6 +95,8 @@ impl SetupWalletArgs {
 pub enum Command {
     /// List one page of retained proxied setups without contacting services.
     List(ListArgs),
+    /// Review mainnet terms. Only --accept retires a matching Run and updates the local draft.
+    SettlementPolicy(settlement::Args),
     /// Prepare shared payment registration after paid proxy admission. Does not select payout targets.
     PaymentRegistration(payments::Args),
     /// Create protected standard-profile setup through explicit prompts; no hand-authored JSON.
@@ -306,6 +309,7 @@ pub async fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&view)?);
             return Ok(());
         }
+        Command::SettlementPolicy(args) => return settlement::run(args).await,
         Command::List(args) => {
             let page = named::list(
                 &home(args.home.as_ref())?,
@@ -551,6 +555,7 @@ pub async fn run(command: Command) -> Result<()> {
             | Command::Probe { args, .. }
             | Command::Inspect(args) => args,
             Command::List(_)
+            | Command::SettlementPolicy(_)
             | Command::Init(_)
             | Command::Wizard(_)
             | Command::PaymentRegistration(_)
@@ -588,6 +593,7 @@ pub async fn run(command: Command) -> Result<()> {
             Command::Probe { .. } => unreachable!("handled before the blocking operation"),
             Command::Inspect(_) => store.inspect(),
             Command::List(_)
+            | Command::SettlementPolicy(_)
             | Command::Init(_)
             | Command::Wizard(_)
             | Command::PaymentRegistration(_)

@@ -36,7 +36,9 @@ fn config() -> Value {
         "schema_version":1,"network":network(),
         "buyer_pubkey":super::super::hex_encode(&key().verifying_key().to_bytes()),
         "peer_rpc_url":"http://127.0.0.1:1/v1", "state_dir":"state",
-        "worker_program":std::env::current_exe().unwrap(),
+        // Exercise the real startup handshake. The Rust test harness is not a decoder.
+        "worker_program":std::env::current_exe().unwrap().parent().unwrap().parent().unwrap()
+            .join(crate::executable_sibling_name("mayhem-proxy-worker", cfg!(windows))),
         "bridge":{"url":"ws://127.0.0.1:1","token_file":"bridge-token",
             "operation_timeout_ms":1000,"frame_bytes":65536,"queue_events":4,"queue_bytes":65536},
         "worker":{"max_children":1,"max_buffer_bytes":4194304,

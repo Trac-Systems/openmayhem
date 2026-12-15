@@ -125,12 +125,17 @@ async fn bootstrap_persists_only_the_matching_mainnet_default_and_preserves_expl
             .unwrap()
             .into();
         host.admission_origin = explicit.map(str::to_owned);
-        let b = bootstrap::create(
-            &f.dir.path().join(format!("mainnet-{i}")),
-            host,
-            choices(&f, ProxyEndpoint::Decisions),
-        )
-        .unwrap();
+        let dir = f.dir.path().join(format!("mainnet-{i}"));
+        let mut selected = choices(&f, ProxyEndpoint::Decisions);
+        assert!(matches!(
+            bootstrap::create(&dir, host.clone(), choices(&f, ProxyEndpoint::Decisions)),
+            Err(Error::SettlementPolicy)
+        ));
+        assert!(!dir.exists());
+        selected.settlement_policy = mayhem_proxy::setup::platform_policy(&host.network)
+            .unwrap()
+            .unwrap();
+        let b = bootstrap::create(&dir, host, selected).unwrap();
         let config = FlowConfig::load(&b.config_file).unwrap();
         assert_eq!(
             config.admission_origin.as_deref(),
@@ -829,4 +834,95 @@ async fn bootstrap_cli_actual_guided_first_bundle_and_conflict_recovery() {
     assert_eq!(peer.control.models_calls.load(Ordering::SeqCst), 0);
     assert!(!peer.control.queries.lock().unwrap().is_empty());
     drop(peer);
+}
+
+/// Simulate an existing unchecked, mainnet-bound setup saved before v0.2.321.
+/// No wallet, real peer, external network call or fee is involved.
+#[tokio::test]
+#[ignore = "requires explicitly built MAYHEM_SETUP_CLI_BINARY"]
+async fn settlement_cli_named_setup_requires_review_and_refuses_replayed_consent() {
+    let binary = PathBuf::from(std::env::var_os("MAYHEM_SETUP_CLI_BINARY").unwrap());
+    let f = Fixture::new(ProxyEndpoint::Chat);
+    let home = f.dir.path();
+    let mut cfg = flow::config(&f);
+    cfg.peer_rpc = Some("http://127.0.0.1:1/v1".into());
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../../config/beta/mainnet.json")).unwrap();
+    cfg.profile.network = serde_json::from_value(json!({
+        "network_id": manifest["network"]["msb"]["network_id"].to_string(),
+        "msb_bootstrap":manifest["network"]["msb"]["bootstrap"],
+        "subnet_bootstrap":manifest["network"]["subnet"]["bootstrap"],
+        "contract_version":mayhem_proto::CONTRACT_VERSION
+    }))
+    .unwrap();
+    let root = home.join("proxy-setup");
+    private_directory(&root);
+    let bundle = root.join("sample");
+    private_directory(&bundle);
+    private(
+        &bundle.join("wizard.json"),
+        &serde_json::to_vec(&cfg).unwrap(),
+    );
+    let mut input = cfg.profile.clone().prepare().unwrap();
+    input.settlement_policy = mayhem_proxy::setup::platform_policy(&input.network)
+        .unwrap()
+        .unwrap();
+    f.store().create(input).unwrap();
+    let draft = f.store.join("draft.json");
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&draft).unwrap()).unwrap();
+    old["input"]["settlement_policy"] = json!(cfg.profile.settlement_policy);
+    let start = serde_json::to_vec(&old).unwrap();
+    private(&draft, &start);
+    let invoke = || {
+        let mut command = tokio::process::Command::new(&binary);
+        command
+            .current_dir(home)
+            .args([
+                "provider",
+                "proxy",
+                "setup",
+                "settlement-policy",
+                "--name",
+                "sample",
+                "--home",
+            ])
+            .arg(home);
+        command
+    };
+    let review = invoke().output().await.unwrap();
+    assert!(
+        review.status.success(),
+        "{}",
+        String::from_utf8_lossy(&review.stderr)
+    );
+    let result: Value = serde_json::from_slice(&review.stdout).unwrap();
+    let digest = result["acceptance_digest"].as_str().unwrap();
+    assert_ne!(result["current_hash"], result["platform_hash"]);
+    assert!(!invoke()
+        .args(["--accept", d(90).as_str()])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(std::fs::read(&draft).unwrap(), start);
+    let acceptance = invoke().args(["--accept", digest]).output().await.unwrap();
+    assert!(
+        acceptance.status.success(),
+        "{}",
+        String::from_utf8_lossy(&acceptance.stderr)
+    );
+    let saved = f.store().inspect().unwrap();
+    assert_eq!(saved.settlement_policy_hash, result["platform_hash"]);
+    assert_eq!(saved.state, State::Unchecked);
+    assert!(!invoke()
+        .args(["--accept", digest])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(f.store().inspect().unwrap().revision, saved.revision);
+    assert!(!bundle.join("runtime").exists());
+    f.no_network_or_secret();
 }

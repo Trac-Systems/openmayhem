@@ -224,6 +224,7 @@ impl EnrollmentAction {
 /// The local CLI and dashboard share this client. Bearer grants stay in memory
 /// for a single action and never enter stdout, a draft, a URL or a log.
 pub struct EnrollmentClient {
+    settlement_compatible: bool,
     client: reqwest::Client,
     base: url::Url,
     network: Identity,
@@ -247,6 +248,8 @@ impl Store {
                 && origin.trim_end_matches('/') == base.origin().ascii_serialization(),
         )?;
         Ok(EnrollmentClient {
+            settlement_compatible: settlement::check(&review.network, &review.settlement_policy)
+                .is_ok(),
             client,
             base,
             network: review.network,
@@ -640,6 +643,16 @@ impl EnrollmentClient {
         quote: Option<EnrollmentQuote>,
     ) -> Result<EnrollmentResult> {
         require(hex(&key.verifying_key().to_bytes()) == self.provider.as_str())?;
+        // Old drafts can still inspect or reconcile prior invoices. Require
+        // compatible terms before initiating a fresh charge or renewal.
+        if !self.settlement_compatible
+            && matches!(
+                action,
+                EnrollmentAction::Create | EnrollmentAction::Refresh | EnrollmentAction::Checkout
+            )
+        {
+            return Err(Error::SettlementPolicy);
+        }
         require(matches!(action, EnrollmentAction::Refresh) == quote.is_some())?;
         let request = match (action, rail) {
             (EnrollmentAction::Create, Some(mayhem_proto::proxy::ProxyRail::Fiat)) => {
@@ -1096,6 +1109,7 @@ mod admitted_review_tests {
     #[test]
     fn admitted_review_preserves_entitlement_without_authorizing_publication() {
         let client = EnrollmentClient {
+            settlement_compatible: true,
             client: reqwest::Client::new(),
             base: url::Url::parse("https://admission.invalid").unwrap(),
             network: Identity {

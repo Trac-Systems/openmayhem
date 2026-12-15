@@ -258,44 +258,67 @@ async fn choices(
         output,
         "Canonical next operation sequence: {sequence} (rechecked before save and publication)."
     )?;
-    let mut payable_outcomes = vec![ProxyReceiptOutcome::Complete];
-    for (label, outcome) in [
-        (
-            "Allow charges for verified partial outcomes? yes/no",
-            ProxyReceiptOutcome::Partial,
-        ),
-        (
-            "Allow charges for verified refused outcomes? yes/no",
-            ProxyReceiptOutcome::Refused,
-        ),
-        (
-            "Allow charges for verified cancelled outcomes? yes/no",
-            ProxyReceiptOutcome::Cancelled,
-        ),
-    ] {
-        if yes(input, output, label)? {
-            payable_outcomes.push(outcome);
-        }
-    }
-    payable_outcomes.sort();
-    let allow_checkpoints = yes(
-        input,
-        output,
-        "Allow separately authorized checkpoints? yes/no",
-    )?;
-    let hold_expiry = match ask(
-        input,
-        output,
-        "Hold expiry policy: none or release_unfinalized_and_block_retry",
-        "",
-    )?
-    .as_str()
+    let settlement_policy = if let Some(policy) =
+        mayhem_proxy::setup::platform_policy(&host.network)?
     {
-        "none" => None,
-        "release_unfinalized_and_block_retry" => {
-            Some(ProxyHoldExpiry::ReleaseUnfinalizedAndBlockRetry)
+        writeln!(output, "OpenMayhem pays for verified usage on completed, partial, refused and cancelled requests. Transport errors are excluded. There are no running checkpoints. Expired uncertain holds release unfinalized amounts and block retry.")?;
+        writeln!(
+            output,
+            "Settlement policy {}",
+            policy.digest().map_err(anyhow::Error::msg)?
+        )?;
+        ensure!(
+            yes(input, output, "Accept these settlement terms? yes/no")?,
+            "Settlement terms declined. No setup saved."
+        );
+        policy
+    } else {
+        let mut payable_outcomes = vec![ProxyReceiptOutcome::Complete];
+        for (label, outcome) in [
+            (
+                "Allow charges for verified partial outcomes? yes/no",
+                ProxyReceiptOutcome::Partial,
+            ),
+            (
+                "Allow charges for verified refused outcomes? yes/no",
+                ProxyReceiptOutcome::Refused,
+            ),
+            (
+                "Allow charges for verified cancelled outcomes? yes/no",
+                ProxyReceiptOutcome::Cancelled,
+            ),
+        ] {
+            if yes(input, output, label)? {
+                payable_outcomes.push(outcome);
+            }
         }
-        _ => anyhow::bail!("unsupported explicit hold-expiry policy"),
+        payable_outcomes.sort();
+        let allow_checkpoints = yes(
+            input,
+            output,
+            "Allow separately authorized checkpoints? yes/no",
+        )?;
+        let hold_expiry = match ask(
+            input,
+            output,
+            "Hold expiry policy: none or release_unfinalized_and_block_retry",
+            "",
+        )?
+        .as_str()
+        {
+            "none" => None,
+            "release_unfinalized_and_block_retry" => {
+                Some(ProxyHoldExpiry::ReleaseUnfinalizedAndBlockRetry)
+            }
+            _ => anyhow::bail!("unsupported explicit hold-expiry policy"),
+        };
+        ProxySettlementPolicy {
+            schema_version: 1,
+            lane: ProxyLane::Proxy,
+            payable_outcomes,
+            allow_checkpoints,
+            hold_expiry,
+        }
     };
     let max_attempts = number(input, output, "Cumulative probe attempt allowance", "")?;
     let max_cost_microusd = usd_to_microusd(&ask(
@@ -386,13 +409,7 @@ async fn choices(
             accepted_rails,
         }],
         sequence,
-        settlement_policy: ProxySettlementPolicy {
-            schema_version: 1,
-            lane: ProxyLane::Proxy,
-            payable_outcomes,
-            allow_checkpoints,
-            hold_expiry,
-        },
+        settlement_policy,
         probe_budget: mayhem_proxy::capacity::probes::Budget {
             max_attempts,
             max_cost_microusd,

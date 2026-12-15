@@ -12,6 +12,8 @@ pub mod named;
 mod probe;
 mod profile;
 mod publication;
+mod settlement;
+pub use settlement::{platform_policy, SettlementReview};
 mod rates;
 mod review;
 mod run;
@@ -69,6 +71,10 @@ const MAX_DRAFT_BYTES: usize = MAX_BYTES + 17 * 65536 + 32768;
 pub enum Error {
     #[error("Setup names must contain 1 to 32 lowercase letters, digits or hyphens.")]
     Name,
+    #[error("OpenMayhem mainnet requires verified complete, partial, refused and cancelled usage, no running checkpoints and release_unfinalized_and_block_retry. Review the terms with mayhem provider proxy setup settlement-policy before serving.")]
+    SettlementPolicy,
+    #[error("The peer could not confirm the platform policy and exact published offers. Check peer synchronization and payout registration. No new invoice is needed.")]
+    SettlementUnavailable,
     #[error("invalid provider setup declaration or binding")]
     Invalid,
     #[error("provider setup bootstrap validation failed: {0}")]
@@ -260,6 +266,10 @@ struct Record {
     admission: Option<admission::Attempt>,
     #[serde(default)]
     publication: Option<publication::Attempt>,
+    // Commit point for an explicitly retired immutable controller. All other
+    // retained Run plans remain pinned and must still pass their normal checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_run: Option<Digest>,
 }
 impl Record {
     fn binding(&self) -> Result<Digest> {

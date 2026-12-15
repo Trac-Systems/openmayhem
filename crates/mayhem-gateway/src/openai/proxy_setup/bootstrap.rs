@@ -237,6 +237,9 @@ pub(crate) async fn create(State(state): State<SharedState>, request: Request) -
                     mayhem_proxy::setup::Error::Bootstrap("market already exists; choose join") => {
                         "setup_market_exists_choose_join"
                     }
+                    mayhem_proxy::setup::Error::SettlementPolicy => {
+                        "setup_settlement_policy_mismatch"
+                    }
                     _ => "setup_selection_changed_or_unavailable",
                 },
             );

@@ -78,6 +78,15 @@ impl RunLifecycle for Host {
             })
         })
     }
+    fn retire<'a>(&'a self, binding: &'a LaunchBinding) -> RunFuture<'a, ()> {
+        Box::pin(async move {
+            assert_eq!(self.retained.lock().unwrap().take().as_ref(), Some(binding));
+            if *self.mode.lock().unwrap() == "retire-ack-lost" {
+                return Err(Error::RunUnavailable);
+            }
+            Ok(())
+        })
+    }
     fn install<'a>(
         &'a self,
         binding: &'a LaunchBinding,
@@ -983,6 +992,56 @@ async fn run_cli_real_supervisor_publication_restart() {
             .unwrap()
     ));
     let original_bytes = std::fs::read(&original).unwrap();
+    // Manual-config diagnostics only disclose policy and public identifiers.
+    // Use a private, detached copy. The installed controller stays pinned.
+    let mut manual: Value = serde_json::from_slice(&original_bytes).unwrap();
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../../config/beta/mainnet.json")).unwrap();
+    manual["network"]["network_id"] = json!(manifest["network"]["msb"]["network_id"].to_string());
+    manual["network"]["msb_bootstrap"] = manifest["network"]["msb"]["bootstrap"].clone();
+    manual["network"]["subnet_bootstrap"] = manifest["network"]["subnet"]["bootstrap"].clone();
+    let path = home.join("manual.json");
+    let bytes = serde_json::to_vec(&manual).unwrap();
+    private(&path, &bytes);
+    let mut inspect = Command::new(&binary);
+    cli_assets::configure(&mut inspect, &assets, &home);
+    inspect
+        .args([
+            "provider",
+            "proxy",
+            "setup",
+            "settlement-policy",
+            "--managed-config",
+        ])
+        .arg(&path);
+    let result = inspect.output().await.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["routes"][0]["matches"], false);
+    assert_eq!(report["provider_pubkey"], manual["provider_pubkey"]);
+    for hidden in [
+        "config_file",
+        "token_file",
+        "peer_rpc_url",
+        "worker_program",
+        "bridge",
+        "state_dir",
+        "url",
+    ] {
+        assert!(!String::from_utf8_lossy(&result.stdout).contains(hidden));
+    }
+    assert!(!inspect
+        .args(["--accept", d(90).as_str()])
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
     // Recovery needs the original retained config, not a new template or plan.
     std::fs::remove_file(runtime_path).unwrap();
     let mut process = spawn_daemon(&daemon, &home, address, &token, &client, &assets).await;
@@ -1031,5 +1090,258 @@ async fn run_cli_real_supervisor_publication_restart() {
     if let Some(path) = std::env::var_os("MAYHEM_SETUP_CLI_RUN_EVIDENCE") {
         std::fs::write(path,serde_json::to_vec_pretty(&json!({"schema_version":1,"fixture":"actual_cli_mayhemd_encrypted_synthetic_wallet_canonical_publication_and_worker_with_loopback_bridge_double","reviewed":reviewed["action_result"],"started":started["action_result"],"recovered":recovered["action_result"],"upstream_calls":2,"child_count":1,"budget":budget,"native_children_created":0})).unwrap()).unwrap();
     }
+    peer.close().await;
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "requires isolated native Windows private NTFS fixture parent"
+)]
+fn platform_settlement_exact_network_and_policy() {
+    let mut f = Fixture::new(ProxyEndpoint::Chat);
+    let custom = f.input.network.clone();
+    assert!(mayhem_proxy::setup::platform_policy(&custom)
+        .unwrap()
+        .is_none());
+    f.input.network.network_id = "918".into();
+    f.input.network.msb_bootstrap =
+        "acbc3a4344d3a804101d40e53db1dda82b767646425af73599d4cd6577d69685".into();
+    f.input.network.subnet_bootstrap =
+        "2bd91db6dcc2bfc518ead2440739cbfca7055c095b2e7c2bf96349783a876e67".into();
+    let policy = mayhem_proxy::setup::platform_policy(&f.input.network)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        policy.digest().unwrap(),
+        "d562deb003990ad3cb735744a2ba2897c7bf895d064ded5284c4a7603017068a"
+    );
+    for outcomes in 0..8 {
+        for checkpoints in [false, true] {
+            for expiry in [false, true] {
+                let mut input = f.input.clone();
+                let mut p = policy.clone();
+                p.payable_outcomes.retain(|v| match v {
+                    ProxyReceiptOutcome::Cancelled => outcomes & 1 != 0,
+                    ProxyReceiptOutcome::Partial => outcomes & 2 != 0,
+                    ProxyReceiptOutcome::Refused => outcomes & 4 != 0,
+                    _ => true,
+                });
+                p.allow_checkpoints = checkpoints;
+                if !expiry {
+                    p.hold_expiry = None;
+                }
+                if p == policy {
+                    continue;
+                }
+                input.settlement_policy = p;
+                assert!(matches!(
+                    f.store().create(input),
+                    Err(Error::SettlementPolicy)
+                ));
+                assert!(!f.store.join("draft.json").exists());
+            }
+        }
+    }
+    f.input.settlement_policy = policy;
+    let review = f.store().create(f.input.clone()).unwrap();
+    assert_eq!(review.revision, 1);
+    assert!(f
+        .store()
+        .settlement_review()
+        .unwrap()
+        .acceptance_digest
+        .is_none());
+}
+
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "requires isolated native Windows private NTFS fixture parent"
+)]
+async fn settlement_repair_preserves_published_identity_budget_and_restarts_exact_run() {
+    let mut f = publication::owned(ProxyEndpoint::Decisions, 142);
+    let peer = publication::Peer::start(&mut f).await;
+    let _backend = probes::backend(
+        &mut f,
+        200,
+        serde_json::to_vec(&json!({"id":"u","answers":{"q":{"type":"noul","noul":0.7}}})).unwrap(),
+        false,
+        Duration::ZERO,
+    );
+    let probe = || {
+        probes::plan(
+            &f,
+            json!({"model":"public-model","state":"synthetic","questions":{"q":{"type":"noul","instructions":"hello?"}}}),
+        )
+    };
+    let host = Host::new();
+    let store = f.store();
+    store.create(f.input.clone()).unwrap();
+    let checked = store.check(1).unwrap();
+    let probed = store.probe(checked.revision, probe()).await.unwrap();
+    let publication = store.publication_plan(probed.revision, false).unwrap();
+    let permit = peer.permit(&publication, "fiat").await;
+    let published = store
+        .publish(
+            probed.revision,
+            &peer.rpc(),
+            10000,
+            publication
+                .authorize(&publication::signer(142), Some(permit))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let original = store
+        .run_plan(
+            published.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &host,
+        )
+        .unwrap();
+    let installed = store
+        .start_run(
+            published.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &original.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(installed.state, "installed");
+    let draft = || std::fs::read(f.store.join("draft.json")).unwrap();
+    let before = draft();
+    let plan = store.settlement_review().unwrap();
+    let digest = plan.acceptance_digest.unwrap();
+    assert_eq!(
+        plan.controller_to_retire,
+        Some(original.launch.child_name.clone())
+    );
+    assert!(matches!(
+        store
+            .accept_platform_policy(&d(99), &peer.rpc(), 10000, Some(&host))
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        store
+            .accept_platform_policy(&digest, &peer.rpc(), 10000, Some(&host))
+            .await,
+        Err(Error::SettlementUnavailable)
+    ));
+    let _ = peer
+        .call(
+            "rate-readiness",
+            json!({"provider":f.input.provider_pubkey,"policy":plan.platform_policy}),
+        )
+        .await;
+    let counts = peer.call("status", json!({})).await;
+    *host.mode.lock().unwrap() = "mismatch";
+    assert!(matches!(
+        store
+            .accept_platform_policy(&digest, &peer.rpc(), 10000, Some(&host))
+            .await,
+        Err(Error::RunConflict)
+    ));
+    assert_eq!(draft(), before);
+    assert!(host.retained.lock().unwrap().is_some());
+    *host.mode.lock().unwrap() = "retire-ack-lost";
+    assert!(matches!(
+        store
+            .accept_platform_policy(&digest, &peer.rpc(), 10000, Some(&host))
+            .await,
+        Err(Error::RunUnavailable)
+    ));
+    assert_eq!(draft(), before);
+    assert!(host.retained.lock().unwrap().is_none());
+    assert_eq!(
+        store.inspect_run().unwrap().unwrap().plan.plan_digest,
+        original.plan_digest
+    );
+    *host.mode.lock().unwrap() = "normal";
+    let adopted = store
+        .accept_platform_policy(&digest, &peer.rpc(), 10000, Some(&host))
+        .await
+        .unwrap();
+    assert_eq!(adopted.current_hash, plan.platform_hash);
+    assert!(adopted.acceptance_digest.is_none());
+    assert!(store.inspect_run().unwrap().is_none());
+    assert!(matches!(
+        store
+            .accept_platform_policy(&digest, &peer.rpc(), 10000, Some(&host))
+            .await,
+        Err(Error::Conflict)
+    ));
+    let after = store.inspect().unwrap();
+    assert_eq!(after.offers, published.offers);
+    assert_eq!(after.membership, published.membership);
+    assert_eq!(after.probe_status, "protocol_validated");
+    assert!(after.publication.unwrap().for_current_configuration);
+    let prev: Value = serde_json::from_slice(&before).unwrap();
+    let next: Value = serde_json::from_slice(&draft()).unwrap();
+    assert_eq!(
+        prev["publication"]["authorization"],
+        next["publication"]["authorization"]
+    );
+    assert_eq!(
+        prev["publication"]["evidence"],
+        next["publication"]["evidence"]
+    );
+    assert!(store
+        .start_run(
+            after.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &original.plan_digest,
+            &host
+        )
+        .await
+        .is_err());
+    let replacement = store
+        .run_plan(after.revision, template(&f), probe(), &peer.rpc(), &host)
+        .unwrap();
+    assert_ne!(replacement.config_digest, original.config_digest);
+    let new_run = store
+        .start_run(
+            after.revision,
+            template(&f),
+            probe(),
+            &peer.rpc(),
+            &replacement.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_run.state, "installed");
+    assert_eq!(host.installs.load(Ordering::SeqCst), 2);
+    let config = |id: &Digest| {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(f.store.join(format!("wizard-managed-{}.json", id.as_str()))).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut expected = config(&original.config_digest);
+    expected["routes"][0]["settlement_policy"] = json!(plan.platform_policy);
+    assert_eq!(config(&replacement.config_digest), expected);
+    assert_eq!(
+        capacity::Authority::open_existing(
+            f.dir.path().join("capacity.redb"),
+            identity(&f),
+            limits()
+        )
+        .unwrap()
+        .probe_budget(&d(2))
+        .unwrap()
+        .unwrap()
+        .used_attempts,
+        1
+    );
+    assert_eq!(peer.call("status", json!({})).await, counts);
     peer.close().await;
 }

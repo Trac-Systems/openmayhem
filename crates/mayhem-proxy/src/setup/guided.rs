@@ -38,6 +38,7 @@ fn query(
 }
 pub struct Canonical {
     client: DiscoveryClient,
+    network: Identity,
     provider: Digest,
 }
 impl Canonical {
@@ -55,6 +56,7 @@ impl Canonical {
                     })),
         )?;
         Ok(Self {
+            network: host.network.clone(),
             client: DiscoveryClient::with_timeout(
                 &host.peer_rpc,
                 host.network.clone(),
@@ -118,6 +120,7 @@ impl Canonical {
     /// Re-read the exact selection immediately before saving. No arbitrary
     /// client descriptor, missing family or stale sequence becomes authorization.
     pub async fn revalidate(&self, choices: &bootstrap::Choices) -> Result<()> {
+        settlement::check(&self.network, &choices.settlement_policy)?;
         let family = match &choices.market {
             ProfileMarket::CreateMarket { slug, model } => {
                 let definition = profiles()?

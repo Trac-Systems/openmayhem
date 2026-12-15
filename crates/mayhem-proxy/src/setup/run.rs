@@ -106,6 +106,10 @@ pub trait RunLifecycle: Send + Sync {
         config_digest: &Digest,
     ) -> Result<LaunchBinding>;
     fn inspect<'a>(&'a self, binding: &'a LaunchBinding) -> RunFuture<'a, LifecycleObservation>;
+    /// Optional, CLI-only retirement. An older host must never infer consent.
+    fn retire<'a>(&'a self, _binding: &'a LaunchBinding) -> RunFuture<'a, ()> {
+        Box::pin(async { Err(Error::RunUnavailable) })
+    }
     fn install<'a>(
         &'a self,
         binding: &'a LaunchBinding,
@@ -419,7 +423,7 @@ fn run_declarations(
     guard: &store::Guard,
     record: &Record,
 ) -> Result<Vec<crate::declaration::Signed>> {
-    if let Some(saved) = guard.read_json::<Retained>("wizard-run.json")? {
+    if let Some(saved) = retained(guard, record)? {
         saved.validate()?;
         return Ok(saved.plan.data_handling);
     }
@@ -449,7 +453,7 @@ impl Store {
             &self.directory,
             host,
         )?;
-        if let Some(saved) = guard.read_json::<Retained>("wizard-run.json")? {
+        if let Some(saved) = retained(&guard, &record)? {
             saved.validate()?;
             if saved.plan.plan_digest != plan.plan_digest {
                 return retained_plan(&guard, &record, config, &saved, host, &self.directory);
@@ -459,11 +463,13 @@ impl Store {
     }
     pub fn inspect_run(&self) -> Result<Option<RunReport>> {
         let guard = store::Guard::open(&self.directory)?;
-        let Some(saved) = guard.read_json::<Retained>("wizard-run.json")? else {
+        let Some(record) = guard.read()? else {
+            if guard.read_json::<Retained>("wizard-run.json")?.is_some() {
+                return Err(Error::Missing);
+            }
             return Ok(None);
         };
-        let record = guard.read()?.ok_or(Error::Missing)?;
-        Ok(Some(saved.report(&record)?))
+        inspect_locked(&guard, &record)
     }
     pub async fn start_run(
         &self,
@@ -489,7 +495,7 @@ impl Store {
             &self.directory,
             host,
         )?;
-        if let Some(mut saved) = guard.read_json::<Retained>("wizard-run.json")? {
+        if let Some(mut saved) = retained(&guard, &record)? {
             let original = retained_plan(&guard, &record, config, &saved, host, &self.directory)?;
             if &original.plan_digest != expected_plan {
                 return Err(Error::RunConflict);
@@ -507,7 +513,7 @@ impl Store {
         } else {
             guard.write_json(&name, "wizard-managed.next", &config)?;
         }
-        let mut saved = match guard.read_json::<Retained>("wizard-run.json")? {
+        let mut saved = match retained(&guard, &record)? {
             Some(s) => {
                 s.validate()?;
                 if s.plan.plan_digest != plan.plan_digest {
@@ -529,9 +535,7 @@ impl Store {
     pub async fn recover_run(&self, host: &dyn RunLifecycle) -> Result<RunReport> {
         let guard = store::Guard::open(&self.directory)?;
         let record = guard.read()?.ok_or(Error::Missing)?;
-        let mut saved = guard
-            .read_json::<Retained>("wizard-run.json")?
-            .ok_or(Error::Missing)?;
+        let mut saved = retained(&guard, &record)?.ok_or(Error::Missing)?;
         saved.validate()?;
         reconcile(&guard, &record, &self.directory, &mut saved, host, false).await
     }
@@ -608,8 +612,67 @@ fn update(saved: &mut Retained, v: LifecycleObservation) {
     saved.observation = Some(v)
 }
 
+// Only a committed acceptance for this exact old Run retires it. Before
+// that commit the previous intent stays authoritative, even after a crash.
+fn retained(guard: &store::Guard, record: &Record) -> Result<Option<Retained>> {
+    let saved = guard.read_json::<Retained>("wizard-run.json")?;
+    if let Some(s) = &saved {
+        s.validate()?;
+    }
+    Ok(saved.filter(|r| Some(&r.plan.plan_digest) != record.retired_run.as_ref()))
+}
+pub(super) fn inspect_locked(guard: &store::Guard, record: &Record) -> Result<Option<RunReport>> {
+    retained(guard, record)?
+        .map(|s| s.report(record))
+        .transpose()
+}
+pub(super) async fn retire(
+    guard: &store::Guard,
+    record: &Record,
+    directory: &Path,
+    plan: &RunPlan,
+    host: &dyn RunLifecycle,
+) -> Result<()> {
+    let original = guard
+        .read_json::<Retained>("wizard-run.json")?
+        .ok_or(Error::RunConflict)?;
+    original.validate()?;
+    let path = filename(&plan.config_digest);
+    let config: managed::Config = guard.read_json(&path)?.ok_or(Error::RunConflict)?;
+    let launch = host.binding(
+        &identity(record)?,
+        &directory.join(path),
+        &plan.config_digest,
+    )?;
+    if original.plan.plan_digest != plan.plan_digest
+        || digest("mayhem/proxy/setup-managed-config/v1", &config)? != plan.config_digest
+        || launch.child_name != plan.launch.child_name
+        || launch.authority_digest != plan.launch.authority_digest
+    {
+        return Err(Error::RunConflict);
+    }
+    let before = host.inspect(&plan.launch).await?;
+    before.validate(&plan.launch)?;
+    if !matches!(before.state.as_str(), "missing" | "matched") {
+        return Err(Error::RunConflict);
+    }
+    guard.write_json(
+        &format!("wizard-retired-{}.json", plan.plan_digest.as_str()),
+        "wizard-retired.next",
+        &original,
+    )?;
+    if before.state == "matched" {
+        host.retire(&plan.launch).await?;
+        let after = host.inspect(&plan.launch).await?;
+        after.validate(&plan.launch)?;
+        if after.state != "missing" {
+            return Err(Error::RunConflict);
+        }
+    }
+    Ok(())
+}
 // Listing observes complete atomic snapshots without creating a draft lock.
-pub(super) fn retained_state(directory: &Path) -> Result<String> {
+pub(super) fn retained_state(directory: &Path, draft: Option<&Record>) -> Result<String> {
     let path = directory.join("wizard-run.json");
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("not_started".into()),
@@ -619,5 +682,8 @@ pub(super) fn retained_state(directory: &Path) -> Result<String> {
     let bytes = private_file(&path, MAX_BYTES).map_err(|_| Error::Protection)?;
     let retained: Retained = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
     retained.validate()?;
+    if draft.and_then(|r| r.retired_run.as_ref()) == Some(&retained.plan.plan_digest) {
+        return Ok("not_started".into());
+    }
     Ok(retained.state)
 }

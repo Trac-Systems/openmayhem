@@ -167,7 +167,7 @@ fn summary(home: &Path, name: &Name) -> Result<Summary> {
             "not_submitted".into(),
         ),
     };
-    let run = super::run::retained_state(&state)?;
+    let run = super::run::retained_state(&state, draft.as_ref())?;
     Ok(Summary {
         name: name.to_string(),
         lane: "proxied",

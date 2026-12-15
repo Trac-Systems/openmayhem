@@ -133,6 +133,23 @@ impl RunLifecycle for Host {
             Ok(observation)
         })
     }
+    fn retire<'a>(&'a self, binding: &'a LaunchBinding) -> RunFuture<'a, ()> {
+        Box::pin(async move {
+            // The setup lock is held across the pinned inspection and removal.
+            let status = self.inspect(binding).await?;
+            status.validate(binding)?;
+            if status.state != "matched" || !binding.child_name.starts_with("provider-proxy-") {
+                return Err(setup::Error::RunConflict);
+            }
+            let reply = self
+                .post("/children/remove", &json!({"name":binding.child_name}))
+                .await?;
+            if reply["ok"] != true || reply["name"] != binding.child_name {
+                return Err(setup::Error::RunUnavailable);
+            }
+            Ok(())
+        })
+    }
     fn install<'a>(
         &'a self,
         binding: &'a LaunchBinding,

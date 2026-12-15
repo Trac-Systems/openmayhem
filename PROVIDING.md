@@ -117,6 +117,11 @@ mayhem provider proxy setup list --home "$MAYHEM_HOME"
 mayhem provider proxy setup wizard --name my-model --home "$MAYHEM_HOME"
 ```
 
+If a published offer has no heartbeat and reports **settlement policy is not
+enabled**, review the [settlement terms and provider recovery steps](crates/mayhem-proxy/docs/SETUP_WIZARD.md#settlement-policy-recovery).
+Keep the existing listing and paid admission. The controller must agree with
+the buyer on which verified outcomes are payable.
+
 The dashboard wizard appears only when the local gateway has explicitly enabled
 `--proxy-setup` (first creation) or `--proxy-setup-config` (saved setup). Follow the
 [dashboard launch instructions](crates/mayhem-proxy/docs/SETUP_DASHBOARD.md) and

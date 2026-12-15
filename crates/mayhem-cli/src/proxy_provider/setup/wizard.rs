@@ -59,6 +59,13 @@ fn show(view: &FlowView) -> Result<()> {
             .map(|r| r.revision.to_string())
             .unwrap_or("not saved".into())
     );
+    if let Some(review) = &view.review {
+        if mayhem_proxy::setup::platform_policy(&review.network)?
+            .is_some_and(|p| p != review.settlement_policy)
+        {
+            println!("Mainnet settlement terms differ from this setup. Review with mayhem provider proxy setup settlement-policy and the same setup name. Keep the existing admission and listing.");
+        }
+    }
     for step in &view.steps {
         println!(
             "  {}: {}",

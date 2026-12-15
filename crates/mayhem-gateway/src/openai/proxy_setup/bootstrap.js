@@ -111,6 +111,7 @@
       const data=await response.json();
       if(response.ok){location.replace(base);return;}
       if(data.error==='setup_original_exists'){message('An original setup is already saved. Reloading it without replacing any choices.');location.replace(base);return;}
+      if(data.error==='setup_settlement_policy_mismatch') throw new Error('Review step 3. OpenMayhem mainnet requires all verified outcomes, no checkpoints and release of unfinalized holds with retry blocked. No setup was saved');
       throw new Error(data.error==='setup_market_exists_choose_join'?'This exact market already exists. Choose Join, select it and review again. No duplicate market or fee is created.':data.error==='setup_selection_changed_or_unavailable'?'The canonical selection or sequence changed, or its source is unavailable. Refresh the family/market selection and review again. No new setup was saved.':data.error==='setup_create_failed_inspect_original'?'Setup could not be confirmed. Reload to recover a saved original; otherwise check the protected host prerequisites. No bundle is replaced.':data.error||'Setup unavailable');
     }catch(e){message(`${e.message}. If the response was lost, reload before retrying. Re-enter a write-only key if no setup was saved.`);ready=false;el('create-review').hidden=true;}
     finally{el('create-button').disabled=false;el('create-fields').disabled=false;}

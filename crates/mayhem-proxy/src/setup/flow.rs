@@ -558,7 +558,20 @@ impl Flow {
                 expected_revision,
                 choice,
             } => {
-                json!(store.prepare(choice.apply(self.config.profile.clone()), expected_revision)?)
+                let mut profile = self.config.profile.clone();
+                // wizard.json describes the original installation. Preserve a
+                // later accepted mainnet policy if the operator edits a choice.
+                if expected_revision.is_some()
+                    && admission::mainnet_origin(&profile.network).is_some()
+                {
+                    let saved = store.inspect()?;
+                    require(
+                        saved.network == profile.network
+                            && saved.provider_pubkey == profile.provider_pubkey,
+                    )?;
+                    profile.settlement_policy = saved.settlement_policy;
+                }
+                json!(store.prepare(choice.apply(profile), expected_revision)?)
             }
             FlowAction::Check { expected_revision } => json!(store.check(expected_revision)?),
             FlowAction::Probe {

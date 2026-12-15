@@ -233,6 +233,13 @@ impl Attempt {
         }
         Ok(())
     }
+    // Only advance the local association. Never rewrite a signed plan,
+    // operation, canonical observation or published sequence number.
+    pub(super) fn rebind_settlement(&mut self, before: &Digest, after: Digest) -> Result<()> {
+        require(self.complete() && &self.binding == before)?;
+        self.binding = after;
+        Ok(())
+    }
     pub(super) fn complete(&self) -> bool {
         self.state == PublicationState::Complete
     }
@@ -289,6 +296,7 @@ pub struct PublicationReport {
 
 impl Record {
     pub(super) fn publication_plan(&self, offers_only: bool) -> Result<PublicationPlan> {
+        settlement::check(&self.input.network, &self.input.settlement_policy)?;
         require(self.checked.as_ref() == Some(&self.binding()?))?;
         if self.input.connection()? != self.connection {
             return Err(Error::ConnectionChanged);
