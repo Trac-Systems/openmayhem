@@ -24,6 +24,18 @@ use crate::{
 };
 
 mod gguf_snapshot;
+mod infernix_snapshot;
+
+fn verify_runtime_snapshot(
+    runtime: &OpenAiCompatibleRuntimeBinding,
+    artifact: &crate::ModelArtifact,
+) -> Result<()> {
+    match runtime.implementation.as_str() {
+        "infernix" => infernix_snapshot::verify(runtime, artifact),
+        "llama.cpp" => gguf_snapshot::verify(runtime, artifact),
+        _ => verify_artifact(artifact),
+    }
+}
 
 const BACKEND_ID: &str = "openai-compatible";
 const REQUEST_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -576,7 +588,7 @@ impl EngineBackend for OpenAiCompatibleBackend {
                 config.ctx_size, limit
             )));
         }
-        gguf_snapshot::verify(&self.config.runtime, &config.artifact)?;
+        verify_runtime_snapshot(&self.config.runtime, &config.artifact)?;
         let base_url = validate_loopback_base_url(&self.config.base_url)?;
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
