@@ -67196,7 +67196,8 @@ async fn provider_start(mut args: ProviderStartArgs) -> Result<()> {
     let protection_config = provider_effective_protection_config(
         configured_protection_config,
         session_responder.as_deref(),
-    );
+    )
+    .limit_to_execution_capacity(selected.generation_execution_capacity);
 
     let activation_leave_replay = replay_provider_leaves_before_activation(
         &home,
@@ -77079,7 +77080,8 @@ fn provider_vllm_generation_execution_capacity(
             profile.max_concurrent == Some(signed_capacity),
             "generation profile capacity does not match signed openai-compatible runtime capacity"
         );
-        return Ok(provider_capacity.min(signed_capacity).max(1));
+        let scheduler_capacity = enclave_max_batch_size(caps)?.unwrap_or(signed_capacity);
+        return Ok(provider_capacity.min(signed_capacity).min(scheduler_capacity).max(1));
     }
     // A signed max_batch_size is an optional artifact ceiling, not a default
     // hardware limit. Profiled vLLM artifacts without one scale to the local
@@ -83362,8 +83364,10 @@ async fn serve_provider_sessions(
     terms.runtime_independent_dispatch_modalities =
         provider_runtime_independent_dispatch_modalities(responder.as_ref());
     let execution_capacity = provider_execution_capacity_for_terms(&terms, responder.as_ref());
-    terms.capacity_slots = execution_capacity.max(1);
-    let protection_config = configured_protection.limit_to_execution_capacity(execution_capacity);
+    let protection_config = configured_protection
+        .limit_to_execution_capacity(ctx.selected.generation_execution_capacity)
+        .limit_to_execution_capacity(execution_capacity);
+    terms.capacity_slots = protection_config.max_sessions;
     let (sc_bridge_url, sc_bridge_token) = resolve_cli_sc_bridge(
         ctx.args.home.as_ref(),
         ctx.args.sc_bridge_url.as_deref(),
@@ -131042,6 +131046,18 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             provider_session_measured_throughput(&embedding, Duration::from_secs(2), None),
             Some(500.0)
         );
+    }
+
+    #[test]
+    fn provider_effective_slots_obey_operator_selection_and_live_backend() {
+        for (configured, selected, backend, expected) in [
+            (8, 2, 4, 2), (1, 2, 2, 1), (4, 4, 1, 1), (3, 3, 3, 3),
+        ] {
+            let config = ProviderProtectionConfig::unlimited_for_tests(configured)
+                .limit_to_execution_capacity(selected)
+                .limit_to_execution_capacity(backend);
+            assert_eq!(config.max_sessions, expected);
+        }
     }
 
     #[test]

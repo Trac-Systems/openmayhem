@@ -96,12 +96,11 @@ fn validate(inputs: &ManagedRuntimeInputs<'_>, recipe: &Recipe) -> Result<()> {
             && artifact.total_bytes == inputs.snapshot_total_bytes,
         "GB10 recipe must bind the exact signed baseline weight snapshot"
     );
+    capacity::scheduler(recipe.max_concurrent, inputs.max_concurrent, recipe.max_running_requests)?;
+    let required = capacity::context_pool(recipe.context, recipe.max_concurrent)?;
     ensure!(
         recipe.context == 262_144
-            && (1..=2).contains(&recipe.max_concurrent)
-            && recipe.max_concurrent == inputs.max_concurrent
-            && recipe.max_running_requests == 2
-            && recipe.max_total_tokens == 525_312,
+            && recipe.max_total_tokens >= required,
         "GB10 recipe exceeds its qualified context or scheduler envelope"
     );
     ensure!(
@@ -516,6 +515,13 @@ mod tests {
         let mut single = recipe();
         single.max_concurrent = 1;
         validate(&inputs(Path::new("/fixture"), &sidecars, &single), &single).unwrap();
+        let mut wider = recipe();
+        wider.max_concurrent = 3;
+        wider.max_running_requests = 3;
+        let signed = inputs(Path::new("/fixture"), &sidecars, &wider);
+        assert!(validate(&signed, &wider).is_err());
+        wider.max_total_tokens = 3 * wider.context + 1024;
+        validate(&inputs(Path::new("/fixture"), &sidecars, &wider), &wider).unwrap();
     }
 
     #[test]

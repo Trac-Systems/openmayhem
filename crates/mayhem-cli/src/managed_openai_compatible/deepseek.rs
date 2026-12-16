@@ -9,6 +9,7 @@ const IMAGE_REF: &str =
     "ghcr.io/ggml-org/llama.cpp@sha256:a40a63f3714fb74a3a1fc9b95d78bf96560fc7c56e90b7ec2f29f5e358e8bbe3";
 const BUILD_REVISION: &str = "f7c9e791ea1695e3c3ae5912e387d707d37284d3";
 const BUILD_INFO: &str = "b13151-f7c9e791e";
+#[cfg(test)]
 const RECIPE_SHA256: &str = "495bf089d8f4b34602d417193f99dbd783f72c576358441cb0620e3a3e8f8eb6";
 const SERVER_LIBRARY_DIGEST: &str = "0c46be987b08e428c81ec1253c4ef573f70e206df2f756bedc1b61f9b9a32a94";
 const INFERENCE_LIBRARY_DIGEST: &str = "0ea64771f2fe8c3ca37b166654930ca2eb9c0cf80a003616db847e2fa214b3e6";
@@ -24,7 +25,7 @@ const SNAPSHOT_BYTES: u64 = 249_806_466_016;
 const MODEL_FILE: &str = "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf";
 const PROJECTOR_FILE: &str = "mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf";
 const CONTEXT: u32 = 262_144;
-const SLOT_COUNT: u32 = 1;
+
 const FIT_TARGET_MIB: u32 = 4_608;
 const MEMORY_BYTES: u64 = 112 * 1024 * 1024 * 1024;
 const SERVER_PORT: &str = "8080";
@@ -32,7 +33,7 @@ const SERVER_PORT: &str = "8080";
 struct Snapshot {
     repo: &'static str,
     revision: &'static str,
-    recipe_sha256: &'static str,
+    recipe: &'static [u8],
     manifest_sha256: &'static str,
     files: u32,
     bytes: u64,
@@ -45,7 +46,7 @@ fn snapshot(id: &str) -> Option<Snapshot> {
         MODEL_ID => Some(Snapshot {
             repo: REPO,
             revision: REVISION,
-            recipe_sha256: RECIPE_SHA256,
+            recipe: include_bytes!("../../../../catalog/drafts/deepseek-v4.1-flash-1017-iq2-xxs/managed-runtime-recipe-v1.json"),
             manifest_sha256: SNAPSHOT_SHA256,
             files: SNAPSHOT_FILE_COUNT,
             bytes: SNAPSHOT_BYTES,
@@ -55,7 +56,7 @@ fn snapshot(id: &str) -> Option<Snapshot> {
         mayhem_proto::DEEPSEEK_V41_1214_NATIVE_MODEL_ID => Some(Snapshot {
             repo: "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
             revision: "253fc5128d161f8824a2f3a52f7335dfdf71685f",
-            recipe_sha256: "3a975d7c57f413c44bf6f3b2fc79c26fd987abffe3d5949529ce7ced39153efe",
+            recipe: include_bytes!("../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/managed-runtime-recipe-v1.json"),
             manifest_sha256: "8b73a426d0390428212c104520b752dce9f114018d0af5726fff0177831651b5",
             files: 8,
             bytes: 249_963_750_848,
@@ -77,10 +78,9 @@ pub(crate) fn matches_catalog_binding(binding: &mayhem_engine::OpenAiCompatibleR
         && IMAGE_REF.split_once('@').map(|(_, digest)| digest) == Some(binding.container_image_digest.as_str())
         && binding.snapshot_manifest_sha256 == profile.manifest_sha256
         && binding.model_snapshot_file_count == profile.files
-        && binding.runtime_recipe_sha256 == profile.recipe_sha256
+        && capacity::matches_recipe(profile.recipe, binding.max_concurrent, &binding.runtime_recipe_sha256)
         && binding.served_context == CONTEXT
         && binding.native_context == 1_048_576
-        && binding.max_concurrent == SLOT_COUNT
         && ["image", "prefix_cache", "tools", "streaming"].iter().all(|cap| binding.capabilities.contains(*cap))
         && binding.server_info_checks.get("/modalities/vision") == Some(&serde_json::Value::Bool(true))
 }
@@ -111,7 +111,7 @@ impl Recipe {
         let profile = snapshot(inputs.public_model_id).context("unknown DeepSeek snapshot")?;
         ensure!(
             self.schema_version == 1
-                && inputs.recipe_sha256 == profile.recipe_sha256
+                && capacity::matches_recipe(profile.recipe, inputs.max_concurrent, inputs.recipe_sha256)
                 && self.public_model_id == inputs.public_model_id,
             "DeepSeek recipe must bind the exact signed public model ID"
         );
@@ -148,12 +148,11 @@ impl Recipe {
             self.server_library_sha256 == SERVER_LIBRARY_DIGEST
                 && self.inference_library_sha256 == INFERENCE_LIBRARY_DIGEST
                 && self.context == CONTEXT
-                && self.max_concurrent == SLOT_COUNT
-                && inputs.max_concurrent == SLOT_COUNT
+                && self.max_concurrent == inputs.max_concurrent
                 && self.fit_target_mib == FIT_TARGET_MIB
                 && self.memory_bytes == MEMORY_BYTES
                 && self.memory_swap_bytes == MEMORY_BYTES,
-            "DeepSeek recipe requires its exact single-slot context, fit and memory limits"
+            "DeepSeek recipe requires its exact per-slot context, fit and memory limits"
         );
         Ok(())
     }
@@ -223,7 +222,7 @@ impl Recipe {
             "--mmproj".into(),
             format!("{model_dir}/{}", self.projector_file),
             "--ctx-size".into(),
-            self.context.to_string(),
+            capacity::context_pool(self.context, self.max_concurrent)?.to_string(),
             "--parallel".into(),
             self.max_concurrent.to_string(),
             "--fit".into(),
@@ -471,7 +470,7 @@ mod tests {
             runtime_id: RUNTIME_ID,
             runtime_revision: BUILD_REVISION,
             container_image_digest: IMAGE_REF.split_once('@').unwrap().1,
-            max_concurrent: SLOT_COUNT,
+            max_concurrent: 1,
             recipe_sha256: RECIPE_SHA256,
             recipe_path: path,
             snapshot_dir: path,
@@ -494,7 +493,7 @@ mod tests {
         let manifest = include_bytes!(
             "../../../../catalog/drafts/deepseek-v4.1-flash-1214-iq2-xxs/snapshot-manifest.json"
         );
-        assert_eq!(sha256_bytes(data), profile.recipe_sha256);
+        assert_eq!(data.as_slice(), profile.recipe);
         assert_eq!(sha256_bytes(manifest), profile.manifest_sha256);
         let files: OpenAiCompatibleSnapshotManifest = serde_json::from_slice(manifest).unwrap();
         assert_eq!(files.files.len(), profile.files as usize);
@@ -506,7 +505,7 @@ mod tests {
             public_model_id: id,
             artifact_repo: profile.repo,
             artifact_revision: profile.revision,
-            recipe_sha256: profile.recipe_sha256,
+            recipe_sha256: &binding.runtime_recipe_sha256,
             snapshot_manifest_sha256: profile.manifest_sha256,
             snapshot_file_count: profile.files,
             snapshot_total_bytes: profile.bytes,
@@ -629,6 +628,36 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn qualified_slots_preserve_context_and_require_exact_recipe_digest() {
+        let root = std::env::temp_dir();
+        let sidecars = BTreeMap::new();
+        for slots in [2, 3] {
+            let mut raw: Value = serde_json::from_slice(RECIPE).unwrap();
+            raw["max_concurrent"] = slots.into();
+            let mut bytes = serde_json::to_vec_pretty(&raw).unwrap();
+            bytes.push(b'\n');
+            let digest = sha256_bytes(&bytes);
+            let variant = recipe(&bytes);
+            let mut signed = inputs(&sidecars);
+            signed.max_concurrent = slots;
+            assert!(variant.validate(&signed).is_err());
+            signed.recipe_sha256 = &digest;
+            variant.validate(&signed).unwrap();
+            let args = variant.create_args(
+                "test", &BTreeMap::new(), &root, &root.join("snapshot"),
+                &root.join("server.so"), &root.join("inference.so"), 32123,
+            ).unwrap();
+            let value = |key| &args[args.iter().position(|v| v == key).unwrap() + 1];
+            assert_eq!(value("--parallel"), &slots.to_string());
+            assert_eq!(value("--ctx-size"), &(CONTEXT * slots).to_string());
+            raw["fit_target_mib"] = 0.into();
+            let changed_hash = sha256_bytes(&serde_json::to_vec_pretty(&raw).unwrap());
+            signed.recipe_sha256 = &changed_hash;
+            assert!(variant.validate(&signed).is_err());
+        }
+    }
+
     #[test]
     fn launch_is_confined_and_uses_the_signed_model_id_and_files() {
         let root = std::env::temp_dir();

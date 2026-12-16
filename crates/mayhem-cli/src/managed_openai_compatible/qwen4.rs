@@ -56,14 +56,13 @@ fn validate(inputs: &ManagedRuntimeInputs<'_>, recipe: &Recipe) -> Result<()> {
         "Qwen4 snapshot must match the signed, reviewed checkpoint"
     );
     ensure!(
-        inputs.recipe_sha256 == QWEN4_GB10_RECIPE_SHA256
+        capacity::matches_recipe(QWEN4_RECIPE, inputs.max_concurrent, inputs.recipe_sha256)
             && recipe.context == CONTEXT
-            && recipe.max_concurrent == QWEN4_GB10_SLOT_COUNT
             && recipe.max_concurrent == inputs.max_concurrent
-            && !recipe.batch_invariant
+            && recipe.batch_invariant == (recipe.max_concurrent > 1)
             && recipe.gpu_memory_utilization == GPU_MEMORY_UTILIZATION
             && recipe.enable_prompt_tokens_details,
-        "Qwen4 requires its exact single-slot GB10 runtime recipe"
+        "Qwen4 requires a matching signed GB10 recipe and batch invariance for concurrent dispatch"
     );
     Ok(())
 }
@@ -234,6 +233,17 @@ mod tests {
         assert!(validate(&inputs, &recipe).is_err());
         recipe.max_concurrent = 2;
         assert!(validate(&inputs, &recipe).is_err());
+        let mut qualified: serde_json::Value = serde_json::from_slice(RECIPE).unwrap();
+        qualified["max_concurrent"] = 2.into();
+        qualified["batch_invariant"] = true.into();
+        let mut data = serde_json::to_vec_pretty(&qualified).unwrap();
+        data.push(b'\n');
+        let hash = sha256_bytes(&data);
+        inputs.recipe_sha256 = &hash;
+        assert!(validate(&inputs, &recipe).is_err());
+        recipe.batch_invariant = true;
+        validate(&inputs, &recipe).unwrap();
+        inputs.recipe_sha256 = QWEN4_GB10_RECIPE_SHA256;
         inputs.max_concurrent = 1;
         recipe.max_concurrent = 1;
         recipe.batch_invariant = true;

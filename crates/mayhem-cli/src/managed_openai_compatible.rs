@@ -16,7 +16,9 @@ const IMAGE: &str =
 pub(crate) const GB10_RUNTIME_ID: &str = "sglang-gb10";
 pub(crate) const GB10_CONTAINER_MEMORY_BYTES: u64 = 112 * 1024 * 1024 * 1024;
 pub(crate) const QWEN4_GB10_RUNTIME_ID: &str = "vllm-qwen4-gb10";
-pub(crate) const QWEN4_GB10_SLOT_COUNT: u32 = 1;
+pub(crate) mod capacity;
+pub(crate) const QWEN4_RECIPE: &[u8] = include_bytes!("../../../catalog/drafts/qwen4-35b-a3b-uncensored/managed-runtime-recipe-v1.json");
+#[cfg(test)]
 pub(crate) const QWEN4_GB10_RECIPE_SHA256: &str =
     "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5";
 pub(crate) mod deepseek;
@@ -402,7 +404,7 @@ pub(crate) fn prepare_managed_runtime(
     )?;
 
     let port = reserve_loopback_port()?;
-    let wrapper = write_launch_wrapper(&managed_root, inputs.public_model_id, port)?;
+    let wrapper = write_launch_wrapper(&managed_root, inputs.public_model_id, port, runtime.scheduler_max_running_requests)?;
     start_owned_runtime(
         &inputs,
         &managed_root,
@@ -654,12 +656,11 @@ fn validate_recipe(
             && runtime.linear_attn_decode_backend == "flashinfer",
         "runtime recipe selects an unsupported launch/security/resource profile"
     );
-    ensure!(
-        runtime.provider_max_concurrent == inputs.max_concurrent
-            && runtime.provider_max_concurrent == 2
-            && runtime.scheduler_max_running_requests == 4,
-        "runtime recipe concurrency differs from the proven two-request provider envelope"
-    );
+    capacity::scheduler(
+        runtime.provider_max_concurrent,
+        inputs.max_concurrent,
+        runtime.scheduler_max_running_requests,
+    )?;
     ensure!(
         runtime.reasoning_default == "xhigh"
             && runtime.reasoning_overrides == ["low", "medium", "xhigh"],
@@ -1338,10 +1339,10 @@ fn plugin_version(root: &Path) -> Option<String> {
         .then(|| versions.remove(0))
 }
 
-fn write_launch_wrapper(root: &Path, model_id: &str, port: u16) -> Result<PathBuf> {
+fn write_launch_wrapper(root: &Path, model_id: &str, port: u16, lanes: u32) -> Result<PathBuf> {
     let model = serde_json::to_string(model_id)?;
     let expected = serde_json::to_string(&qualified_launcher_args())?;
-    let effective = serde_json::to_string(&effective_launcher_args(model_id, port))?;
+    let effective = serde_json::to_string(&effective_launcher_args(model_id, port, lanes))?;
     let script = format!(
         r#"#!/usr/bin/python3
 import os
@@ -1390,7 +1391,7 @@ os.execv("/usr/local/bin/sglang", ["sglang", *args])
     Ok(path)
 }
 
-fn effective_launcher_args(model_id: &str, port: u16) -> Vec<String> {
+fn effective_launcher_args(model_id: &str, port: u16, lanes: u32) -> Vec<String> {
     let mut args = qualified_launcher_args()
         .into_iter()
         .map(str::to_owned)
@@ -1398,6 +1399,7 @@ fn effective_launcher_args(model_id: &str, port: u16) -> Vec<String> {
     for (flag, old, new) in [
         ("--host", "0.0.0.0", "127.0.0.1".to_owned()),
         ("--port", "8001", port.to_string()),
+        ("--max-running-requests", "4", lanes.to_string()),
         ("--served-model-name", "pennyroyal", model_id.to_owned()),
         (
             "--default-chat-template-kwargs",
@@ -2172,7 +2174,7 @@ mod tests {
     fn service_profile_is_digest_only_loopback_and_has_no_catalog_command_surface() {
         let root = std::env::temp_dir().join(format!("mayhem-wrapper-{}", random_hex(8).unwrap()));
         fs::create_dir(&root).unwrap();
-        let wrapper_path = write_launch_wrapper(&root, "Qwen/Qwen3.8-Flash-Next", 32123).unwrap();
+        let wrapper_path = write_launch_wrapper(&root, "Qwen/Qwen3.8-Flash-Next", 32123, 4).unwrap();
         let wrapper = fs::read_to_string(&wrapper_path).unwrap();
         assert!(wrapper.contains("if args != expected:"));
         assert!(wrapper.contains("replace(\"--host\", \"0.0.0.0\", \"127.0.0.1\")"));
@@ -2238,7 +2240,9 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let effective = effective_launcher_args("Qwen/Qwen3.8-Flash-Next", 32123);
+        let effective = effective_launcher_args("Qwen/Qwen3.8-Flash-Next", 32123, 4);
+        let variant = effective_launcher_args("Qwen/Qwen3.8-Flash-Next", 32123, 6);
+        assert!(variant.windows(2).any(|p| p == ["--max-running-requests", "6"]));
 
         assert_eq!(
             effective.last().map(String::as_str),

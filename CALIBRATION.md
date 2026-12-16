@@ -103,6 +103,25 @@ The retained `.29` technical calibration records:
   `max_num_batched_tokens=2048`. The retained concurrency proof SHA-256 is
   `3fbab1e8f6fed5d8b5e393e958edebef20544346d07ae66a0d68a7c8e59114fd`.
 
+### Managed runtime session capacity
+
+An approved runtime recipe declares the engine capacity. Each additional
+execution mode needs its own signed concurrency evidence, policy and canary
+set. Keep the existing model ID, artifact root, price schedule and market.
+Use the mode's own recipe sidecar and digest. Select it with
+`--execution-mode <mode>`. Operators can reduce admission with
+`--max-sessions`. Raising that value alone cannot expand the signed limit.
+
+For each mode, verify every slot at the advertised context concurrently.
+Use distinct prompts, compare greedy output alone and under overlap, verify
+cache usage and cancellation, and record peak device and host memory. Check
+the active request metric during the run. Keep unqualified modalities
+exclusive. A llama.cpp recipe specifies context per sequence. Core sets the
+total context to the checked product of context and slots, then verifies
+both values in the live server properties. For shared schedulers verify the
+running-request and token budgets separately. Keep the original one-slot
+recipe when an overlapping batch changes the deterministic reference.
+
 Concurrency is an explicit signed opt-in, not a model-wide assumption. The
 generation execution profile is bound to artifact root
 `36abadf4a7aa1ac3b60abc57bda718c3329cf3ad69fb9dfca13a5384c32c6f11`,
