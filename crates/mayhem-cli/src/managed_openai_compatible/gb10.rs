@@ -227,14 +227,16 @@ pub(super) fn prepare(
 }
 
 pub(super) fn image_preflight(docker: &Path, image_ref: &str) -> Result<()> {
+    verify_docker(docker, &["29.1.3", "29.6.2"])?;
+    verify_registry_image(docker, image_ref)
+}
+
+pub(super) fn verify_docker(docker: &Path, versions: &[&str]) -> Result<()> {
     let version = docker_text(docker, &["version", "--format", "{{.Server.Version}}"])?;
-    // Both engines were qualified with the same pinned image, explicit seccomp
-    // profile, non-root identity and cgroup controls. Do not accept untested
-    // engines merely because they are newer or share a major version.
     ensure!(
-        matches!(version.trim(), "29.1.3" | "29.6.2"),
-        "GB10 managed runtime requires qualified Docker 29.1.3 or 29.6.2 (found {})",
-        version.trim()
+        versions.contains(&version.trim()),
+        "GB10 managed runtime requires qualified Docker {} (found {})",
+        versions.join(" or "), version.trim()
     );
     let info: serde_json::Value =
         serde_json::from_str(&docker_text(docker, &["info", "--format", "{{json .}}"])?)?;
@@ -245,6 +247,10 @@ pub(super) fn image_preflight(docker: &Path, image_ref: &str) -> Result<()> {
             && info["SwapLimit"] == true,
         "GB10 Docker cgroup v2 memory/swap controls are unavailable"
     );
+    Ok(())
+}
+
+pub(super) fn verify_registry_image(docker: &Path, image_ref: &str) -> Result<()> {
     // GPU device requests are supported by Docker without a named NVIDIA
     // runtime. The owned GPU container and native preflight prove GPU access.
     if docker_text(

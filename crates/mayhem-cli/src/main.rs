@@ -66354,7 +66354,7 @@ fn validate_managed_openai_hardware(
     hardware: &HardwareReport,
     runtime: &mayhem_engine::OpenAiCompatibleRuntimeBinding,
 ) -> Result<()> {
-    if matches!(runtime.runtime_id.as_str(), managed_openai_compatible::GB10_RUNTIME_ID | managed_openai_compatible::QWEN4_GB10_RUNTIME_ID) {
+    if matches!(runtime.runtime_id.as_str(), managed_openai_compatible::GB10_RUNTIME_ID | managed_openai_compatible::QWEN4_GB10_RUNTIME_ID | managed_openai_compatible::infernix::RUNTIME_ID) {
         ensure!(
             hardware.host.os == "linux"
                 && matches!(hardware.host.arch.as_str(), "aarch64" | "arm64"),

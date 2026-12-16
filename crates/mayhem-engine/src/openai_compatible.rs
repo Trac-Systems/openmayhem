@@ -164,7 +164,7 @@ impl OpenAiCompatibleRuntimeBinding {
         // The vLLM version endpoint attests a build string only. For this
         // engine Core must also own the container launched from the signed recipe.
         self.lifecycle == OpenAiCompatibleLifecycle::ManagedOrVerifiedAttach
-            && !matches!(self.implementation.as_str(), "vllm" | "llama.cpp")
+            && !matches!(self.implementation.as_str(), "vllm" | "llama.cpp" | "infernix")
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -245,7 +245,22 @@ impl OpenAiCompatibleRuntimeBinding {
                 ));
             }
         }
-        if matches!(self.implementation.as_str(), "vllm" | "llama.cpp") {
+        if self.implementation == "infernix" {
+            let checks = &self.server_info_checks;
+            let context = u64::from(self.served_context);
+            let slots = u64::from(self.max_concurrent);
+            if checks.get("/version").and_then(Value::as_str) != Some(self.implementation_version.as_str())
+                || checks.get("/model").and_then(Value::as_str) != Some(self.served_model.as_str())
+                || checks.get("/context").and_then(Value::as_u64) != Some(context)
+                || checks.get("/slots").and_then(Value::as_u64) != Some(slots)
+                || checks.get("/kv_tokens").and_then(Value::as_u64) != Some(slots * context)
+                || checks.get("/prefix_cache") != Some(&Value::Bool(true))
+                || !self.capabilities.contains("prefix_cache")
+            {
+                return Err(invalid("Infernix requires signed build, model, full context per slot and prefix cache checks"));
+            }
+        }
+        if matches!(self.implementation.as_str(), "vllm" | "llama.cpp" | "infernix") {
             if self.served_context == 0 || self.served_context > self.native_context {
                 return Err(invalid(
                     "served context must be positive and within the checkpoint native context",
@@ -1388,10 +1403,6 @@ fn generate(
     request.validate_sampling()?;
     cancellation.check()?;
     let _permit = loaded.gate.acquire(cancellation)?;
-    let mut request = request;
-    if loaded.runtime.implementation == "vllm" {
-        normalize_vllm_reasoning_history(&mut request.messages)?;
-    }
     let native_usage = mayhem_proto::is_native_deepseek_v41(&loaded.runtime.served_model);
     let body = generation_request_body(&loaded.runtime, request)?;
     let non_reasoning_kwargs = loaded
@@ -2056,7 +2067,22 @@ fn generation_request_body(
     runtime: &OpenAiCompatibleRuntimeBinding,
     request: GenerateRequest,
 ) -> Result<Value> {
+    let mut request = request;
+    if matches!(runtime.implementation.as_str(), "vllm" | "infernix") {
+        normalize_vllm_reasoning_history(&mut request.messages)?;
+    }
     let mut body = chat_request_body(&runtime.served_model, request)?;
+    if runtime.implementation == "infernix" {
+        // The public off level is called none by the engine. Pass both
+        // tokenization and generation through the same normalization.
+        for pointer in ["/reasoning_effort", "/chat_template_kwargs/reasoning_effort"] {
+            if let Some(value) = body.pointer_mut(pointer) {
+                if value.as_str() == Some("off") {
+                    *value = json!("none");
+                }
+            }
+        }
+    }
     if mayhem_proto::is_native_deepseek_v41(&runtime.served_model) {
         if runtime.implementation != "llama.cpp"
             || runtime.runtime_id != DEEPSEEK_RUNTIME_ID
@@ -2073,7 +2099,7 @@ fn generation_request_body(
 }
 
 fn chat_request_body(model: &str, request: GenerateRequest) -> Result<Value> {
-    let qwen4 = model == mayhem_proto::QWEN4_NATIVE_MODEL_ID;
+    let qwen4 = mayhem_proto::is_native_qwen4(model);
     let messages = if request.messages.is_empty() {
         vec![json!({"role": "user", "content": request.prompt})]
     } else {
@@ -2312,6 +2338,11 @@ fn tokenize_generation_request(
 ) -> Result<Tokenization> {
     let tokenization = if loaded.runtime.implementation == "llama.cpp" {
         tokenize_llama_chat(&loaded, request)?
+    } else if loaded.runtime.implementation == "infernix" {
+        // Include tool schemas, history, media and template controls exactly
+        // as generated. The owned runtime supplies IDs from its own renderer.
+        let body = generation_request_body(&loaded.runtime, request.clone())?;
+        post_tokenize(&loaded, "v1/tokenize", body)?
     } else if loaded.runtime.implementation == "vllm" && !request.messages.is_empty() {
         let body = vllm_chat_tokenize_body(&loaded.runtime.served_model, request)?;
         post_tokenize(&loaded, "tokenize", body)?
@@ -3027,6 +3058,49 @@ mod tests {
             json!(binding.served_context),
         );
         assert!(binding.validate().is_err());
+    }
+
+    #[test]
+    fn infernix_rendering_keeps_chat_history_tools_and_thinking_consistent() {
+        let binding: OpenAiCompatibleRuntimeBinding = serde_json::from_slice(include_bytes!(
+            "../../../catalog/drafts/qwen4-35b-a3b-infernix/runtime-binding.bootstrap.json"
+        )).unwrap();
+        binding.validate().unwrap();
+        assert!(!binding.allows_verified_attach());
+        for control in ["/slots", "/model", "/version", "/context", "/kv_tokens", "/prefix_cache"] {
+            let mut other = binding.clone();
+            other.server_info_checks.remove(control);
+            assert!(other.validate().is_err(), "{control}");
+        }
+        let mut request = GenerateRequest::new("unused");
+        request.messages = vec![
+            json!({"role":"user","content":"look up a marker"}),
+            json!({"role":"assistant","content":null,"reasoning_content":"checking",
+                "tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call_1","content":"ready"}),
+        ];
+        request.grammar = Some(GrammarSpec::ToolCall {
+            tools: vec![ToolSpec::new("lookup", json!({"type":"object"}))],
+        });
+        request.speciality_parameters.push(crate::GenerateSpecialityParameter {
+            name: "reasoning_effort".into(),
+            level: "off".into(),
+            max_reasoning_tokens: None,
+            target: crate::GenerateSpecialityTarget::ChatTemplateKwarg,
+            native_path: "reasoning_effort".into(),
+            value: json!("off"),
+        });
+        let body = generation_request_body(&binding, request.clone()).unwrap();
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "none");
+        assert_eq!(body["messages"][1]["reasoning"], "checking");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+        assert_eq!(body["tools"][0]["function"]["name"], "lookup");
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        let mut vllm = binding.clone();
+        vllm.implementation = "vllm".into();
+        vllm.served_model = mayhem_proto::QWEN4_NATIVE_MODEL_ID.into();
+        let other = generation_request_body(&vllm, request).unwrap();
+        assert_eq!(other["chat_template_kwargs"]["reasoning_effort"], "off");
     }
 
     #[test]

@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "source": "huggingface",
+  "repo": "rororova/DGX-Spark-Qwen4-35B-A3B-Uncensored-Fast-HighQuality",
+  "source_revision": "01f405c375201c94986ce801789b2324d460a3cb",
+  "canonical_hf_revision": "01f405c375201c94986ce801789b2324d460a3cb",
+  "total_bytes": 43635587670,
+  "files": [
+    {
+      "path": "LICENSE",
+      "size": 11544,
+      "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a",
+      "hf_oid": "f938136e3adacfd92be087f6e113b5d6d97f678f",
+      "hf_oid_kind": "git_blob_sha1"
+    },
+    {
+      "path": "NOTICE",
+      "size": 1086,
+      "sha256": "afc7e08b84d0633eccd867e05a3aa91131808fd414f01982f40c0576e4763d7a",
+      "hf_oid": "8c091e997ae5359bb3810402c1e558f4e96a0bc3",
+      "hf_oid_kind": "git_blob_sha1"
+    },
+    {
+      "path": "Qwen4-35B-A3B-Uncensored-nvfp4-Infernix.ngram",
+      "size": 20480462848,
+      "sha256": "6f1d706b4b57baf30432e64c402313d12be5a30c4c52c3f91f1f48b97b700372",
+      "hf_oid": "6f1d706b4b57baf30432e64c402313d12be5a30c4c52c3f91f1f48b97b700372",
+      "hf_oid_kind": "sha256"
+    },
+    {
+      "path": "Qwen4-35B-A3B-Uncensored-q8all-Infernix-00001-of-00001.infernix",
+      "size": 23155112192,
+      "sha256": "b9358900906a9a8b41ff0cbace63e88fa99f8de9ca28365dfce42e7c98458bbd",
+      "hf_oid": "b9358900906a9a8b41ff0cbace63e88fa99f8de9ca28365dfce42e7c98458bbd",
+      "hf_oid_kind": "sha256"
+    }
+  ]
+}

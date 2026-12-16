@@ -5283,6 +5283,20 @@ fn validate_artifact_with_engine_policy(
         }
     }
     let qwen4_runtime = artifact.openai_compatible.as_ref();
+    use crate::managed_openai_compatible::infernix;
+    if model_id.eq_ignore_ascii_case(mayhem_proto::QWEN4_INFERNIX_MODEL_ID)
+        || qwen4_runtime.is_some_and(|b| b.runtime_id == infernix::RUNTIME_ID || b.implementation == "infernix")
+    {
+        if model_id != mayhem_proto::QWEN4_INFERNIX_MODEL_ID
+            || name != "q8all" || artifact.engine != "openai-compatible"
+            || !qwen4_runtime.is_some_and(infernix::matches_catalog_binding)
+            || !artifact.sidecars.get("infernix_server").is_some_and(|file| {
+                infernix::matches_server(file.weights_bytes, &file.source_sha256)
+            })
+        {
+            errors.push(format!("{model_id}/{name} requires the signed Qwen4 Infernix checkpoint, engine, cache and slot profile"));
+        }
+    }
     let is_qwen4_model = model_id.eq_ignore_ascii_case(QWEN4_GB10_MODEL_ID);
     if is_qwen4_model
         || qwen4_runtime.is_some_and(|binding| binding.runtime_id == QWEN4_GB10_RUNTIME_ID)
@@ -5755,7 +5769,12 @@ fn validate_artifact_with_engine_policy(
                         profile.dtype
                     ));
                 }
-                let expected_bits = vllm_kv_cache_expected_bits(&profile.dtype);
+                let expected_bits = if artifact.openai_compatible.as_ref()
+                    .is_some_and(|binding| binding.implementation == "infernix") {
+                    (profile.dtype == "int8").then_some(8)
+                } else {
+                    vllm_kv_cache_expected_bits(&profile.dtype)
+                };
                 match expected_bits {
                     Some(bits) if bits == profile.bits => {}
                     Some(bits) => errors.push(format!(

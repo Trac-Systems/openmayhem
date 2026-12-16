@@ -501,6 +501,15 @@ weights. A green local start is not sufficient proof for a new provider;
 verify its selected rails and payout bindings, route visibility, paid request,
 usage, and final receipt.
 
+## Qwen4 35B-A3B Uncensored with Infernix
+
+Core v0.2.327 adds the GB10 runtime for `rororova/Qwen4-35B-A3B-Uncensored`.
+Its native artifact is `q8all`. Each session shares 262,144 tokens between
+input and output. Check the signed profile and live provider slots before
+scheduling concurrent work. The managed server handles chat templates,
+tokenization, tools, streaming and prefix caching. See the
+[Infernix runtime and calibration notes](catalog/drafts/qwen4-35b-a3b-infernix/README.md).
+
 ## Qwen4 35B-A3B Uncensored NVFP4
 
 Core v0.2.317 supports the native model `KitaniAI/Qwen4-35B-A3B-Uncensored`. The retail API uses `kitaniai/qwen4-35b-a3b-uncensored`. The GB10 recipe serves **one concurrent request with a 262,144-token context**, shared between input and output. The checkpoint's positional limit is larger. Overlapping requests changed greedy output on this runtime, so the signed recipe uses a single slot.

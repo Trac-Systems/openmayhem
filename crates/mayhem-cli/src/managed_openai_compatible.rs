@@ -23,6 +23,7 @@ pub(crate) const QWEN4_GB10_RECIPE_SHA256: &str =
     "58269288c334a65099aec95e842fb59ed826f79c39efa93d70118b624f7d0fc5";
 pub(crate) mod deepseek;
 mod gb10;
+pub(crate) mod infernix;
 mod qwen4;
 mod recovery;
 pub(crate) use recovery::recover_abandoned_runtime;
@@ -54,6 +55,7 @@ const PLE_READER_WHEEL_SHA256: &str =
 pub(crate) enum ManagedRuntimeRecipeV1 {
     Gb10SglangV1(gb10::Recipe),
     Gb10Qwen4VllmV1(qwen4::Recipe),
+    Gb10InfernixV1(infernix::Recipe),
     RtxDeepseekV41LlamaCppV1(deepseek::Recipe),
     PennyroyalFlashNextFrspecV1 {
         schema_version: u32,
@@ -287,6 +289,7 @@ pub(crate) fn prepare_managed_runtime(
     let recipe = match recipe {
         ManagedRuntimeRecipeV1::Gb10SglangV1(recipe) => return gb10::prepare(inputs, recipe),
         ManagedRuntimeRecipeV1::Gb10Qwen4VllmV1(recipe) => return qwen4::prepare(inputs, recipe),
+        ManagedRuntimeRecipeV1::Gb10InfernixV1(recipe) => return infernix::prepare(inputs, recipe),
         ManagedRuntimeRecipeV1::RtxDeepseekV41LlamaCppV1(recipe) => {
             return deepseek::prepare(inputs, recipe);
         }

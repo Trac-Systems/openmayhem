@@ -1,0 +1,147 @@
+diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
+index 623f56e..baf7d09 100644
+--- a/src/serve/generation_service.cpp
++++ b/src/serve/generation_service.cpp
+@@ -563 +563,2 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
+-                                           std::function<bool()> is_cancelled) const {
++                                           std::function<bool()> is_cancelled,
++                                           std::vector<infernix::TokenId>* ids_out) const {
+@@ -586,2 +587,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
+-        const int prompt_tokens =
+-            static_cast<int>(engine_->count_tokens(std::move(input), control));
++        int prompt_tokens;
++        if (ids_out == nullptr) {
++            prompt_tokens = static_cast<int>(engine_->count_tokens(std::move(input), control));
++        } else {
++            auto prepared = engine_->prepare(std::move(input), control);
++            const auto ids = prepared.token_ids();
++            if (ids.size() != prepared.summary().prompt_tokens || ids.size() > engine_->options().max_context) {
++                throw std::invalid_argument("unrepresentable prompt token span");
++            }
++            ids_out->assign(ids.begin(), ids.end());
++            prompt_tokens = static_cast<int>(ids.size());
++        }
+diff --git a/src/serve/generation_service.h b/src/serve/generation_service.h
+index 3043c1d..4581e8e 100644
+--- a/src/serve/generation_service.h
++++ b/src/serve/generation_service.h
+@@ -172 +172,2 @@ public:
+-                                                  std::function<bool()> is_cancelled = {}) const = 0;
++                                                  std::function<bool()> is_cancelled = {},
++                                                  std::vector<infernix::TokenId>* ids_out = nullptr) const = 0;
+@@ -254 +255,2 @@ public:
+-                                          std::function<bool()> is_cancelled = {}) const override;
++                                          std::function<bool()> is_cancelled = {},
++                                          std::vector<infernix::TokenId>* ids_out = nullptr) const override;
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+index 99c7350..3faba5a 100644
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -1,0 +2 @@
++#include "infernix/kv_format.h"
+@@ -538,0 +540,21 @@ void HttpServer::register_routes() {
++    server_.Get("/server_info", [this](const httplib::Request&, httplib::Response& res) {
++        if (service_ == nullptr || !service_->is_available()) {
++            res.status = 503;
++            return;
++        }
++        const auto& o = service_->engine_options();
++        const nlohmann::json info{
++            {"version", "90a49a5-om1"},
++            {"model", public_model_id_},
++            {"context", o.max_context},
++            {"slots", o.max_concurrency},
++            {"kv_tokens", o.kv_capacity.mode == KvCapacityMode::Explicit ? o.kv_capacity.explicit_tokens : 0U},
++            {"kv_cache_dtype", infernix::kv_cache_cli_name(o.kv_cache)},
++            {"prefix_cache", o.context_cache.enabled},
++            {"vision", o.enable_vision},
++            {"speculation", product::speculative_backend_name(o.speculative.backend)},
++        };
++        res.set_content(info.dump(), "application/json");
++    });
++    server_.Post(api_route_pattern("/tokenize"),
++                 [this](const httplib::Request& req, httplib::Response& res) { handle_tokenize(req, res); });
+diff --git a/src/serve/http_server.h b/src/serve/http_server.h
+index a085c7b..5651ff4 100644
+--- a/src/serve/http_server.h
++++ b/src/serve/http_server.h
+@@ -106,0 +107 @@ private:
++    void handle_tokenize(const httplib::Request& req, httplib::Response& res);
+diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
+index cf20dd9..eaa4d6e 100644
+--- a/src/serve/openai_chat_http.cpp
++++ b/src/serve/openai_chat_http.cpp
+@@ -5,0 +6 @@
++#include "serve/request_validation.h"
+@@ -24,0 +26,36 @@ std::string sse_error_event(const ApiError& error) {
++// Local provider accounting. Render the same chat and tool template as generation.
++void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response& res) {
++    try {
++        RequestLimits limits;
++        limits.default_max_tokens = options_.default_max_tokens;
++        const auto body = parse_json_body(req);
++        std::vector<infernix::TokenId> ids;
++        if (body.contains("prompt")) {
++            if (body.contains("messages") || !body.at("prompt").is_string() ||
++                !body.contains("model") || !body.at("model").is_string() ||
++                body.at("model").get<std::string>() != public_model_id_) {
++                bad_request("specify the active model and one text prompt", "prompt");
++            }
++            const auto text = body.at("prompt").get<std::string>();
++            if (text.size() > 8ULL * options_.max_context) { bad_request("text exceeds tokenization limit", "prompt"); }
++            ids = service_->tokenize_text(text);
++            if (ids.size() > options_.max_context) { bad_request("context exceeded", "prompt"); }
++        } else {
++            auto chat = parse_chat_completion_request(body, limits);
++            chat.model = resolve_openai_model(chat.model, public_model_id_, false);
++            if (options_.restore_tool_reasoning) {
++                (void)reasoning_store_.restore(chat.generation.messages);
++            }
++            (void)service_->count_prompt_tokens(
++                chat.generation, [&req] { return client_disconnected(req); }, &ids);
++        }
++        res.set_header("Cache-Control", "no-store");
++        res.set_content(nlohmann::json{{"tokens", ids}}.dump(), "application/json");
++    } catch (const ApiException& exception) {
++        write_openai_error(res, exception.error());
++    } catch (const std::exception&) {
++        res.status = 500;
++        res.set_content(R"({"error":{"message":"tokenization failed"}})", "application/json");
++    }
++}
++
+diff --git a/tests/test_http_stream_refusals.cpp b/tests/test_http_stream_refusals.cpp
+index a742d12..a0038ff 100644
+--- a/tests/test_http_stream_refusals.cpp
++++ b/tests/test_http_stream_refusals.cpp
+@@ -63 +63 @@ public:
+-    std::vector<infernix::TokenId> tokenize_text(std::string_view) const override { return {}; }
++    std::vector<infernix::TokenId> tokenize_text(std::string_view) const override { return {7, 8}; }
+@@ -78 +78,3 @@ public:
+-                            std::function<bool()>) const override {
++                            std::function<bool()>,
++                            std::vector<infernix::TokenId>* ids) const override {
++        if (ids) { ids->assign(request.tools.empty() ? 10 : 20, 42); }
+@@ -272,0 +275,22 @@ int main() try {
++    const auto identity = client.Get("/server_info");
++    failures += check(identity && identity->status == 200 &&
++        Json::parse(identity->body, nullptr, false).value("model", "") == kModel, "runtime identity");
++    auto post = [&](Json body) { return client.Post("/v1/tokenize", body.dump(), "application/json"); };
++    auto plain = post({{"model", kModel}, {"prompt", "test"}});
++    failures += check(plain && plain->status == 200 &&
++        Json::parse(plain->body)["tokens"] == Json::array({7,8}), "plain tokens");
++    auto wrong = post({{"model", "different"}, {"prompt", "test"}});
++    failures += check(wrong && wrong->status == 400, "reject another model");
++    Json turn{{"model", kModel}, {"messages", Json::array({Json{{"role","user"}, {"content","hello"}}})}};
++    auto chat = post(turn);
++    failures += check(chat && chat->status == 200 &&
++        Json::parse(chat->body)["tokens"].size() == 10, "rendered tokens");
++    turn["tools"] = Json::array({Json{{"type","function"}, {"function", Json{{"name","lookup"},
++        {"parameters", Json{{"type","object"}}}}}}});
++    auto tools = post(turn);
++    failures += check(tools && tools->status == 200 &&
++        Json::parse(tools->body)["tokens"].size() == 20, "rendered tool tokens");
++    turn["prompt"] = "ambiguous";
++    auto both = post(turn);
++    failures += check(both && both->status == 400, "reject ambiguous input");
++

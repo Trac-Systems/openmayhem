@@ -1,0 +1,13 @@
+This repository contains a quantized conversion of OpenUncensored/Qwen4-35B-A3B-Uncensored
+(https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored), itself a modification of
+Qwen/Qwen4-35B-A3B (https://huggingface.co/Qwen/Qwen4-35B-A3B), for the Infernix inference engine.
+All three are licensed under the Apache License 2.0 (LICENSE). The NVFP4 expert weights come from
+RadixArk/Qwen4-35B-A3B-NVFP4 (https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), Apache License 2.0.
+
+Changes made: RadixArk's NVFP4 checkpoint with the 78 tensors changed by the OpenUncensored edit replaced
+(52 BF16 residual writers copied from the OpenUncensored BF16 release; the routed-expert down_proj of the
+26 edited layers re-quantized to NVFP4 with a per-block MSE scale search), then converted to the Infernix v3
+format with recipe qwen4_q8all (custom, see recipes/), engine commit 90a49a5 of
+https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10. See the *.conversion.json report.
+
+The scripts (install.sh, serve.sh, docker/, tools/, recipes/) are under the MIT License (LICENSE-scripts).

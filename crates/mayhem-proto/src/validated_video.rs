@@ -7,6 +7,12 @@ use serde_json::Value;
 
 pub const QWEN4_NATIVE_MODEL_ID: &str = "KitaniAI/Qwen4-35B-A3B-Uncensored";
 
+pub const QWEN4_INFERNIX_MODEL_ID: &str = "rororova/Qwen4-35B-A3B-Uncensored";
+
+pub fn is_native_qwen4(model: &str) -> bool {
+    matches!(model, QWEN4_NATIVE_MODEL_ID | QWEN4_INFERNIX_MODEL_ID)
+}
+
 pub const DEEPSEEK_V41_NATIVE_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 
 pub const DEEPSEEK_V41_1214_NATIVE_MODEL_ID: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
@@ -17,7 +23,7 @@ pub fn is_native_deepseek_v41(model: &str) -> bool {
 }
 
 pub fn uses_inline_mp4_frame_count(model: &str) -> bool {
-    model == QWEN4_NATIVE_MODEL_ID || is_native_deepseek_v41(model)
+    is_native_qwen4(model) || is_native_deepseek_v41(model)
 }
 
 type Mp4Result<T> = Result<T, &'static str>;

@@ -27,7 +27,7 @@ pub use validated_image::{image_reference_metadata, ImageReferenceMetadata};
 pub use validated_video::{
     is_native_deepseek_v41, uses_inline_mp4_frame_count, validated_inline_mp4_video,
     DEEPSEEK_V41_NATIVE_MODEL_ID, DEEPSEEK_V41_1214_NATIVE_MODEL_ID,
-    validated_inline_mp4_video as validated_qwen4_inline_video, QWEN4_NATIVE_MODEL_ID,
+    validated_inline_mp4_video as validated_qwen4_inline_video, is_native_qwen4, QWEN4_INFERNIX_MODEL_ID, QWEN4_NATIVE_MODEL_ID,
 };
 mod reservation_close;
 pub use reservation_close::{

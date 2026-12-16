@@ -1,0 +1,24 @@
+{
+  "kind": "gb10_infernix_v1",
+  "schema_version": 1,
+  "public_model_id": "rororova/Qwen4-35B-A3B-Uncensored",
+  "artifact": {
+    "repo": "rororova/DGX-Spark-Qwen4-35B-A3B-Uncensored-Fast-HighQuality",
+    "revision": "01f405c375201c94986ce801789b2324d460a3cb",
+    "snapshot_manifest_sidecar": "snapshot_manifest",
+    "snapshot_manifest_sha256": "47352fe874e0086b9e410d989681922db0886e37b63cd87250e7ed777970abae",
+    "file_count": 4,
+    "total_bytes": 43635587670
+  },
+  "container_image": "vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
+  "build_revision": "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6",
+  "context": 262144,
+  "max_concurrent": 2,
+  "server": {
+    "bytes": 604157024,
+    "sha256": "706b8605f3870cf4e0a8a3e54135da366b74353d065dcf8335a0aee8e6393d2c"
+  },
+  "kv_dtype": "int8",
+  "host_context_mib": 4096,
+  "prefill_chunk": 16384
+}
