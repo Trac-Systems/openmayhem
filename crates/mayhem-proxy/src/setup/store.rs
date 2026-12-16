@@ -51,6 +51,7 @@ impl Store {
             admission: None,
             publication: None,
             retired_run: None,
+            context_from: None,
             probe_allowance: None,
         };
         guard.write(&record)?;
@@ -70,6 +71,11 @@ impl Store {
         let mut record = guard.read()?.ok_or(Error::Missing)?;
         if record.publication.as_ref().is_some_and(|p| !p.complete()) {
             return Err(Error::PublicationRecovery);
+        }
+        if record.context_from.is_some() {
+            return Err(Error::Context(
+                "finish or cancel the pending context change with setup context first",
+            ));
         }
         // A setup ID cannot be transferred to another wallet or network.
         require(

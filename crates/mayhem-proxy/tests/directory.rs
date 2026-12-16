@@ -427,6 +427,31 @@ fn sparse_filters_have_bounded_empty_pages_and_eventually_reach_the_end() {
 }
 
 #[test]
+fn superseded_membership_removes_old_slots_even_before_explicit_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Catalog::open(dir.path().join("catalog"), identity()).unwrap();
+    let all = rows("Model", "other", 1, false);
+    let old = ids(&all)[0].clone();
+    hydrate(&c, all.clone());
+    let mut changed = all
+        .iter()
+        .find(|row| row.key.contains("/memberships/"))
+        .unwrap()
+        .clone();
+    let next = changed.value["revision"].as_u64().unwrap() + 1;
+    changed.value["member"]["revision"] = json!(next);
+    changed.value["revision"] = json!(next);
+    apply(&c, vec![changed]);
+    let read = c.read().unwrap();
+    assert!(read
+        .proxy_offers(&Browse::default(), None, 100, 10001)
+        .unwrap()
+        .entries
+        .is_empty());
+    assert!(!read.proxy_offer(&old, 10001).unwrap().unwrap().active);
+}
+
+#[test]
 fn deletion_and_withdrawal_remove_list_rows_but_keep_exact_historical_inspection() {
     let dir = tempfile::tempdir().unwrap();
     let c = Catalog::open(dir.path().join("catalog"), identity()).unwrap();

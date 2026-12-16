@@ -335,6 +335,11 @@ impl CatalogRead {
             now_ms,
         )
         .is_ok();
+        // Old slots stay in the authenticated history for reconciliation.
+        // Never pair one with a newer membership in buyer discovery.
+        let active = row["active"] == true
+            && member_row["active"] == true
+            && offer.membership_revision == membership.revision;
         Ok(Some(PublishedOffer {
             id: id.into(),
             lane: "proxy",
@@ -342,7 +347,7 @@ impl CatalogRead {
             membership,
             offer,
             digest,
-            active: row["active"] == true && member_row["active"] == true,
+            active,
             catalog_eligible: eligible,
             catalog_observed_at_ms: self.status().committed.and_then(|s| s.observed_at_ms),
             operator_verification: "unknown",

@@ -721,7 +721,11 @@ impl Flow {
             } => {
                 let plan = store.publication_plan(expected_revision, offers_only)?;
                 require(plan.plan_digest == plan_digest)?;
-                let permit = if offers_only {
+                let permit = if offers_only
+                    || !matches!(
+                        plan.operations[0].action,
+                        ProxyAction::CreateMarket { .. } | ProxyAction::JoinMarket { .. }
+                    ) {
                     None
                 } else {
                     let guard = store::Guard::open(&self.config.directory)?;

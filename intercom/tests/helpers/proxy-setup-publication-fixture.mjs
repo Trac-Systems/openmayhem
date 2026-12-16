@@ -5,6 +5,8 @@ import { createServer } from 'node:http';
 import crypto from 'node:crypto';
 import b4a from 'b4a';
 import { familyAdminFixture } from './proxy-family-admin-fixture.mjs';
+import { withProxyDiscoveryWrites } from '../../contract/proxy-discovery.js';
+import { createProxyDiscovery } from '../../features/mayhem/proxy-discovery.js';
 import { createProxyCanonicalSnapshot } from '../../features/mayhem/proxy-canonical-view.js';
 import { readProxyOfferState } from '../../features/mayhem/proxy-offer-state.js';
 import { proxySettlementPolicyDigest } from '../../contract/proxy-finance.js';
@@ -15,6 +17,7 @@ import { CONTRACT_VERSION } from '../../contract/contract.js';
 
 const cleanup = [], f = await familyAdminFixture({ after: fn => cleanup.push(fn) });
 const snapshot = createProxyCanonicalSnapshot(f.peer, CONTRACT_VERSION);
+const discover = createProxyDiscovery(f.peer, CONTRACT_VERSION);
 let configured = false, submissions = 0, permits = 0, hideAfterSubmit = false, hidden = false, corrupt = false;
 const server = createServer(async (request, response) => {
   const reply = (status, body) => { response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify(body)); };
@@ -25,12 +28,17 @@ const server = createServer(async (request, response) => {
     if (request.url === '/fixture/configure') {
       if (configured) throw new Error('fixture already configured'); configured = true;
       const market = body.market;
+      // The isolated base has a new bootstrap. Project its config into the
+      // public catalog too, as a real registry configuration write does.
+      for (const { key, value } of withProxyDiscoveryWrites([{ key: 'proxy/v1/config', value: f.config }])) {
+        await f.storage.put(key, value);
+      }
       for (const action of [
         { kind: 'set_family', family_id: market.model.family_id, label: 'Synthetic setup family', enabled: true },
         { kind: 'set_metering', policy_hash: market.metering.policy_hash, policy: { enabled: true, units: market.metering.units } },
         ...market.endpoints.map(endpoint => ({ kind: 'set_endpoint', contract_hash: endpoint.contract_hash, policy: {
           enabled: true, endpoint: endpoint.endpoint, family: market.family, max_context: 262144,
-          ctx_brackets: [...new Set(body.offers.map(offer => offer.ctx_bracket))].sort(),
+          ctx_brackets: [...new Set([...body.offers.map(offer => offer.ctx_bracket), 'ctx65536', 'ctx524288'])].sort(),
           outcome_classes: [...new Set(body.offers.map(offer => offer.outcome_class))].sort(),
         } })),
       ]) { const result = await f.policy(action); if (result.ok !== true) throw new Error('fixture policy rejected'); }
@@ -62,6 +70,11 @@ const server = createServer(async (request, response) => {
       }
       await f.base.append({type:'seed',entries}); await f.base.update();
       return reply(200,{ready:true});
+    }
+    if (request.url === '/v1/proxy/discovery') {
+      if (hidden) return reply(503, {});
+      return reply(200, await discover({ query: body.query, requester: f.admin.publicKey,
+        request_nonce: crypto.randomBytes(32).toString('hex') }));
     }
     if (request.url === '/v1/proxy/offer-state') {
       if (hidden) return reply(503, {});

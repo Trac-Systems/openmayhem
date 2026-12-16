@@ -117,6 +117,12 @@ mayhem provider proxy setup list --home "$MAYHEM_HOME"
 mayhem provider proxy setup wizard --name my-model --home "$MAYHEM_HOME"
 ```
 
+**Upgraded an existing endpoint's context window?** Preview
+`mayhem provider proxy setup context --name my-model --tokens 65536` and
+follow the [context update steps](crates/mayhem-proxy/docs/SETUP_WIZARD.md#change-the-context-of-a-published-setup).
+Use the original setup, market and registration. Changing the context bracket
+changes the exact offer ID.
+
 Keep the CLI, controller and worker on matching releases. Check a running
 setup without stopping it or sending another request.
 

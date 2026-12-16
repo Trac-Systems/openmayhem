@@ -409,6 +409,69 @@ unchanged. Provider-owned presence reads follow the latest canonical rates for
 that same offer slot; paid requests and accepted jobs retain their exact offer
 bindings. Other runtime reconfiguration is not an automatic remove/re-add.
 
+## Change the context of a published setup
+
+Core v0.2.325 adds a CLI action for the same provider, model, endpoint and
+market. The context limit covers **input and output together**, including
+template tokens. First verify the new limit at the upstream with enough
+room for a reply. The wizard runs a short protocol probe, which does not
+establish the maximum usable window.
+
+Keep the existing setup directory, wallet, peer and worker paths. Use the same
+home and wallet options as before. Update the CLI and configured proxy worker
+together. For a manually configured wizard, replace `--name my-model` with
+`--config /absolute/path/to/wizard.json` throughout.
+
+1. Preview the change while the current controller is running.
+
+   ```sh
+   mayhem provider proxy setup context --name my-model --tokens 65536
+   ```
+
+   Review the provider, market, old and new contexts, controller and exact
+   operations. The preview checks the current membership, rates, endpoint
+   policy and offer revisions. It rejects unsupported brackets, conflicting
+   slots or a different published configuration. Only the matching provider
+   and market are in scope. An old `ctx8192` slot becomes `ctx65536` while
+   any retained smaller slots are reissued for the new membership.
+   Registration, settlement policy, payout bindings, rails, rates and
+   monitoring usage stay in place. There is no new admission fee.
+
+2. At an idle handoff, replace `DIGEST` with the preview's
+   `acceptance_digest` and run the two commands below.
+
+   ```sh
+   mayhem provider proxy setup context --name my-model --tokens 65536 --accept DIGEST
+   mayhem provider proxy setup wizard --name my-model
+   ```
+
+   Acceptance retires only the matching managed controller and saves a
+   local draft. This provider will be unavailable until the new Run starts.
+   Leave the upstream model server and peer running. Avoid simultaneous
+   publications from the same provider wallet.
+
+3. In the wizard choose **p** and confirm with `probe`. Choose **v** and
+   check the order **withdraw_offer → update_membership → set_offer**.
+   The withdrawal keeps older buyers from pairing an obsolete slot with
+   the new membership. Choose **u**, review again and type `publish`.
+   Wait for `canonical_operations_confirmed`. Do not use a new join,
+   offers-only publication or another checkout.
+4. If the preview flagged existing data-handling declarations, review and
+   sign them for the new membership with **j**, then **y**. Review the
+   replacement Run with **g**, choose **b** and confirm with `run`.
+   Check `mayhem provider proxy doctor --name my-model` for fresh throughput
+   evidence and an advertised free slot. Refresh the buyer catalog and
+   verify the new context. The market ID stays the same. A client pinned
+   to the exact old `proxy/offer/…` ID must select the replacement slot.
+
+**Recovery.** Before signing, preview and accept the original token count to
+cancel an unsigned edit. Review the probe status and restart the original Run
+in the wizard. If a probe was interrupted, use **r** first. After submission,
+use **o** in the same wizard to resume the saved signed operations. Never
+delete the draft, replay a new join or generate a new permit to recover a
+partially published change. After confirmation, reducing context is another
+reviewed change with new revisions.
+
 ## Change rates without changing the original purchase
 
 Use **e Review new rates** in the resumed CLI wizard, or **Change rates in this

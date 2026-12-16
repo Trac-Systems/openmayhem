@@ -30,7 +30,7 @@ fn host(f: &Fixture) -> Host {
         declaration_registry: None,
     }
 }
-fn choices(f: &Fixture, endpoint: ProxyEndpoint) -> Choices {
+pub(super) fn choices(f: &Fixture, endpoint: ProxyEndpoint) -> Choices {
     let tokenizer = if endpoint == ProxyEndpoint::Decisions {
         None
     } else {

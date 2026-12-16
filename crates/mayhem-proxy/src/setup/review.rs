@@ -24,6 +24,8 @@ pub struct Review {
     pub revision: u64,
     pub state: State,
     pub claim_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_update_from: Option<u32>,
     pub probe_status: &'static str,
     pub probe: Option<ProbeReport>,
     pub admission_status: &'static str,
@@ -86,6 +88,7 @@ impl Record {
             revision: self.revision,
             state,
             claim_status: "operator_declared",
+            context_update_from: self.context_from,
             probe_status: probe.as_ref().map_or("not_run", |p| p.status_name()),
             probe,
             admission_status: admission.as_ref().map_or("not_checked", |a| a.status),

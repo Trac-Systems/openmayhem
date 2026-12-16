@@ -11,6 +11,7 @@ use mayhem_proxy::setup::{
 use std::path::PathBuf;
 mod allowance;
 mod bootstrap;
+mod context;
 mod payments;
 mod settlement;
 mod wizard;
@@ -100,6 +101,8 @@ pub enum Command {
     SettlementPolicy(settlement::Args),
     /// Inspect or explicitly increase the cumulative monitoring allowance for one published Run.
     ProbeBudget(allowance::Args),
+    /// Change the shared input/output context of an existing listing in the same market.
+    Context(context::Args),
     /// Prepare shared payment registration after paid proxy admission. Does not select payout targets.
     PaymentRegistration(payments::Args),
     /// Create protected standard-profile setup through explicit prompts; no hand-authored JSON.
@@ -312,6 +315,7 @@ pub async fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&view)?);
             return Ok(());
         }
+        Command::Context(args) => return context::run(args).await,
         Command::ProbeBudget(args) => return allowance::run(args).await,
         Command::SettlementPolicy(args) => return settlement::run(args).await,
         Command::List(args) => {
@@ -559,6 +563,7 @@ pub async fn run(command: Command) -> Result<()> {
             | Command::Probe { args, .. }
             | Command::Inspect(args) => args,
             Command::List(_)
+            | Command::Context(_)
             | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)
             | Command::Init(_)
@@ -598,6 +603,7 @@ pub async fn run(command: Command) -> Result<()> {
             Command::Probe { .. } => unreachable!("handled before the blocking operation"),
             Command::Inspect(_) => store.inspect(),
             Command::List(_)
+            | Command::Context(_)
             | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)
             | Command::Init(_)

@@ -176,6 +176,14 @@ pub(super) async fn current(
     peer: &str,
     timeout_ms: u64,
 ) -> Result<(u64, Vec<ProxyOffer>)> {
+    let (next, offers, _) = snapshot(record, peer, timeout_ms).await?;
+    Ok((next, offers))
+}
+pub(super) async fn snapshot(
+    record: &Record,
+    peer: &str,
+    timeout_ms: u64,
+) -> Result<(u64, Vec<ProxyOffer>, crate::discovery::Proof)> {
     require((1..=10_000).contains(&timeout_ms))?;
     let (http, base) = admission::peer(peer, timeout_ms)?;
     let client = Client::new(
@@ -273,7 +281,7 @@ pub(super) async fn current(
                         && p.entitlement_id == provider.entitlement_id
                 }),
         )?;
-        Ok((next, offers))
+        Ok((next, offers, last.proof))
     })
     .await
     .map_err(|_| Error::RatesUnavailable)?

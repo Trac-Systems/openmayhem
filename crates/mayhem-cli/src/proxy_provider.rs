@@ -345,6 +345,9 @@ mod tests {
                 "/private/probe.json",
             ],
             vec![
+                "proxy", "setup", "context", "--name", "example", "--tokens", "65536",
+            ],
+            vec![
                 "proxy",
                 "setup",
                 "recover-probe",

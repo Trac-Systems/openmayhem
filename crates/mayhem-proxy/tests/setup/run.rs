@@ -1634,3 +1634,424 @@ async fn renewal_is_bound_to_the_run_and_carries_usage_into_the_new_controller()
     assert_eq!(peer.call("status", json!({})).await, counts);
     peer.close().await;
 }
+
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "requires isolated native Windows private NTFS fixture parent"
+)]
+async fn context_upgrade_replaces_only_the_joined_offer_and_recovers_between_writes() {
+    use mayhem_proxy::setup::{Flow, FlowAction, RunSettings};
+    let mut creator = publication::owned(ProxyEndpoint::Chat, 165);
+    creator.input.membership.served_context = 8192;
+    creator.input.offers[0].ctx_bracket = "ctx8192".into();
+    let peer = publication::Peer::start(&mut creator).await;
+    let original = creator.store();
+    original.create(creator.input.clone()).unwrap();
+    original.check(1).unwrap();
+    let plan = original.publication_plan(2, false).unwrap();
+    let permit = peer.permit(&plan, "fiat").await;
+    original
+        .publish(
+            2,
+            &peer.rpc(),
+            10000,
+            plan.authorize(&publication::signer(165), Some(permit))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let mut f = publication::owned(ProxyEndpoint::Chat, 166);
+    f.input.network = creator.input.network.clone();
+    f.input.selection = Selection::JoinMarket;
+    f.input.market = creator.input.market.clone();
+    f.input.membership.market_id = creator.input.membership.market_id.clone();
+    f.input.offers[0].market_id = f.input.membership.market_id.clone();
+    f.input.membership.served_context = 8192;
+    f.input.offers[0].ctx_bracket = "ctx8192".into();
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"u","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}),
+        json!({"id":"u","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+    );
+    let _backend = probes::backend(&mut f, 200, sse.into_bytes(), true, Duration::ZERO);
+    let chat_template = || {
+        let mut chat = template(&f);
+        chat.tokenizer = bootstrap::choices(&f, ProxyEndpoint::Chat).tokenizer;
+        chat
+    };
+    let probe = || {
+        let mut p = probes::plan(
+            &f,
+            json!({"model":"public-model","messages":[{"role":"user","content":"synthetic"}],"max_tokens":16}),
+        );
+        p.streaming = true;
+        p.request["stream"] = json!(true);
+        p.budget.per_attempt_cost_microusd = 0;
+        p.budget.max_cost_microusd = 0;
+        p
+    };
+    let mut config = flow::config(&f);
+    config.peer_rpc = Some(peer.rpc());
+    config.timeout_ms = 10000;
+    let probe_file = f.dir.path().join("probe.json");
+    private(&probe_file, &serde_json::to_vec(&probe()).unwrap());
+    config.probe_plan = Some(probe_file);
+    let template_file = f.dir.path().join("template.json");
+    private(
+        &template_file,
+        &serde_json::to_vec(&chat_template()).unwrap(),
+    );
+    config.run = Some(RunSettings {
+        template: template_file,
+        wallet_password_file: None,
+    });
+    let key = publication::signer(166);
+    let host = Host::new();
+    let store = f.store();
+    store.create(f.input.clone()).unwrap();
+    store.check(1).unwrap();
+    let checked = store.probe(2, probe()).await.unwrap();
+    let plan = store.publication_plan(checked.revision, false).unwrap();
+    let permit = peer.permit(&plan, "fiat").await;
+    // The original enrollment cannot accompany the update.
+    private(&f.store.join("wizard-enrollment.json"), &serde_json::to_vec(&json!({"invoice":{"permit":{"body":permit.permit,"issuer_signature":permit.issuer_signature}}})).unwrap());
+    let published = store
+        .publish(
+            checked.revision,
+            &peer.rpc(),
+            10000,
+            plan.authorize(&key, Some(permit.clone())).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        published.publication_status,
+        "canonical_operations_confirmed"
+    );
+    peer.call(
+        "rate-readiness",
+        json!({"provider":f.input.provider_pubkey,"policy":f.input.settlement_policy}),
+    )
+    .await;
+    let before = store
+        .run_plan(
+            published.revision,
+            chat_template(),
+            probe(),
+            &peer.rpc(),
+            &host,
+        )
+        .unwrap();
+    store
+        .start_run(
+            published.revision,
+            chat_template(),
+            probe(),
+            &peer.rpc(),
+            &before.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    // A prior explicit monitoring grant overrides the immutable probe file.
+    let grant = store
+        .probe_budget_review_with_renewal(Some(25000), None, Some(30))
+        .unwrap();
+    store
+        .accept_probe_budget_with_renewal(
+            &grant.acceptance_digest.unwrap(),
+            Some(25000),
+            None,
+            Some(30),
+            chat_template(),
+            probe(),
+            &peer.rpc(),
+            &host,
+        )
+        .await
+        .unwrap();
+    let revision = store.inspect().unwrap().revision;
+    let before = store
+        .run_plan(revision, chat_template(), probe(), &peer.rpc(), &host)
+        .unwrap();
+    assert_eq!(before.probe_budget.max_attempts, 25000);
+    assert_eq!(before.probe_budget.renew_every_seconds, Some(30));
+    store
+        .start_run(
+            revision,
+            chat_template(),
+            probe(),
+            &peer.rpc(),
+            &before.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    let original_config = std::fs::read(f.store.join("draft.json")).unwrap();
+    let counts = peer.call("status", json!({})).await;
+    for tokens in [8192, 9000, 524288] {
+        assert!(store
+            .change_context(&config, tokens, None, None)
+            .await
+            .is_err());
+    }
+    let review = store
+        .change_context(&config, 65536, None, None)
+        .await
+        .unwrap();
+    assert_eq!(review.previous_context, 8192);
+    assert_eq!(review.publication.as_ref().unwrap().operations.len(), 3);
+    assert!(matches!(
+        review.publication.as_ref().unwrap().operations[1].action,
+        ProxyAction::UpdateMembership { .. }
+    ));
+    assert!(store
+        .change_context(&config, 65536, Some(&d(177)), Some(&host))
+        .await
+        .is_err());
+    assert_eq!(
+        original_config,
+        std::fs::read(f.store.join("draft.json")).unwrap()
+    );
+    assert!(host.retained.lock().unwrap().is_some());
+    let digest = &review.acceptance_digest;
+    *host.mode.lock().unwrap() = "mismatch";
+    assert!(store
+        .change_context(&config, 65536, Some(digest), Some(&host))
+        .await
+        .is_err());
+    *host.mode.lock().unwrap() = "normal";
+    store
+        .change_context(&config, 65536, Some(digest), Some(&host))
+        .await
+        .unwrap();
+    assert!(host.retained.lock().unwrap().is_none());
+    assert!(store.inspect_run().unwrap().is_none());
+    let cancel = store
+        .change_context(&config, 8192, None, None)
+        .await
+        .unwrap();
+    assert!(cancel.publication.is_none());
+    store
+        .change_context(&config, 8192, Some(&cancel.acceptance_digest), None)
+        .await
+        .unwrap();
+    assert_eq!(store.inspect().unwrap().membership, f.input.membership);
+    assert!(store
+        .change_context(&config, 65536, Some(digest), None)
+        .await
+        .is_err());
+    let again = store
+        .change_context(&config, 65536, None, None)
+        .await
+        .unwrap();
+    if let Some(binary) = std::env::var_os("MAYHEM_SETUP_CLI_BINARY") {
+        // Exercise the named CLI both ways using an isolated, retired Run.
+        let root = f.dir.path().join("proxy-setup");
+        private_directory(&root);
+        let bundle = root.join("context-test");
+        private_directory(&bundle);
+        private(
+            &bundle.join("wizard.json"),
+            &serde_json::to_vec(&config).unwrap(),
+        );
+        for accept in [false, true] {
+            let mut command = tokio::process::Command::new(&binary);
+            command
+                .args([
+                    "provider",
+                    "proxy",
+                    "setup",
+                    "context",
+                    "--name",
+                    "context-test",
+                    "--tokens",
+                    "65536",
+                    "--home",
+                ])
+                .arg(f.dir.path());
+            if accept {
+                command
+                    .arg("--accept")
+                    .arg(again.acceptance_digest.as_str());
+            }
+            let out = command.output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(printed, json!(again));
+            assert_eq!(
+                store.inspect().unwrap().context_update_from.is_some(),
+                accept
+            );
+        }
+    } else {
+        store
+            .change_context(&config, 65536, Some(&again.acceptance_digest), None)
+            .await
+            .unwrap();
+    }
+    let updated = store.inspect().unwrap();
+    assert_eq!(updated.context_update_from, Some(8192));
+    assert_eq!(updated.probe_status, "recheck_required");
+    assert_eq!(updated.membership.served_context, 65536);
+    assert_eq!(updated.membership.revision, 2);
+    assert_eq!(updated.membership.market_id, f.input.membership.market_id);
+    assert_eq!(updated.settlement_policy, f.input.settlement_policy);
+    let mut expected = f.input.offers[0].clone();
+    expected.membership_revision = 2;
+    expected.ctx_bracket = "ctx65536".into();
+    assert_eq!(updated.offers, vec![expected.clone()]);
+    assert!(store.publication_plan(updated.revision, true).is_err());
+    let plan = store.publication_plan(updated.revision, false).unwrap();
+    assert_eq!(plan.plan_digest, review.publication.unwrap().plan_digest);
+    assert!(plan.clone().authorize(&key, Some(permit)).is_err());
+    assert!(store
+        .publish(
+            updated.revision,
+            &peer.rpc(),
+            10000,
+            plan.clone().authorize(&key, None).unwrap()
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        counts["submissions"],
+        peer.call("status", json!({})).await["submissions"]
+    );
+    let checked = store.probe(updated.revision, probe()).await.unwrap();
+    assert_eq!(checked.probe_status, "protocol_validated");
+    peer.call("mode", json!({"hide_after_submit":true})).await;
+    let flow = Flow::open(config.clone()).unwrap();
+    let result = flow
+        .execute(
+            FlowAction::Publish {
+                expected_revision: checked.revision,
+                offers_only: false,
+                plan_digest: plan.plan_digest.clone(),
+            },
+            Some(&key),
+        )
+        .await
+        .unwrap();
+    let pending = result.view.review.unwrap();
+    assert_eq!(pending.publication_status, "pending");
+    assert!(store
+        .change_context(&config, 8192, None, None)
+        .await
+        .is_err());
+    peer.call("mode", json!({})).await;
+    let done = f
+        .store()
+        .recover_publication(pending.revision, &peer.rpc(), 10000)
+        .await
+        .unwrap();
+    assert_eq!(done.publication_status, "canonical_operations_confirmed");
+    assert!(done.context_update_from.is_none());
+    let after = peer
+        .call("status", json!({"provider":f.input.provider_pubkey}))
+        .await;
+    assert_eq!(
+        after["submissions"].as_u64().unwrap(),
+        counts["submissions"].as_u64().unwrap() + 3
+    );
+    assert_eq!(after["permits"], counts["permits"]);
+    assert_eq!(after["provider"]["active_memberships"], 1);
+    assert_eq!(after["native_payout"], counts["native_payout"]);
+    let replacement = store
+        .run_plan(done.revision, chat_template(), probe(), &peer.rpc(), &host)
+        .unwrap();
+    assert_eq!(replacement.probe_budget, before.probe_budget);
+    assert_ne!(replacement.config_digest, before.config_digest);
+    let installed = store
+        .start_run(
+            done.revision,
+            chat_template(),
+            probe(),
+            &peer.rpc(),
+            &replacement.plan_digest,
+            &host,
+        )
+        .await
+        .unwrap();
+    assert_eq!(installed.state, "installed");
+    let file = f.store.join(format!(
+        "wizard-managed-{}.json",
+        replacement.config_digest.as_str()
+    ));
+    let prepared =
+        managed::Prepared::load_supervised_pinned(&file, &replacement.config_digest).unwrap();
+    let signer =
+        Arc::new(Authority::from_unlocked_wallet(publication::signer(166), identity(&f)).unwrap());
+    drop(prepared.open(signer).unwrap());
+    let retained = capacity::Authority::open_existing(
+        f.dir.path().join("capacity.redb"),
+        identity(&f),
+        limits(),
+    )
+    .unwrap()
+    .probe_budget(&d(2))
+    .unwrap()
+    .unwrap();
+    assert_eq!(retained.policy, before.probe_budget);
+    assert_eq!(retained.used_attempts, 2);
+    assert_eq!(retained.allocated_cost_microusd, 0);
+    // Refresh a separate buyer's catalog from the actual published registry.
+    // The creator's 8K offer stays available in the very same market.
+    let client =
+        mayhem_proxy::discovery::DiscoveryClient::new(&peer.rpc(), f.input.network.clone())
+            .unwrap();
+    let page = client
+        .page(&mayhem_proxy::discovery::Query::catalog())
+        .await
+        .unwrap();
+    assert!(!page.truncated);
+    let catalog = mayhem_proxy::catalog::Catalog::open(
+        f.dir.path().join("buyer.redb"),
+        f.input.network.clone(),
+    )
+    .unwrap();
+    catalog
+        .apply(&catalog.refresh_ticket().unwrap(), &page, 10_000)
+        .unwrap();
+    let reader = catalog.read().unwrap();
+    let all = reader
+        .proxy_offers(&Default::default(), None, 100, 10_001)
+        .unwrap();
+    assert_eq!(all.entries.len(), 2);
+    let query = |n| mayhem_proxy::directory::Query {
+        minimum_context: Some(n),
+        ..Default::default()
+    };
+    let upgraded = reader
+        .proxy_offers(&query(65536), None, 100, 10_001)
+        .unwrap();
+    assert_eq!(upgraded.entries.len(), 1);
+    assert!(upgraded.entries[0].catalog_eligible);
+    assert_eq!(upgraded.entries[0].offer, expected);
+    assert!(reader
+        .proxy_offers(&query(65537), None, 100, 10_001)
+        .unwrap()
+        .entries
+        .is_empty());
+    if let Some(path) = std::env::var_os("MAYHEM_PROXY_CONTEXT_TEST_EVIDENCE") {
+        write_evidence(Path::new(&path), &json!({"all":all,"upgraded":upgraded}));
+    }
+    let down = store
+        .change_context(&config, 8192, None, None)
+        .await
+        .unwrap();
+    let ProxyAction::SetOffer { offer: revisited } =
+        &down.publication.unwrap().operations[2].action
+    else {
+        panic!()
+    };
+    assert_eq!(revisited.revision, 3);
+    assert_eq!(revisited.membership_revision, 3);
+    peer.close().await;
+}

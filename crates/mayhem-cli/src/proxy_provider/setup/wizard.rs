@@ -60,6 +60,11 @@ fn show(view: &FlowView) -> Result<()> {
             .unwrap_or("not saved".into())
     );
     if let Some(review) = &view.review {
+        if let Some(old) = review.context_update_from {
+            println!("Context change {old} -> {}. Probe (p), review (v), publish (u), then review and start Run (g, b). No new admission.", review.membership.served_context);
+        } else if review.publication.is_some() {
+            println!("To change a published context, use mayhem provider proxy setup context --tokens N with this same setup.");
+        }
         if mayhem_proxy::setup::platform_policy(&review.network)?
             .is_some_and(|p| p != review.settlement_policy)
         {

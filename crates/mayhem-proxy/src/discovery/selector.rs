@@ -26,6 +26,11 @@ fn validate(query: &Query) -> Result<()> {
         require(
             match b.kind.as_str() {
                 "families" => b.filter.is_empty(),
+                "offers" => {
+                    b.filter.len() == 2
+                        && b.filter.get("market_id").is_some_and(|s| hex(s))
+                        && b.filter.get("provider_pubkey").is_some_and(|s| hex(s))
+                }
                 // Broad market scans are deliberately not a guided setup primitive.
                 "markets" => {
                     b.filter.len() == 2
@@ -67,6 +72,15 @@ impl DiscoveryClient {
                 require(
                     entry.key == format!("{prefix}{key}"),
                     "exact selector mismatch",
+                )?;
+            }
+            if query.binding.kind == "offers" {
+                require(
+                    entry.key.starts_with(&format!(
+                        "{prefix}{}/{}/",
+                        query.binding.filter["market_id"], query.binding.filter["provider_pubkey"]
+                    )),
+                    "offer provider/market filter mismatch",
                 )?;
             }
             if query.binding.kind == "markets" && query.binding.lookup.is_none() {

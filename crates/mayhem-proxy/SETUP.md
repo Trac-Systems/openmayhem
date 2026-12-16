@@ -4,6 +4,10 @@ For first setup without hand-authored configuration, use the
 [guided CLI/dashboard workflow](docs/SETUP_WIZARD.md). This document describes the
 advanced draft commands used by the same workflow.
 
+For a published context change, use the
+[reviewed membership update](docs/SETUP_WIZARD.md#change-the-context-of-a-published-setup).
+A fresh join or an offers-only edit cannot perform that migration.
+
 The shared `mayhem_proxy::setup` library saves and reviews an explicit provider
 declaration before any wallet, upstream connection, payment or publication is
 opened. The CLI is a thin client of this same state implementation:
@@ -388,8 +392,10 @@ credentials, query, fragment, redirects, environment proxy or transport retries.
 Recovery cannot change that origin. Each call has one 1–15000 ms deadline across
 the whole plan (default 5000), not a fresh deadline per operation. Provider reads
 are bounded to 8 KiB and ignored publication ACKs to 16 KiB; no history/catalog
-scan occurs. At most 17 typed 64 KiB envelopes are retained, alongside the original
-512 KiB input and bounded recovery metadata. Each directory's existing lock and
+scan occurs. The draft holds up to 17 full-size operations of at most 64 KiB each
+and the original input of up to 512 KiB. Context changes can include up to
+16 additional compact withdrawals within the same total storage limit.
+Recovery metadata stays bounded. Each directory's existing lock and
 CAS revision fence concurrent clients. Updating an unfinished signed plan is
 refused; a completed plan may be superseded only by another explicit checked
 draft update. Revisions advance at durable progress points, so callers must

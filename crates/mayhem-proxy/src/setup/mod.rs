@@ -5,6 +5,8 @@ mod admission;
 mod allowance;
 pub mod bootstrap;
 mod connection;
+mod context;
+pub use context::ContextReview;
 mod declarations;
 mod enrollment;
 mod flow;
@@ -66,8 +68,9 @@ use std::{
 };
 
 pub const MAX_BYTES: usize = 512 * 1024;
-// One original private input plus <=17 immutable public operations, signatures
-// and bounded recovery metadata. Input/discovery limits remain unchanged.
+// One original private input plus up to 17 full-size public operations.
+// Context edits fit up to 16 compact withdrawals with the signatures and
+// recovery metadata in the same fixed draft budget.
 const MAX_DRAFT_BYTES: usize = MAX_BYTES + 17 * 65536 + 32768;
 
 #[derive(Debug, thiserror::Error)]
@@ -80,6 +83,8 @@ pub enum Error {
     SettlementPolicy,
     #[error("The peer could not confirm the platform policy and exact published offers. Check peer synchronization and payout registration. No new invoice is needed.")]
     SettlementUnavailable,
+    #[error("Context change cannot proceed: {0}")]
+    Context(&'static str),
     #[error("invalid provider setup declaration or binding")]
     Invalid,
     #[error("provider setup bootstrap validation failed: {0}")]
@@ -275,6 +280,9 @@ struct Record {
     // retained Run plans remain pinned and must still pass their normal checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retired_run: Option<Digest>,
+    // While an upgrade is unsigned the prior signed publication remains intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_from: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe_allowance: Option<allowance::Grant>,
 }

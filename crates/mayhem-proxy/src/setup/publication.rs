@@ -6,7 +6,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use mayhem_proto::proxy::{ProxyAdmissionPermit, PROXY_MAX_SAFE_INTEGER};
 use std::time::Duration;
 
-const MAX_OPERATIONS: usize = 17;
+// Only context migrations can prepend up to 16 small withdrawal records.
+// The number of full-size offers and the on-disk byte limit stay unchanged.
+const MAX_OPERATIONS: usize = 33;
 const MAX_RESPONSE: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,6 +76,40 @@ impl PublicationPlan {
                 && (1..=MAX_OPERATIONS).contains(&self.operations.len())
                 && self.plan_digest == self.digest()?,
         )?;
+        let withdrawn = self
+            .operations
+            .iter()
+            .take_while(|op| matches!(op.action, ProxyAction::WithdrawOffer { .. }))
+            .count();
+        let initial = self.operations.get(withdrawn).ok_or(Error::Invalid)?;
+        let offer_start = if withdrawn > 0 {
+            let ProxyAction::UpdateMembership { membership } = &initial.action else {
+                return Err(Error::Invalid);
+            };
+            require(withdrawn <= 16 && self.operations.len() == 2 * withdrawn + 1)?;
+            for op in &self.operations[..withdrawn] {
+                let ProxyAction::WithdrawOffer { market_id, .. } = &op.action else {
+                    return Err(Error::Invalid);
+                };
+                require(market_id == &membership.market_id)?;
+            }
+            for op in &self.operations[withdrawn + 1..] {
+                let ProxyAction::SetOffer { offer } = &op.action else {
+                    return Err(Error::Invalid);
+                };
+                require(
+                    offer.market_id == membership.market_id
+                        && offer.membership_revision == membership.revision,
+                )?;
+            }
+            withdrawn + 1
+        } else {
+            usize::from(matches!(
+                initial.action,
+                ProxyAction::CreateMarket { .. } | ProxyAction::JoinMarket { .. }
+            ))
+        };
+        require((1..=16).contains(&(self.operations.len() - offer_start)))?;
         let first = &self.operations[0];
         for (index, operation) in self.operations.iter().enumerate() {
             operation.validate().map_err(|_| Error::Invalid)?;
@@ -88,12 +124,8 @@ impl PublicationPlan {
                     && operation.contract_version == first.contract_version
                     && operation.provider_pubkey == first.provider_pubkey
                     && first.sequence.checked_add(index as u64) == Some(operation.sequence)
-                    && (matches!(operation.action, ProxyAction::SetOffer { .. })
-                        || index == 0
-                            && matches!(
-                                operation.action,
-                                ProxyAction::CreateMarket { .. } | ProxyAction::JoinMarket { .. }
-                            )),
+                    && (index < offer_start
+                        || matches!(operation.action, ProxyAction::SetOffer { .. })),
             )?;
         }
         Ok(())
@@ -200,6 +232,9 @@ pub(super) struct Attempt {
     reason: Option<PublicationReason>,
 }
 impl Attempt {
+    pub(super) fn plan(&self) -> &PublicationPlan {
+        &self.authorization.plan
+    }
     pub(super) fn check_identity(&self, record: &Record) -> Result<()> {
         let p = &self.authorization.plan;
         let o = &p.operations[0];
@@ -302,7 +337,44 @@ impl Record {
             return Err(Error::ConnectionChanged);
         }
         let mut operations = Vec::new();
-        if !offers_only {
+        if self.context_from.is_some() {
+            if offers_only {
+                return Err(Error::Context(
+                    "review the full membership update and replacement offers together",
+                ));
+            }
+            // A pre-upgrade buyer lists any active slot even if its membership
+            // revision is obsolete. Remove those slots *before* changing the
+            // membership, so every intermediate catalog page remains coherent.
+            let previous = self.publication.as_ref().ok_or(Error::Invalid)?.plan();
+            for op in &previous.operations {
+                let ProxyAction::SetOffer { offer } = &op.action else {
+                    continue;
+                };
+                let mut withdrawal = self.input.operation();
+                withdrawal.sequence = withdrawal
+                    .sequence
+                    .checked_add(operations.len() as u64)
+                    .ok_or(Error::Invalid)?;
+                withdrawal.action = ProxyAction::WithdrawOffer {
+                    market_id: offer.market_id.clone(),
+                    endpoint: offer.endpoint,
+                    ctx_bracket: offer.ctx_bracket.clone(),
+                    outcome_class: offer.outcome_class.clone(),
+                    revision: offer.revision.checked_add(1).ok_or(Error::Invalid)?,
+                };
+                operations.push(withdrawal);
+            }
+            let mut operation = self.input.operation();
+            operation.sequence = operation
+                .sequence
+                .checked_add(operations.len() as u64)
+                .ok_or(Error::Invalid)?;
+            operation.action = ProxyAction::UpdateMembership {
+                membership: self.input.membership.clone(),
+            };
+            operations.push(operation);
+        } else if !offers_only {
             operations.push(self.input.operation());
         }
         for offer in &self.input.offers {
@@ -409,6 +481,10 @@ impl Store {
             }
         } else {
             require(record.publication_plan(offers_only)? == authorization.plan)?;
+            if record.context_from.is_some() {
+                context::recheck(&mut record, peer_rpc, timeout_ms).await?;
+                record.context_from = None;
+            }
             let high_water = record
                 .publication
                 .as_ref()
