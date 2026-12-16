@@ -2073,13 +2073,16 @@ fn generation_request_body(
     }
     let mut body = chat_request_body(&runtime.served_model, request)?;
     if runtime.implementation == "infernix" {
-        // The public off level is called none by the engine. Pass both
-        // tokenization and generation through the same normalization.
-        for pointer in ["/reasoning_effort", "/chat_template_kwargs/reasoning_effort"] {
-            if let Some(value) = body.pointer_mut(pointer) {
-                if value.as_str() == Some("off") {
-                    *value = json!("none");
+        // Infernix accepts "none" as an effort but forwards that spelling to
+        // Qwen4's template, which accepts only "off". Both layers implement
+        // the boolean switch. Never send two different thinking directives.
+        if let Some(kwargs) = body.get_mut("chat_template_kwargs").and_then(Value::as_object_mut) {
+            if matches!(kwargs.get("reasoning_effort").and_then(Value::as_str), Some("off" | "none")) {
+                if kwargs.get("enable_thinking").is_some_and(|x| x.as_bool() != Some(false)) {
+                    return Err(invalid("Infernix reasoning off conflicts with enable_thinking"));
                 }
+                kwargs.remove("reasoning_effort");
+                kwargs.insert("enable_thinking".to_owned(), json!(false));
             }
         }
     }
@@ -3091,7 +3094,20 @@ mod tests {
             value: json!("off"),
         });
         let body = generation_request_body(&binding, request.clone()).unwrap();
-        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "none");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body.pointer("/chat_template_kwargs/reasoning_effort").is_none());
+        for level in ["low", "high", "xhigh"] {
+            let mut on = request.clone();
+            on.speciality_parameters.last_mut().unwrap().value = json!(level);
+            let enabled = generation_request_body(&binding, on).unwrap();
+            assert_eq!(enabled["chat_template_kwargs"]["reasoning_effort"], level);
+        }
+        let mut conflict = request.clone();
+        let mut flag = conflict.speciality_parameters.last().unwrap().clone();
+        flag.native_path = "enable_thinking".into();
+        flag.value = json!(true);
+        conflict.speciality_parameters.push(flag);
+        assert!(generation_request_body(&binding, conflict).is_err());
         assert_eq!(body["messages"][1]["reasoning"], "checking");
         assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
         assert_eq!(body["tools"][0]["function"]["name"], "lookup");

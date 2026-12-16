@@ -14,7 +14,8 @@ container supplies CUDA and FFmpeg libraries. Its default server never starts.
 Infernix formats the messages, tools and media for both tokenization and
 generation. The local adapter passes the same normalized request to both paths,
 including the assistant's tool calls and the corresponding tool results.
-The public thinking level `off` maps to the runtime's `none`.
+The public thinking level `off` maps to `enable_thinking=false` with the effort omitted. The server rejects the template spelling `off` and the template rejects the server spelling `none`.
+The managed engine uses `--reproducible` so cache reuse and concurrent requests preserve the signed reference output.
 
 Each session has a 262,144-token input and output budget. The recipe reserves
 the entire context per slot in the INT8 KV pool. A provider may advertise fewer

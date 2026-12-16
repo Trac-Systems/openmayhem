@@ -20,5 +20,6 @@
   },
   "kv_dtype": "int8",
   "host_context_mib": 4096,
-  "prefill_chunk": 16384
+  "prefill_chunk": 2048,
+  "reproducible": true
 }

@@ -41,6 +41,7 @@ pub(crate) struct Recipe {
     kv_dtype: String,
     host_context_mib: u32,
     prefill_chunk: u32,
+    reproducible: bool,
 }
 
 pub(crate) fn matches_server(size: u64, hash: &str) -> bool {
@@ -111,8 +112,9 @@ impl Recipe {
     }
 
     fn launch_args(&self) -> Result<Vec<String>> {
+        ensure!(self.reproducible, "Infernix requires reproducible execution");
         let kv = capacity::context_pool(self.context, self.max_concurrent)?;
-        let mut args = [
+        let args = [
             "--read-only",
             "--tmpfs=/tmp:rw,nosuid,nodev,size=512m",
             "--ulimit=memlock=-1:-1",
@@ -127,6 +129,7 @@ impl Recipe {
             "--model-id",
             &self.public_model_id,
             "--vision",
+            "--reproducible",
             "--spec",
             "mtp",
             "--draft-tokens",
@@ -180,19 +183,6 @@ impl Recipe {
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-        for path in [
-            "adaptive-speculation",
-            "free-cache-resume",
-            "preemption",
-            "gdn-conv-fused",
-            "q8-sliced-k",
-            "qsa-prepare-fused",
-            "router-mma",
-            "gdn-f16-accumulate",
-            "sampled-mtp-drafts",
-        ] {
-            args.extend(["--fast-path".to_owned(), path.to_owned()]);
-        }
         Ok(args)
     }
 }
@@ -349,8 +339,12 @@ mod tests {
             assert!(args
                 .windows(3)
                 .any(|p| p == ["--entrypoint", SERVER, IMAGE_ID]));
-            assert!(!args.iter().any(|a| a == "--restore-tool-reasoning"));
+            assert!(args.iter().any(|a| a == "--reproducible"));
+            assert!(!args.iter().any(|a| matches!(a.as_str(), "--fast-path" | "--restore-tool-reasoning")));
         }
+        recipe.reproducible = false;
+        assert!(recipe.launch_args().is_err());
+        recipe.reproducible = true;
         recipe.max_concurrent = 0;
         assert!(recipe.launch_args().is_err());
     }
