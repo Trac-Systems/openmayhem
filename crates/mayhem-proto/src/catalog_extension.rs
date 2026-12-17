@@ -116,21 +116,61 @@ pub fn deferred_catalog_models(
 /// Keep every existing model in its original compatibility partition. The caller also checks
 /// ordinary additive model and artifact-map rules using the projected full documents.
 pub fn validate_catalog_extension_placement(base: &Value, candidate: &Value) -> Result<(), String> {
-    if base.get(MODEL_EXTENSIONS).is_none() && candidate.get(MODEL_EXTENSIONS).is_none() {
+    validate_catalog_extension_upgrade(base, candidate, None)
+}
+
+/// An operator may move one existing extension to a newer reader after reviewing
+/// the loss of that model on older readers. Root models, renames, different
+/// weights, unused approvals and implicit moves are never covered.
+pub fn validate_catalog_extension_upgrade(
+    base: &Value,
+    candidate: &Value,
+    approved: Option<(&str, &Version)>,
+) -> Result<(), String> {
+    if approved.is_none()
+        && base.get(MODEL_EXTENSIONS).is_none()
+        && candidate.get(MODEL_EXTENSIONS).is_none()
+    {
         return Ok(());
     }
     let base = index_extensions(base)?;
     let candidate = index_extensions(candidate)?;
+    let mut used = false;
     for (id, version) in &base.model_versions {
-        if candidate
-            .model_versions
-            .get(id)
-            .is_some_and(|other| other != version)
-        {
-            return Err(format!(
-                "catalog update cannot move {id} across model extension versions"
-            ));
+        let Some(other) = candidate.model_versions.get(id) else {
+            // The additive model check separately rejects removals.
+            continue;
+        };
+        if version == other {
+            continue;
         }
+        if let (Some((name, target)), Some(from), Some(to)) = (approved, version, other) {
+            if id == &name.to_ascii_lowercase() && to == target && from < to {
+                let roots = |extension: &ModelExtension| -> Result<BTreeSet<String>, String> {
+                    let model = extension
+                        .models
+                        .iter()
+                        .find(|m| m["model_id"].as_str() == Some(name))
+                        .ok_or_else(|| {
+                            format!("extension upgrade requires exact model ID {name}")
+                        })?;
+                    Ok(artifact_roots(model)?.map(String::from).collect())
+                };
+                if roots(&base.versions[from])? != roots(&candidate.versions[to])? {
+                    return Err(format!(
+                        "extension upgrade must retain artifact roots for {name}"
+                    ));
+                }
+                used = true;
+                continue;
+            }
+        }
+        return Err(format!(
+            "catalog update cannot move {id} across model extension versions"
+        ));
+    }
+    if approved.is_some() && !used {
+        return Err("unused catalog extension upgrade approval".into());
     }
     Ok(())
 }
@@ -349,5 +389,36 @@ mod tests {
         assert!(validate_catalog_extension_placement(&moved, &raw)
             .unwrap_err()
             .contains("cannot move new/model"));
+        let target = Version::new(0, 2, 318);
+        let approved = Some(("new/model", &target));
+        validate_catalog_extension_upgrade(&raw, &moved, approved).unwrap();
+        assert!(validate_catalog_extension_upgrade(&raw, &raw, approved).is_err());
+        assert!(validate_catalog_extension_upgrade(
+            &moved,
+            &raw,
+            Some(("new/model", &Version::new(0, 2, 317)))
+        )
+        .is_err());
+        assert!(
+            validate_catalog_extension_upgrade(&raw, &moved, Some(("other/model", &target)))
+                .is_err()
+        );
+        assert!(
+            validate_catalog_extension_upgrade(&raw, &moved, Some(("New/Model", &target))).is_err()
+        );
+        assert!(validate_catalog_extension_upgrade(
+            &raw,
+            &moved,
+            Some(("new/model", &Version::new(0, 2, 319)))
+        )
+        .is_err());
+        let mut changed = moved.clone();
+        let ext = &mut changed["model_extensions"]["versions"]["0.2.318"];
+        ext["models"][0]["artifacts"]["nvfp4"]["artifact_root"] = json!("c".repeat(64));
+        ext["managed_execution_modes"] = json!({});
+        ext["generation_execution_profiles"] = json!({});
+        assert!(validate_catalog_extension_upgrade(&raw, &changed, approved)
+            .unwrap_err()
+            .contains("retain artifact roots"));
     }
 }

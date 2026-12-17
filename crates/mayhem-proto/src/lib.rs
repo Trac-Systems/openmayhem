@@ -16,6 +16,7 @@ mod managed_execution_mode;
 mod catalog_extension;
 pub use catalog_extension::{
     deferred_catalog_models, project_catalog_models, validate_catalog_extension_placement,
+    validate_catalog_extension_upgrade,
 };
 pub use managed_execution_mode::managed_execution_mode_binding;
 mod parts_catalog;

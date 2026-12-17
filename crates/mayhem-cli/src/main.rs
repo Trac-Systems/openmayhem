@@ -3008,6 +3008,11 @@ struct CatalogSignArgs {
     #[arg(long, value_name = "MODEL_ID")]
     allow_model_change: Vec<String>,
 
+    /// Move one reviewed extension to this reader version. Older readers will omit it.
+    /// Requires --allow-model-change for the same ID and unchanged weight roots.
+    #[arg(long, value_name = "MODEL_ID", conflicts_with = "initial_catalog")]
+    allow_extension_upgrade: Option<String>,
+
     /// Permit reviewed authority output produced by `catalog apply-attestation-authority`.
     #[arg(long)]
     allow_attestation_authority_change: bool,
@@ -10948,7 +10953,7 @@ fn catalog_sign(args: CatalogSignArgs) -> Result<()> {
     let seed_file = absolutize(args.seed_file.clone())?;
     if args.initial_catalog {
         ensure!(
-            args.allow_model_change.is_empty(),
+            args.allow_model_change.is_empty() && args.allow_extension_upgrade.is_none(),
             "--allow-model-change cannot be used with --initial-catalog"
         );
         ensure!(
@@ -10977,11 +10982,12 @@ fn catalog_sign(args: CatalogSignArgs) -> Result<()> {
         .context(
             "refusing additive catalog signing because the explicit active base is not validly signed",
         )?;
-        validate_additive_catalog_update(
+        validate_reviewed_catalog_update(
             &base_catalog_path,
             &catalog_path,
             &args.allow_model_change.into_iter().collect(),
             args.allow_attestation_authority_change,
+            args.allow_extension_upgrade.as_deref(),
         )?;
     }
 
@@ -11112,16 +11118,44 @@ fn catalog_root_keyed_entries(document: &Value, field: &str) -> BTreeMap<String,
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 fn validate_additive_catalog_update(
     base_path: &Path,
     candidate_path: &Path,
     allowed_model_changes: &BTreeSet<String>,
     allow_attestation_authority_change: bool,
 ) -> Result<()> {
+    validate_reviewed_catalog_update(
+        base_path,
+        candidate_path,
+        allowed_model_changes,
+        allow_attestation_authority_change,
+        None,
+    )
+}
+
+fn validate_reviewed_catalog_update(
+    base_path: &Path,
+    candidate_path: &Path,
+    allowed_model_changes: &BTreeSet<String>,
+    allow_attestation_authority_change: bool,
+    upgrade: Option<&str>,
+) -> Result<()> {
     let base_document = read_json_file(base_path)?;
     let candidate_document = read_json_file(candidate_path)?;
-    mayhem_proto::validate_catalog_extension_placement(&base_document, &candidate_document)
-        .map_err(anyhow::Error::msg)?;
+    if let Some(model) = upgrade {
+        ensure!(
+            allowed_model_changes.contains(model),
+            "--allow-extension-upgrade requires --allow-model-change for the same model"
+        );
+    }
+    let version = env!("CARGO_PKG_VERSION").parse()?;
+    mayhem_proto::validate_catalog_extension_upgrade(
+        &base_document,
+        &candidate_document,
+        upgrade.map(|model| (model, &version)),
+    )
+    .map_err(anyhow::Error::msg)?;
     let base_document = mayhem_proto::project_catalog_models(base_document, None)
         .map_err(anyhow::Error::msg)?;
     let candidate_document = mayhem_proto::project_catalog_models(candidate_document, None)
@@ -141085,6 +141119,33 @@ State initialization...
     }
 
     #[test]
+    fn catalog_signing_guard_requires_both_approvals_for_a_reader_upgrade() {
+        let temp = test_temp_dir("mayhem-catalog-extension-upgrade");
+        let base = temp.join("base.json");
+        let candidate = temp.join("candidate.json");
+        let document = |version: &str| {
+            json!({
+                "models": [],
+                "model_extensions": {"schema_version": 1, "versions": {(version): {
+                    "models": [{
+                        "model_id": "test/model", "min_app_version": version,
+                        "artifacts": {"primary": {"artifact_root": "a".repeat(64)}}
+                    }]
+                }}}
+            })
+        };
+        write_json_file(&base, &document("0.2.317")).unwrap();
+        write_json_file(&candidate, &document(env!("CARGO_PKG_VERSION"))).unwrap();
+        let approved = BTreeSet::from(["test/model".to_owned()]);
+        let check = |models: &BTreeSet<String>, upgrade: Option<&str>| {
+            validate_reviewed_catalog_update(&base, &candidate, models, false, upgrade)
+        };
+        assert!(check(&approved, None).is_err());
+        assert!(check(&BTreeSet::new(), Some("test/model")).is_err());
+        check(&approved, Some("test/model")).unwrap();
+    }
+
+    #[test]
     fn catalog_signing_guard_requires_additive_or_explicit_model_updates() {
         let temp = test_temp_dir("mayhem-catalog-additive-signing");
         let base_path = temp.join("base.json");
@@ -141810,6 +141871,7 @@ State initialization...
             base_catalog_path: None,
             base_signature_path: None,
             allow_model_change: Vec::new(),
+            allow_extension_upgrade: None,
             allow_attestation_authority_change: false,
             initial_catalog: false,
             signature_output,
@@ -141855,6 +141917,7 @@ State initialization...
             base_catalog_path: Some(base_catalog.clone()),
             base_signature_path,
             allow_model_change: Vec::new(),
+            allow_extension_upgrade: None,
             allow_attestation_authority_change: false,
             initial_catalog: false,
             signature_output: output,
