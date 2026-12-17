@@ -3581,7 +3581,9 @@ fn add_calibration_companion_mutations(
         "messages.role" if value.and_then(Value::as_str) == Some("tool") => {
             add("messages.tool_call_id", json!("call-calibration"));
         }
-        "messages.tool_calls" => add("messages.role", json!("assistant")),
+        "messages.tool_calls" | "messages.reasoning" | "messages.reasoning_content" => {
+            add("messages.role", json!("assistant"));
+        }
         "messages.tool_call_id" => add("messages.role", json!("tool")),
         "messages.content.type" => match value.and_then(Value::as_str) {
             Some("text") => add(
@@ -7778,6 +7780,35 @@ mod tests {
                             group[right]
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reasoning_history_calibration_uses_assistant_messages() {
+        for family in [
+            ENDPOINT_OPENAI_CHAT_COMPLETIONS,
+            ENDPOINT_HF_MULTIMODAL_CHAT,
+        ] {
+            let contract = endpoint_family_contract_template(family).unwrap();
+            let cases = generate_endpoint_calibration_cases(&contract).unwrap();
+            let substitutions = BTreeMap::from([("$MODEL".to_owned(), json!("test/model"))]);
+            for field in ["reasoning", "reasoning_content"] {
+                let path = format!("messages.{field}");
+                for kind in ["accepted_value_0", "maximum_length_valid"] {
+                    let case = cases
+                        .iter()
+                        .find(|c| {
+                            c.expect_accept && c.case_kind == kind && c.attributes.contains(&path)
+                        })
+                        .unwrap_or_else(|| panic!("missing {family} {path} {kind}"));
+                    let request =
+                        materialize_endpoint_calibration_request(case, &substitutions).unwrap();
+                    let message = &request["messages"][0];
+                    assert_eq!(message["role"], "assistant");
+                    assert!(!message[field].as_str().unwrap().is_empty());
+                    validate_endpoint_request(&contract, &request).unwrap();
                 }
             }
         }
