@@ -145049,7 +145049,18 @@ State initialization...
             .cloned()
             .expect("repo catalog must retain at least one signed launch model");
         *models = vec![launch];
-        catalog["generation_execution_profiles"] = json!({});
+        // A one-model fixture cannot carry runtime entries owned by discarded models.
+        let owners = catalog_artifact_root_owners(&catalog);
+        for field in [
+            "generation_execution_profiles",
+            "vllm_execution_profiles",
+            "vllm_execution_modes",
+            "managed_execution_modes",
+        ] {
+            if let Some(entries) = catalog.get_mut(field).and_then(Value::as_object_mut) {
+                entries.retain(|root, _| owners.contains_key(root));
+            }
+        }
         catalog["catalog_id"] = json!("mayhem-test-signed-catalog");
         write_json_file(path, &catalog).unwrap();
     }
