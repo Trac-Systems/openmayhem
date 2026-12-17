@@ -57,6 +57,11 @@ runtime identity interfaces and tests. The signed recipe pins the actual shippin
 binary by size and SHA-256. A different build must be reviewed and qualified
 before publication.
 
+When the vision encoder allocates a separate workspace on an integrated GPU,
+it uses the same estimate of reclaimable file cache as the engine's memory
+planner. It preserves 24 GiB of shared memory and limits that workspace to
+1 GiB. If the memory query fails, admission refuses the media request.
+
 ## Catalog assembly
 
 Run `prepare-catalog.py --help` for the required inputs. Use the same signed

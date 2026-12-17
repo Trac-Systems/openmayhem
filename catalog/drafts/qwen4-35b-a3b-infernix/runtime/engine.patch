@@ -145,3 +145,42 @@ index a742d12..a0038ff 100644
 +    auto both = post(turn);
 +    failures += check(both && both->status == 400, "reject ambiguous input");
 +
+diff --git a/src/models/qwen4_exp/program/vision_program.cpp b/src/models/qwen4_exp/program/vision_program.cpp
+index 2cd4bf8..438c1d3 100644
+--- a/src/models/qwen4_exp/program/vision_program.cpp
++++ b/src/models/qwen4_exp/program/vision_program.cpp
+@@ -78,0 +79,19 @@ void ProgramImpl::vision_reserve(Lane& lane, std::shared_ptr<const VisionAdmissi
++namespace {
++// GB10 shares LPDDR between CUDA and the host. A snapshot read can fill the page
++// cache without reducing the pool the OS can release. Use the same cgroup-aware
++// estimate as the engine's integrated-device weight planner. Keep the provider's
++// shared reserve free and cap each separately allocated vision workspace.
++constexpr std::uint64_t kGiB = 1ULL << 30;
++constexpr std::uint64_t integrated_vision_budget(std::uint64_t free, std::uint64_t reclaimable) noexcept {
++    constexpr std::uint64_t reserve = 24 * kGiB;
++    constexpr std::uint64_t cap     = kGiB;
++    const auto reachable = std::min(free, reserve + cap) + std::min(reclaimable, reserve + cap);
++    return reachable > reserve ? std::min(reachable - reserve, cap) : 0U;
++}
++static_assert(integrated_vision_budget(0, 0) == 0);
++static_assert(integrated_vision_budget(kGiB, 23 * kGiB) == 0);
++static_assert(integrated_vision_budget(0, 24 * kGiB + (4ULL << 20)) == (4ULL << 20));
++static_assert(integrated_vision_budget(0, 49 * kGiB) == kGiB);
++static_assert(integrated_vision_budget(40 * kGiB, 0) == kGiB);
++} // namespace
++
+@@ -85,4 +104,10 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+-        std::size_t free_bytes = 0, total_bytes = 0;
+-        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+-            constexpr std::size_t kHeadroom = 1ULL << 30;
+-            bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
++        try {
++            if (!vram_) { return 0U; }
++            const auto snapshot = vram_->query();
++            if (snapshot.integrated) {
++                bytes = integrated_vision_budget(snapshot.device_free, snapshot.reclaimable);
++            } else {
++                bytes = snapshot.device_free > kGiB ? snapshot.device_free - kGiB : 0U;
++            }
++        } catch (...) {
++            return 0U; // No usable memory evidence.
