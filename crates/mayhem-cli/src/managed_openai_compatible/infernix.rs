@@ -13,6 +13,21 @@ const IMAGE_ID: &str = "sha256:b20a53a612d55298b1c4fe27af64c9e41216928120adce616
 const RECIPE: &[u8] = include_bytes!(
     "../../../../catalog/drafts/qwen4-35b-a3b-infernix/managed-runtime-recipe-v1.json"
 );
+// Keep the signed predecessor usable during an ordered catalog switch.
+// Revision selection binds the recipe, binary, advertised checks and launch flags together.
+const PREVIOUS_REV: &str = "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6";
+const PREVIOUS_RECIPE: &[u8] = include_bytes!(
+    "../../../../catalog/drafts/qwen4-35b-a3b-infernix/managed-runtime-recipe-90a49a5.json"
+);
+
+fn profile(rev: &str) -> Option<(&'static str, &'static [u8])> {
+    match rev {
+        REV => Some((BUILD, RECIPE)),
+        PREVIOUS_REV => Some(("90a49a5-om1", PREVIOUS_RECIPE)),
+        _ => None,
+    }
+}
+
 const MANIFEST: &[u8] =
     include_bytes!("../../../../catalog/drafts/qwen4-35b-a3b-infernix/snapshot-manifest.json");
 const CONTEXT: u32 = 262_144;
@@ -44,33 +59,45 @@ pub(crate) struct Recipe {
     reproducible: bool,
 }
 
-pub(crate) fn matches_server(size: u64, hash: &str) -> bool {
+pub(crate) fn matches_server(rev: &str, size: u64, hash: &str) -> bool {
+    let Some((_, template)) = profile(rev) else {
+        return false;
+    };
     size > 0
         && hash.len() == 64
-        && serde_json::from_slice::<ManagedRuntimeRecipeV1>(RECIPE).is_ok_and(|recipe| {
+        && serde_json::from_slice::<ManagedRuntimeRecipeV1>(template).is_ok_and(|recipe| {
             matches!(recipe, ManagedRuntimeRecipeV1::Gb10InfernixV1(r)
             if r.server.bytes == size && r.server.sha256 == hash)
         })
 }
 
 pub(crate) fn matches_catalog_binding(b: &mayhem_engine::OpenAiCompatibleRuntimeBinding) -> bool {
+    let Some((build, template)) = profile(&b.runtime_revision) else {
+        return false;
+    };
+    let guarded = b.runtime_revision == REV;
     b.served_model == MODEL
         && b.runtime_id == RUNTIME_ID
         && b.implementation == "infernix"
-        && b.runtime_revision == REV
-        && b.implementation_version == BUILD
+        && b.implementation_version == build
+        && b.server_info_checks.get("/version").and_then(Value::as_str) == Some(build)
         && b.served_context == CONTEXT
         && b.model_snapshot_file_count == 4
         && b.snapshot_manifest_sha256 == sha256_bytes(MANIFEST)
         && IMAGE.split_once('@').map(|x| x.1) == Some(b.container_image_digest.as_str())
-        && capacity::matches_recipe(RECIPE, b.max_concurrent, &b.runtime_recipe_sha256)
+        && capacity::matches_recipe(template, b.max_concurrent, &b.runtime_recipe_sha256)
         && b.server_info_checks
             .get("/kv_cache_dtype")
             .and_then(Value::as_str)
             == Some("int8")
         && b.server_info_checks.get("/vision") == Some(&Value::Bool(true))
-        && b.server_info_checks.get("/content_guard") == Some(&Value::Bool(true))
-        && b.server_info_checks.get("/dry_configured") == Some(&Value::Bool(true))
+        && ["/content_guard", "/dry_configured"].iter().all(|key| {
+            if guarded {
+                b.server_info_checks.get(*key) == Some(&Value::Bool(true))
+            } else {
+                !b.server_info_checks.contains_key(*key)
+            }
+        })
         && b.server_info_checks
             .get("/speculation")
             .and_then(Value::as_str)
@@ -80,16 +107,17 @@ pub(crate) fn matches_catalog_binding(b: &mayhem_engine::OpenAiCompatibleRuntime
 
 impl Recipe {
     fn validate(&self, inputs: &ManagedRuntimeInputs<'_>) -> Result<()> {
+        let (_, template) = profile(&self.build_revision)
+            .ok_or_else(|| anyhow::anyhow!("unknown Infernix build"))?;
         ensure!(
             self.schema_version == 1
                 && self.public_model_id == MODEL
                 && inputs.public_model_id == MODEL
                 && self.container_image == IMAGE
                 && inputs.runtime_id == RUNTIME_ID
-                && self.build_revision == REV
-                && inputs.runtime_revision == REV
+                && self.build_revision == inputs.runtime_revision
                 && IMAGE.split_once('@').map(|x| x.1) == Some(inputs.container_image_digest)
-                && matches_server(self.server.bytes, &self.server.sha256),
+                && matches_server(&self.build_revision, self.server.bytes, &self.server.sha256),
             "Infernix requires the reviewed Qwen4 engine and container"
         );
         let a = &self.artifact;
@@ -107,16 +135,19 @@ impl Recipe {
         ensure!(
             self.context == CONTEXT
                 && self.max_concurrent == inputs.max_concurrent
-                && capacity::matches_recipe(RECIPE, inputs.max_concurrent, inputs.recipe_sha256),
+                && capacity::matches_recipe(template, inputs.max_concurrent, inputs.recipe_sha256),
             "Infernix context or session count differs from the signed recipe"
         );
         Ok(())
     }
 
     fn launch_args(&self) -> Result<Vec<String>> {
-        ensure!(self.reproducible, "Infernix requires reproducible execution");
+        ensure!(
+            self.reproducible,
+            "Infernix requires reproducible execution"
+        );
         let kv = capacity::context_pool(self.context, self.max_concurrent)?;
-        let args = [
+        let mut args = [
             "--read-only",
             "--tmpfs=/tmp:rw,nosuid,nodev,size=512m",
             "--ulimit=memlock=-1:-1",
@@ -147,16 +178,6 @@ impl Recipe {
             "31",
             "--ngram-min-match",
             "8",
-            "--content-guard",
-            "stop",
-            "--dry-multiplier",
-            "0.8",
-            "--dry-base",
-            "1.75",
-            "--dry-allowed-length",
-            "3",
-            "--dry-penalty-last-n",
-            "64",
             "--kv-dtype",
             &self.kv_dtype,
             "--prefill-chunk",
@@ -195,6 +216,30 @@ impl Recipe {
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
+        match self.build_revision.as_str() {
+            REV => {
+                let idx = args.iter().position(|v| v == "--kv-dtype").unwrap();
+                args.splice(
+                    idx..idx,
+                    [
+                        "--content-guard",
+                        "stop",
+                        "--dry-multiplier",
+                        "0.8",
+                        "--dry-base",
+                        "1.75",
+                        "--dry-allowed-length",
+                        "3",
+                        "--dry-penalty-last-n",
+                        "64",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            }
+            PREVIOUS_REV => {}
+            _ => anyhow::bail!("unknown Infernix build"),
+        }
         Ok(args)
     }
 }
@@ -361,7 +406,9 @@ mod tests {
             ] {
                 assert!(args.windows(2).any(|p| p == pair));
             }
-            assert!(!args.iter().any(|a| matches!(a.as_str(), "--fast-path" | "--restore-tool-reasoning")));
+            assert!(!args
+                .iter()
+                .any(|a| matches!(a.as_str(), "--fast-path" | "--restore-tool-reasoning")));
         }
         recipe.reproducible = false;
         assert!(recipe.launch_args().is_err());
@@ -402,6 +449,48 @@ mod tests {
     }
 
     #[test]
+    fn predecessor_is_accepted_only_as_a_complete_profile() {
+        let ManagedRuntimeRecipeV1::Gb10InfernixV1(old) =
+            serde_json::from_slice(PREVIOUS_RECIPE).unwrap()
+        else {
+            panic!("recipe")
+        };
+        let mut binding: mayhem_engine::OpenAiCompatibleRuntimeBinding =
+            serde_json::from_slice(include_bytes!(
+                "../../../../catalog/drafts/qwen4-35b-a3b-infernix/runtime-binding.bootstrap.json"
+            ))
+            .unwrap();
+        binding.runtime_revision = PREVIOUS_REV.to_owned();
+        assert!(!matches_catalog_binding(&binding));
+        binding.runtime_recipe_sha256 = sha256_bytes(PREVIOUS_RECIPE);
+        binding.implementation_version = "90a49a5-om1".to_owned();
+        binding
+            .server_info_checks
+            .insert("/version".to_owned(), json!("90a49a5-om1"));
+        assert!(!matches_catalog_binding(&binding));
+        binding.server_info_checks.remove("/content_guard");
+        binding.server_info_checks.remove("/dry_configured");
+        assert!(matches_catalog_binding(&binding));
+        assert!(matches_server(
+            PREVIOUS_REV,
+            old.server.bytes,
+            &old.server.sha256
+        ));
+        assert!(!matches_server(REV, old.server.bytes, &old.server.sha256));
+        let current = recipe();
+        assert!(!matches_server(
+            PREVIOUS_REV,
+            current.server.bytes,
+            &current.server.sha256
+        ));
+        assert!(old
+            .launch_args()
+            .unwrap()
+            .iter()
+            .all(|s| !s.starts_with("--dry-") && s != "--content-guard"));
+    }
+
+    #[test]
     fn refuse_corrupt_binary_and_replace_only_the_private_copy() {
         let root = std::env::temp_dir().join(format!("mayhem-infernix-{}", random_hex(8).unwrap()));
         fs::create_dir(&root).unwrap();
@@ -418,7 +507,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"mock");
         fs::write(&file, b"nope").unwrap();
         assert!(install_binary(&root, &file, &binary).is_err());
-        assert!(!matches_server(0, &"0".repeat(64)));
+        assert!(!matches_server(REV, 0, &"0".repeat(64)));
         fs::remove_dir_all(&root).unwrap();
     }
 }
