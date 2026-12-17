@@ -125336,6 +125336,15 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
             "model emitted malformed structured output"
         );
 
+        let invalid_output = anyhow::Error::new(EngineError::InvalidOutput(
+            "native tool markup in assistant content".into(),
+        ))
+        .context("generating provider session response with mayhem-engine");
+        assert_eq!(
+            provider_response_error_code(&invalid_output),
+            "model_output_invalid"
+        );
+
         let engine_error = anyhow::Error::new(EngineError::Needle("worker exited".to_owned()))
             .context("generating provider response");
         assert_eq!(

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 mod deepseek_usage;
+mod infernix_tool_text;
 
 use crate::{
     verify_artifact, CancellationToken, ConcurrentGenerationBackend, EngineBackend, EngineError,
@@ -1417,11 +1418,14 @@ fn generate(
     let _permit = loaded.gate.acquire(cancellation)?;
     let native_usage = mayhem_proto::is_native_deepseek_v41(&loaded.runtime.served_model);
     let body = generation_request_body(&loaded.runtime, request)?;
-    let non_reasoning_kwargs = loaded
-        .runtime
-        .preflight
-        .non_reasoning_chat_template_kwargs
-        .clone();
+    let policy = StreamPolicy {
+        non_reasoning_kwargs: loaded
+            .runtime
+            .preflight
+            .non_reasoning_chat_template_kwargs
+            .clone(),
+        guard_infernix_tools: infernix_tool_text::enabled(&loaded.runtime.implementation, &body),
+    };
     let url = endpoint_url(&loaded.base_url, "v1/chat/completions")?;
     // Unbounded delivery keeps cancellation from deadlocking behind a full
     // producer queue while the caller is unwinding after a disconnect.
@@ -1437,7 +1441,7 @@ fn generate(
                 client,
                 url,
                 body,
-                non_reasoning_kwargs,
+                policy,
                 network_cancellation,
                 worker_cancellation,
                 events_tx,
@@ -1570,19 +1574,30 @@ fn uses_deepseek_stream_usage(body: &Value) -> bool {
         && body.get("model").and_then(Value::as_str).is_some_and(mayhem_proto::is_native_deepseek_v41)
 }
 
+#[derive(Default)]
+struct StreamPolicy {
+    non_reasoning_kwargs: BTreeMap<String, Value>,
+    guard_infernix_tools: bool,
+}
+
 async fn stream_completion(
     client: Client,
     url: Url,
     body: Value,
-    non_reasoning_kwargs: BTreeMap<String, Value>,
+    policy: StreamPolicy,
     cancellation: CancellationToken,
     internal_cancellation: CancellationToken,
     events: mpsc::Sender<StreamEvent>,
 ) -> Result<()> {
+    let StreamPolicy {
+        non_reasoning_kwargs,
+        guard_infernix_tools,
+    } = policy;
     let first = stream_completion_attempt(
         &client,
         &url,
         &body,
+        guard_infernix_tools,
         &cancellation,
         &internal_cancellation,
         &events,
@@ -1634,6 +1649,7 @@ async fn stream_completion(
             &client,
             &url,
             &retry_body,
+            guard_infernix_tools,
             &cancellation,
             &internal_cancellation,
             &events,
@@ -1700,6 +1716,7 @@ async fn stream_completion_attempt(
     client: &Client,
     url: &Url,
     body: &Value,
+    guard_infernix_tools: bool,
     cancellation: &CancellationToken,
     internal_cancellation: &CancellationToken,
     events: &mpsc::Sender<StreamEvent>,
@@ -1720,7 +1737,10 @@ async fn stream_completion_attempt(
     }
     let mut bytes = response.bytes_stream();
     let mut pending = Vec::new();
-    let mut collector = StreamCollector::default();
+    let mut collector = StreamCollector {
+        tool_text: guard_infernix_tools.then(infernix_tool_text::Guard::default),
+        ..StreamCollector::default()
+    };
     if uses_deepseek_stream_usage(body) {
         let max_output = body
             .get("max_tokens")
@@ -1786,6 +1806,7 @@ fn push_sse_bytes(
 
 #[derive(Default)]
 struct StreamCollector {
+    tool_text: Option<infernix_tool_text::Guard>,
     generation_timing: Option<crate::GenerationTiming>,
     text: String,
     reasoning: String,
@@ -1984,12 +2005,11 @@ impl StreamCollector {
                 if !content.is_empty() {
                     self.close_reasoning(events)?;
                     self.text.push_str(content);
-                    events
-                        .send(StreamEvent::Text {
-                            kind: StreamTextKind::Content,
-                            text: content.to_owned(),
-                        })
-                        .map_err(|_| EngineError::Cancelled)?;
+                    if let Some(guard) = &mut self.tool_text {
+                        guard.push(&self.text, events)?;
+                    } else {
+                        infernix_tool_text::send_content(content, events)?;
+                    }
                 }
             }
             for call in delta
@@ -2039,6 +2059,9 @@ impl StreamCollector {
             self.usage = native_usage
                 .final_usage
                 .ok_or_else(|| backend_error("DeepSeek stream ended without final native usage"))?;
+        }
+        if let Some(guard) = self.tool_text.take() {
+            guard.finish(&self.text, events)?;
         }
         self.close_reasoning(events)?;
         let mut output = mayhem_proto::openai_compatible_canary_output(&self.reasoning, &self.text);
@@ -4097,6 +4120,63 @@ mod tests {
     }
 
     #[test]
+    fn infernix_orphaned_tool_tail_is_never_an_answer() {
+        let binding: OpenAiCompatibleRuntimeBinding = serde_json::from_slice(include_bytes!(
+            "../../../catalog/drafts/qwen4-35b-a3b-infernix/runtime-binding.bootstrap.json"
+        ))
+        .unwrap();
+        let mut request = GenerateRequest::new("Update the file.");
+        request.tools = vec![json!({"type":"function",
+            "function":{"name":"write_file","parameters":{"type":"object"}}})];
+        let body = generation_request_body(&binding, request).unwrap();
+        let mut lines = vec![];
+        let mut contents = vec!["I will update the file.\n"];
+        let tail = "</parameter> <parameter=path> report.js </parameter> </function> </tool_call>";
+        contents.extend((0..tail.len()).map(|i| &tail[i..i + 1]));
+        for content in contents {
+            let frame = json!({"choices":[{"delta":{"content":content}}]});
+            lines.push(format!("data: {frame}\n\n").into_bytes());
+        }
+        lines.push(
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                .to_vec(),
+        );
+        let base = spawn_sse_server(lines, false);
+        let client = Client::builder().build().unwrap();
+        let url = Url::parse(&format!("{base}v1/chat/completions")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let result = run_async(move || async move {
+            let policy = StreamPolicy {
+                guard_infernix_tools: infernix_tool_text::enabled(&binding.implementation, &body),
+                ..StreamPolicy::default()
+            };
+            stream_completion(
+                client,
+                url,
+                body,
+                policy,
+                CancellationToken::new(),
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+        });
+        let mut visible = String::new();
+        for event in rx {
+            match event {
+                StreamEvent::Text {
+                    kind: StreamTextKind::Content,
+                    text,
+                } => visible.push_str(&text),
+                StreamEvent::Complete(_) => panic!("a broken tool call completed as an answer"),
+                _ => panic!("unexpected event for plain content"),
+            }
+        }
+        assert_eq!(visible, "I will update the file.\n");
+        assert!(matches!(result, Err(EngineError::InvalidOutput(_))));
+    }
+
+    #[test]
     fn actual_http_stream_retains_split_utf8_and_sse_boundaries() {
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Grüße\"}}]}\n\n";
         let bytes = line.as_bytes();
@@ -4121,7 +4201,7 @@ mod tests {
                 client,
                 url,
                 json!({}),
-                BTreeMap::new(),
+                StreamPolicy::default(),
                 CancellationToken::new(),
                 CancellationToken::new(),
                 tx,
@@ -4160,7 +4240,10 @@ mod tests {
                     "tool_choice":"auto",
                     "chat_template_kwargs":{"enable_thinking":true}
                 }),
-                BTreeMap::from([("enable_thinking".to_owned(), json!(false))]),
+                StreamPolicy {
+                    non_reasoning_kwargs: BTreeMap::from([("enable_thinking".to_owned(), json!(false))]),
+                    ..StreamPolicy::default()
+                },
                 CancellationToken::new(),
                 CancellationToken::new(),
                 tx,
