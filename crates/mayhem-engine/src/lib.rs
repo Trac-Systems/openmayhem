@@ -69,6 +69,8 @@ pub enum EngineError {
     InvalidRequest(String),
     #[error("invalid model output: {0}")]
     InvalidOutput(String),
+    #[error("model stopped after repeating the same output")]
+    OutputRepetition,
     #[error("engine request cancelled")]
     Cancelled,
     #[error("model has not been loaded")]

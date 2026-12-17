@@ -82691,6 +82691,10 @@ fn provider_response_error_code(error: &anyhow::Error) -> &'static str {
     }) {
         "request_invalid"
     } else if error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<EngineError>(), Some(EngineError::OutputRepetition))
+    }) {
+        "model_output_repetition"
+    } else if error.chain().any(|cause| {
         cause.is::<ProviderSessionOutputError>()
             || cause
                 .downcast_ref::<EngineError>()
@@ -82743,6 +82747,7 @@ fn provider_response_error_message(error: &anyhow::Error) -> String {
                             error,
                             EngineError::InvalidRequest(_)
                                 | EngineError::InvalidOutput(_)
+                                | EngineError::OutputRepetition
                                 | EngineError::PromptTooLong { .. }
                         )
                         .then(|| error.to_string())
@@ -125304,6 +125309,10 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
 
     #[test]
     fn provider_response_error_code_distinguishes_buyer_input_from_engine_failure() {
+        let repeated = anyhow::Error::new(EngineError::OutputRepetition)
+            .context("generating provider response");
+        assert_eq!(provider_response_error_code(&repeated), "model_output_repetition");
+        assert_eq!(provider_response_error_message(&repeated), "model stopped after repeating the same output");
         let request_error =
             anyhow::Error::new(EngineError::InvalidRequest("bad tool schema".to_owned()))
                 .context("generating provider response");

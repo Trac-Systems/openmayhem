@@ -3,9 +3,9 @@
   "lifecycle": "managed_or_verified_attach",
   "runtime_id": "infernix-qwen4-gb10",
   "runtime_version": "1.0.0",
-  "runtime_revision": "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6",
+  "runtime_revision": "9891ac7ecd30036d21deca74bb98f2d304a616be",
   "implementation": "infernix",
-  "implementation_version": "90a49a5-om1",
+  "implementation_version": "9891ac7-om1",
   "container_image_digest": "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
   "served_model": "rororova/Qwen4-35B-A3B-Uncensored",
   "native_context": 1048576,
@@ -15,7 +15,7 @@
   "snapshot_manifest_sidecar": "snapshot_manifest",
   "snapshot_manifest_sha256": "47352fe874e0086b9e410d989681922db0886e37b63cd87250e7ed777970abae",
   "runtime_recipe_sidecar": "runtime_recipe",
-  "runtime_recipe_sha256": "d0ede9cefa59e559ef0abc386dc6979555d5ffecd6f4e9c339e230f76601f82c",
+  "runtime_recipe_sha256": "dfea4ae2caa60725dde6b720c176b456e9b02f32eba8ac03e77728b3cf6558b3",
   "capabilities": [
     "cancellation",
     "image",
@@ -27,7 +27,7 @@
     "video"
   ],
   "server_info_checks": {
-    "/version": "90a49a5-om1",
+    "/version": "9891ac7-om1",
     "/model": "rororova/Qwen4-35B-A3B-Uncensored",
     "/slots": 2,
     "/context": 262144,
@@ -35,7 +35,9 @@
     "/kv_cache_dtype": "int8",
     "/prefix_cache": true,
     "/vision": true,
-    "/speculation": "mtp"
+    "/speculation": "mtp",
+    "/content_guard": true,
+    "/dry_configured": true
   },
   "preflight": {
     "non_reasoning_chat_template_kwargs": {

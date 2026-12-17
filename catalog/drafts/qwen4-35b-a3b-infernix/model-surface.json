@@ -1898,7 +1898,7 @@
           }
         ],
         "research_evidence": [
-          "Qwen4 exposes off, low, high and xhigh. Use enable_thinking=false without an effort for off. The server and embedded template accept different names for this mode. See src/serve/translate.cpp and src/serve/request.h at 90a49a5a0d329b6206ccd728e6a4f7e2a318bff6."
+          "Qwen4 exposes off, low, high and xhigh. Use enable_thinking=false without an effort for off. The server and embedded template accept different names for this mode. See src/serve/translate.cpp and src/serve/request.h at 9891ac7ecd30036d21deca74bb98f2d304a616be."
         ]
       },
       {
@@ -1918,13 +1918,13 @@
           }
         ],
         "research_evidence": [
-          "Infernix resolves preserve_thinking on each request. Earlier assistant reasoning is supplied by the caller. See src/serve/openai_chat_request.cpp at 90a49a5a0d329b6206ccd728e6a4f7e2a318bff6."
+          "Infernix resolves preserve_thinking on each request. Earlier assistant reasoning is supplied by the caller. See src/serve/openai_chat_request.cpp at 9891ac7ecd30036d21deca74bb98f2d304a616be."
         ]
       }
     ]
   },
   "canary": {
-    "set_id": "canary-qwen4-35b-a3b-infernix-q8all-v1",
+    "set_id": "canary-qwen4-35b-a3b-infernix-q8all-v2",
     "verification_method": "token_fingerprint",
     "match_min": 1.0,
     "fingerprints": {},
@@ -1948,8 +1948,8 @@
       "preserve_thinking"
     ],
     "evidence": [
-      "Qwen4 exposes off, low, high and xhigh. Use enable_thinking=false without an effort for off. The server and embedded template accept different names for this mode. See src/serve/translate.cpp and src/serve/request.h at 90a49a5a0d329b6206ccd728e6a4f7e2a318bff6.",
-      "Infernix resolves preserve_thinking on each request. Earlier assistant reasoning is supplied by the caller. See src/serve/openai_chat_request.cpp at 90a49a5a0d329b6206ccd728e6a4f7e2a318bff6."
+      "Qwen4 exposes off, low, high and xhigh. Use enable_thinking=false without an effort for off. The server and embedded template accept different names for this mode. See src/serve/translate.cpp and src/serve/request.h at 9891ac7ecd30036d21deca74bb98f2d304a616be.",
+      "Infernix resolves preserve_thinking on each request. Earlier assistant reasoning is supplied by the caller. See src/serve/openai_chat_request.cpp at 9891ac7ecd30036d21deca74bb98f2d304a616be."
     ],
     "calibrated": {},
     "unsupported": {}

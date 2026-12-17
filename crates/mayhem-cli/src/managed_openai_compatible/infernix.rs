@@ -5,8 +5,8 @@ use mayhem_proto::QWEN4_INFERNIX_MODEL_ID as MODEL;
 use serde_json::Value;
 
 pub(crate) const RUNTIME_ID: &str = "infernix-qwen4-gb10";
-const BUILD: &str = "90a49a5-om1";
-const REV: &str = "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6";
+const BUILD: &str = "9891ac7-om1";
+const REV: &str = "9891ac7ecd30036d21deca74bb98f2d304a616be";
 const IMAGE: &str =
     "vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67";
 const IMAGE_ID: &str = "sha256:b20a53a612d55298b1c4fe27af64c9e41216928120adce6166129fbd0cfb56a2";
@@ -69,6 +69,8 @@ pub(crate) fn matches_catalog_binding(b: &mayhem_engine::OpenAiCompatibleRuntime
             .and_then(Value::as_str)
             == Some("int8")
         && b.server_info_checks.get("/vision") == Some(&Value::Bool(true))
+        && b.server_info_checks.get("/content_guard") == Some(&Value::Bool(true))
+        && b.server_info_checks.get("/dry_configured") == Some(&Value::Bool(true))
         && b.server_info_checks
             .get("/speculation")
             .and_then(Value::as_str)
@@ -145,6 +147,16 @@ impl Recipe {
             "31",
             "--ngram-min-match",
             "8",
+            "--content-guard",
+            "stop",
+            "--dry-multiplier",
+            "0.8",
+            "--dry-base",
+            "1.75",
+            "--dry-allowed-length",
+            "3",
+            "--dry-penalty-last-n",
+            "64",
             "--kv-dtype",
             &self.kv_dtype,
             "--prefill-chunk",
@@ -340,6 +352,15 @@ mod tests {
                 .windows(3)
                 .any(|p| p == ["--entrypoint", SERVER, IMAGE_ID]));
             assert!(args.iter().any(|a| a == "--reproducible"));
+            for pair in [
+                ["--content-guard", "stop"],
+                ["--dry-multiplier", "0.8"],
+                ["--dry-base", "1.75"],
+                ["--dry-allowed-length", "3"],
+                ["--dry-penalty-last-n", "64"],
+            ] {
+                assert!(args.windows(2).any(|p| p == pair));
+            }
             assert!(!args.iter().any(|a| matches!(a.as_str(), "--fast-path" | "--restore-tool-reasoning")));
         }
         recipe.reproducible = false;
@@ -360,6 +381,8 @@ mod tests {
         for (key, bad) in [
             ("/kv_cache_dtype", json!("fp8")),
             ("/prefix_cache", json!(false)),
+            ("/content_guard", json!(false)),
+            ("/dry_configured", json!(false)),
             ("/speculation", json!("off")),
             ("/kv_tokens", json!(1)),
         ] {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble an additive Qwen4 native catalog using Core's existing evidence commands."""
+"""Assemble a Qwen4 native catalog using Core's existing evidence commands."""
 
 import argparse
 import hashlib
@@ -18,10 +18,10 @@ RATE_SOURCE = "hauhaucs/qwen3.6-35b-a3b-uncensored"
 MANIFEST_PATH = Path(__file__).with_name("snapshot-manifest.json")
 MANIFEST_SHA256 = "47352fe874e0086b9e410d989681922db0886e37b63cd87250e7ed777970abae"
 RECIPE_PATH = "managed-runtime-recipe-v1.json"
-RECIPE_SHA256 = "d0ede9cefa59e559ef0abc386dc6979555d5ffecd6f4e9c339e230f76601f82c"
+RECIPE_SHA256 = "dfea4ae2caa60725dde6b720c176b456e9b02f32eba8ac03e77728b3cf6558b3"
 RUNTIME_ID = "infernix-qwen4-gb10"
-RUNTIME_BUILD = "90a49a5-om1"
-RUNTIME_REVISION = "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6"
+RUNTIME_BUILD = "9891ac7-om1"
+RUNTIME_REVISION = "9891ac7ecd30036d21deca74bb98f2d304a616be"
 IMAGE_DIGEST = "sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67"
 EXTENSION_FIELD = "model_extensions"
 
@@ -174,6 +174,42 @@ def append_model_extension(raw_base, version, model, extension, root, profile):
         cursor += 1
 
 
+def remove_predecessor(catalog):
+    """Remove only the qualified predecessor from an in-memory working copy.
+
+    Both binaries use the same weight root. Never leave two competing
+    execution profiles or fingerprint sets for that root in a draft.
+    """
+    versions = catalog.get(EXTENSION_FIELD, {}).get("versions", {})
+    old = versions.get("0.2.327", {})
+    rows = old.get("models", [])
+    matches = [row for row in rows if row["model_id"] == MODEL_ID]
+    if not matches:
+        return None
+    require(len(matches) == 1, "ambiguous previous Qwen4 entry")
+    previous = matches[0]
+    artifacts = previous["artifacts"]
+    require(set(artifacts) == {ARTIFACT}, "unexpected Qwen4 artifact set")
+    artifact = artifacts[ARTIFACT]
+    binding = artifact["openai_compatible"]
+    root = artifact["artifact_root"]
+    require(binding["implementation_version"] == "90a49a5-om1"
+            and binding["runtime_recipe_sha256"] == "d0ede9cefa59e559ef0abc386dc6979555d5ffecd6f4e9c339e230f76601f82c"
+            and binding["snapshot_manifest_sha256"] == MANIFEST_SHA256
+            and binding["served_context"] == 262144 and binding["max_concurrent"] == 2,
+            "unexpected predecessor runtime")
+    profiles = old.get("generation_execution_profiles", {})
+    require(root in profiles and profiles[root]["max_concurrent"] == 2,
+            "missing predecessor dispatch proof")
+    rows.remove(previous)
+    del profiles[root]
+    if not profiles:
+        del old["generation_execution_profiles"]
+    if old == {"models": []}:
+        del versions["0.2.327"]
+    return previous
+
+
 def prepare(args, output):
     require(sha256(args.runtime_recipe) == RECIPE_SHA256,
             "Qwen4 requires the pinned Infernix GB10 runtime recipe")
@@ -195,6 +231,7 @@ def prepare(args, output):
             "the signed base does not match the operator's active catalog anchor hash")
     raw_base = base.read_bytes()
     catalog = json.loads(raw_base)
+    previous = remove_predecessor(catalog)
     extension = catalog.get(EXTENSION_FIELD, {"schema_version": 1})
     existing_models = [*catalog["models"],
                        *(model for group in extension.get("versions", {}).values() for model in group["models"])]
@@ -235,6 +272,12 @@ def prepare(args, output):
                 "revision": manifest["canonical_hf_revision"], "publisher_key": "huggingface-repo"}
     snapshot_digest = artifact_metadata(args.mayhem, args.snapshot_dir)
     root = snapshot_digest["artifact_root"]
+    if previous:
+        require(previous["artifacts"][ARTIFACT]["artifact_root"] == root
+                and previous["price_ref_au"] == source_rate,
+                "a runtime replacement cannot change the weights or price")
+        if args.canary_report:
+            require(args.min_app_version == "0.2.329", "wrong runtime release version")
     require(all(artifact["artifact_root"] != root for row in existing_models
                 for artifact in row["artifacts"].values()), "snapshot root already belongs to an existing model")
     sidecars = {}
@@ -251,6 +294,8 @@ def prepare(args, output):
     require(all(binding.get(field) == value for field, value in expected_runtime.items())
             and "prefix_cache" in binding["capabilities"]
             and binding["server_info_checks"].get("/version") == RUNTIME_BUILD
+            and binding["server_info_checks"].get("/content_guard") is True
+            and binding["server_info_checks"].get("/dry_configured") is True
             and binding["server_info_checks"].get("/kv_cache_dtype") == "int8",
             "runtime binding must match the pinned managed GB10 build, prefix caching and INT8 KV checks")
     require(model["caps"]["ctx_max"] == binding["native_context"],
@@ -370,6 +415,7 @@ def prepare(args, output):
                 if not profiles:
                     del release["generation_execution_profiles"]
             parent = json.loads(raw_base)
+            require(remove_predecessor(parent) == previous, "predecessor changed during assembly")
             old_extension = parent.get(EXTENSION_FIELD, {})
             if args.min_app_version not in old_extension.get("versions", {}):
                 require(check[EXTENSION_FIELD]["versions"].pop(args.min_app_version) == {"models": []},

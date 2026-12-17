@@ -1930,6 +1930,11 @@ impl StreamCollector {
             .flatten()
         {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                // This is a terminal guard signal, including when a partial tool
+                // has been buffered. Never finalize or retry the partial response.
+                if reason == "content_repetition" {
+                    return Err(EngineError::OutputRepetition);
+                }
                 self.native_finish_reason = Some(match reason {
                     "stop" => "stop",
                     "length" => "length",
@@ -4117,6 +4122,25 @@ mod tests {
         assert!(!receiver
             .try_iter()
             .any(|event| matches!(event, StreamEvent::Usage { .. })));
+    }
+
+    #[test]
+    fn infernix_repetition_rejects_partial_output_without_retry() {
+        let (tx, rx) = mpsc::channel();
+        let mut collector = StreamCollector::default();
+        collector.push(json!({"choices":[{"delta":{"content":"draft"}}]}), &tx).unwrap();
+        let error = collector.push(json!({"choices":[{
+            "finish_reason":"content_repetition",
+            "delta":{"tool_calls":[{"index":0,"function":{"name":"write","arguments":"{}"}}]}
+        }]}), &tx).unwrap_err();
+        assert!(matches!(error, EngineError::OutputRepetition));
+        assert!(collector.finish_reason.is_none());
+        assert_eq!(rx.try_iter().count(), 1);
+        for (reason, expected) in [("stop", FinishReason::Stop), ("length", FinishReason::Length)] {
+            let mut normal = StreamCollector::default();
+            normal.push(json!({"choices":[{"delta":{},"finish_reason":reason}]}), &tx).unwrap();
+            assert_eq!(normal.finish_reason, Some(expected));
+        }
     }
 
     #[test]

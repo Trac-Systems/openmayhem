@@ -26,17 +26,13 @@ isolated, repeated and overlapping output fingerprints.
 
 ## Build the engine for review
 
-Use a clean checkout of [Infernix](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/tree/90a49a5a0d329b6206ccd728e6a4f7e2a318bff6)
-at the revision in the recipe. Set `DRAFT` to this directory's absolute path and
-`SOURCE` to the snapshot of the linked model conversion at the pinned revision.
+Use a clean checkout of [Infernix](https://github.com/eugene-kamenev/Infernix-dgx-spark-gb10/tree/9891ac7ecd30036d21deca74bb98f2d304a616be)
+at the revision in the recipe. Set `DRAFT` to this directory's absolute path.
 Run these commands from the engine checkout on a GB10 host.
 
 ```sh
 set -eu
-test "$(git rev-parse HEAD)" = 90a49a5a0d329b6206ccd728e6a4f7e2a318bff6
-patch="$SOURCE/patches/infernix-toolcall-nonfatal.patch"
-echo "28e229b06305865d720837766e75d50a2238685ca04544c9c6b2f4fab105452c  $patch" | sha256sum -c -
-git apply "$patch"
+test "$(git rev-parse HEAD)" = 9891ac7ecd30036d21deca74bb98f2d304a616be
 git apply --unidiff-zero "$DRAFT/runtime/engine.patch"
 sha256sum -c "$DRAFT/runtime/engine-sources.sha256"
 docker build -t mayhem-infernix-build "$DRAFT/runtime"
@@ -51,6 +47,14 @@ docker run --rm --network none --gpus=device=0 --user "$(id -u):$(id -g)" \
   ctest --test-dir build-native -R '^infernix_(tool_call_parser|http_stream_refusals)_test$' \
         --no-tests=error --output-on-failure --timeout 120
 ```
+
+The engine applies DRY to the last 64 tokens (multiplier 0.8, base 1.75,
+allowed length 3). The content guard checks every 256 content tokens. It
+recognizes exact periods through 256 characters across a 2,048-character
+tail, or a run of 256 identical bytes. It skips tool arguments and constrained
+output. Its private finish reason `content_repetition` becomes a terminal
+model error in Core. A partial response must never execute a tool or cause
+an automatic buyer retry. The reasoning guard keeps its own limits.
 
 OpenMayhem's changes in `runtime/engine.patch` add the local tokenization and
 runtime identity interfaces and tests. The signed recipe pins the actual shipping

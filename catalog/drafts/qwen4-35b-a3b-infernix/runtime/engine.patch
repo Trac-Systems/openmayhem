@@ -1,12 +1,106 @@
+diff --git a/include/infernix/types.h b/include/infernix/types.h
+index 08548f34..99744ddf 100644
+--- a/include/infernix/types.h
++++ b/include/infernix/types.h
+@@ -1823,0 +1824 @@ struct ThinkingBudgetStats {
++    bool content_loop_detected         = false;
+diff --git a/src/models/qwen3_5/frontend/output_session.cpp b/src/models/qwen3_5/frontend/output_session.cpp
+index f43f8be6..30806447 100644
+--- a/src/models/qwen3_5/frontend/output_session.cpp
++++ b/src/models/qwen3_5/frontend/output_session.cpp
+@@ -833 +833 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
+-    // periodic-tail measure: the last 2,048 content characters are one period at most 64 long
++    // periodic-tail measure: the last 2,048 content characters are one period at most 256 long
+@@ -841 +841 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
+-        const double coverage = (run || periodic_tail(semantic.content_tail)) ? 1.0 : 0.0;
++        const double coverage = (run || periodic_tail(semantic.content_tail, kContentPeriod)) ? 1.0 : 0.0;
+@@ -1066,0 +1067 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
++        .content_loop_detected = impl_->semantic.content_detected,
+diff --git a/src/models/qwen3_5/frontend/reasoning_loop.cpp b/src/models/qwen3_5/frontend/reasoning_loop.cpp
+index 7c44a0b2..63d80b55 100644
+--- a/src/models/qwen3_5/frontend/reasoning_loop.cpp
++++ b/src/models/qwen3_5/frontend/reasoning_loop.cpp
+@@ -194 +194 @@ void append_tail(std::string_view bytes, std::string& tail) {
+-bool periodic_tail(std::string_view text) {
++bool periodic_tail(std::string_view text, std::size_t max_period) {
+@@ -198 +198 @@ bool periodic_tail(std::string_view text) {
+-    // Strata's period counts characters: the bytes of the tail's first 1..kLoopTailPeriod characters.
++    // Strata's period counts characters: the bytes of the tail's first 1..max_period characters.
+@@ -202 +202 @@ bool periodic_tail(std::string_view text) {
+-    for (std::size_t characters = 1; characters <= kLoopTailPeriod; ++characters) {
++    for (std::size_t characters = 1; characters <= max_period; ++characters) {
+diff --git a/src/models/qwen3_5/frontend/reasoning_loop.h b/src/models/qwen3_5/frontend/reasoning_loop.h
+index 85f7f752..ef000f60 100644
+--- a/src/models/qwen3_5/frontend/reasoning_loop.h
++++ b/src/models/qwen3_5/frontend/reasoning_loop.h
+@@ -56 +56,5 @@ void append_tail(std::string_view bytes, std::string& tail);
+-[[nodiscard]] bool periodic_tail(std::string_view text);
++[[nodiscard]] bool periodic_tail(std::string_view text, std::size_t max_period = kLoopTailPeriod);
++
++// Visible answers must repeat at least eight times within the bounded tail.
++// Keep the independent reasoning policy and its original periodicity limit.
++inline constexpr std::size_t kContentPeriod = kLoopTailChars / 8U;
+diff --git a/src/models/qwen4_exp/program/vision_program.cpp b/src/models/qwen4_exp/program/vision_program.cpp
+index 79a96a53..ca51c8d2 100644
+--- a/src/models/qwen4_exp/program/vision_program.cpp
++++ b/src/models/qwen4_exp/program/vision_program.cpp
+@@ -78,0 +79,19 @@ void ProgramImpl::vision_reserve(Lane& lane, std::shared_ptr<const VisionAdmissi
++namespace {
++// GB10 shares LPDDR between CUDA and the host. A snapshot read can fill the page
++// cache without reducing the pool the OS can release. Use the same cgroup-aware
++// estimate as the engine's integrated-device weight planner. Keep the provider's
++// shared reserve free and cap each separately allocated vision workspace.
++constexpr std::uint64_t kGiB = 1ULL << 30;
++constexpr std::uint64_t integrated_vision_budget(std::uint64_t free, std::uint64_t reclaimable) noexcept {
++    constexpr std::uint64_t reserve = 24 * kGiB;
++    constexpr std::uint64_t cap     = kGiB;
++    const auto reachable = std::min(free, reserve + cap) + std::min(reclaimable, reserve + cap);
++    return reachable > reserve ? std::min(reachable - reserve, cap) : 0U;
++}
++static_assert(integrated_vision_budget(0, 0) == 0);
++static_assert(integrated_vision_budget(kGiB, 23 * kGiB) == 0);
++static_assert(integrated_vision_budget(0, 24 * kGiB + (4ULL << 20)) == (4ULL << 20));
++static_assert(integrated_vision_budget(0, 49 * kGiB) == kGiB);
++static_assert(integrated_vision_budget(40 * kGiB, 0) == kGiB);
++} // namespace
++
+@@ -85,15 +104,7 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+-        constexpr std::uint64_t kHeadroom = 1ULL << 30;
+-        std::uint64_t reachable           = 0U;
+-        if (vram_ != nullptr) {
+-            try {
+-                const VramSnapshot snap = vram_->query();
+-                reachable               = static_cast<std::uint64_t>(snap.device_free) +
+-                            (snap.integrated ? snap.reclaimable : 0U);
+-            } catch (...) {
+-                reachable = 0U;
+-            }
+-        }
+-        if (reachable == 0U) {
+-            std::size_t free_bytes = 0, total_bytes = 0;
+-            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+-                reachable = static_cast<std::uint64_t>(free_bytes);
++        try {
++            if (!vram_) { return 0U; }
++            const auto snapshot = vram_->query();
++            if (snapshot.integrated) {
++                bytes = integrated_vision_budget(snapshot.device_free, snapshot.reclaimable);
++            } else {
++                bytes = snapshot.device_free > kGiB ? snapshot.device_free - kGiB : 0U;
+@@ -100,0 +112,2 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
++        } catch (...) {
++            return 0U; // No usable memory evidence.
+@@ -102 +114,0 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
+-        bytes = reachable > kHeadroom ? reachable - kHeadroom : 0U;
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 623f56e..baf7d09 100644
+index 16eedcb2..3b461d02 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
-@@ -563 +563,2 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
+@@ -569 +569,2 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 -                                           std::function<bool()> is_cancelled) const {
 +                                           std::function<bool()> is_cancelled,
 +                                           std::vector<infernix::TokenId>* ids_out) const {
-@@ -586,2 +587,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
+@@ -592,2 +593,12 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
 -        const int prompt_tokens =
 -            static_cast<int>(engine_->count_tokens(std::move(input), control));
 +        int prompt_tokens;
@@ -22,24 +116,24 @@ index 623f56e..baf7d09 100644
 +            prompt_tokens = static_cast<int>(ids.size());
 +        }
 diff --git a/src/serve/generation_service.h b/src/serve/generation_service.h
-index 3043c1d..4581e8e 100644
+index c8cde82b..48849ce0 100644
 --- a/src/serve/generation_service.h
 +++ b/src/serve/generation_service.h
-@@ -172 +172,2 @@ public:
+@@ -184 +184,2 @@ public:
 -                                                  std::function<bool()> is_cancelled = {}) const = 0;
 +                                                  std::function<bool()> is_cancelled = {},
 +                                                  std::vector<infernix::TokenId>* ids_out = nullptr) const = 0;
-@@ -254 +255,2 @@ public:
+@@ -266 +267,2 @@ public:
 -                                          std::function<bool()> is_cancelled = {}) const override;
 +                                          std::function<bool()> is_cancelled = {},
 +                                          std::vector<infernix::TokenId>* ids_out = nullptr) const override;
 diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
-index 99c7350..3faba5a 100644
+index 99c73505..54d0e42d 100644
 --- a/src/serve/http_server.cpp
 +++ b/src/serve/http_server.cpp
 @@ -1,0 +2 @@
 +#include "infernix/kv_format.h"
-@@ -538,0 +540,21 @@ void HttpServer::register_routes() {
+@@ -538,0 +540,26 @@ void HttpServer::register_routes() {
 +    server_.Get("/server_info", [this](const httplib::Request&, httplib::Response& res) {
 +        if (service_ == nullptr || !service_->is_available()) {
 +            res.status = 503;
@@ -47,7 +141,12 @@ index 99c7350..3faba5a 100644
 +        }
 +        const auto& o = service_->engine_options();
 +        const nlohmann::json info{
-+            {"version", "90a49a5-om1"},
++            {"version", "9891ac7-om1"},
++            {"content_guard", options_.content_guard == infernix::ReasoningLoopAction::Stop},
++            {"dry_configured", options_.sampling_overrides.dry_multiplier == 0.8F &&
++                               options_.sampling_overrides.dry_base == 1.75F &&
++                               options_.sampling_overrides.dry_allowed_length == 3 &&
++                               options_.sampling_overrides.dry_penalty_last_n == 64},
 +            {"model", public_model_id_},
 +            {"context", o.max_context},
 +            {"slots", o.max_concurrency},
@@ -62,13 +161,13 @@ index 99c7350..3faba5a 100644
 +    server_.Post(api_route_pattern("/tokenize"),
 +                 [this](const httplib::Request& req, httplib::Response& res) { handle_tokenize(req, res); });
 diff --git a/src/serve/http_server.h b/src/serve/http_server.h
-index a085c7b..5651ff4 100644
+index a085c7b2..5651ff4f 100644
 --- a/src/serve/http_server.h
 +++ b/src/serve/http_server.h
 @@ -106,0 +107 @@ private:
 +    void handle_tokenize(const httplib::Request& req, httplib::Response& res);
 diff --git a/src/serve/openai_chat_http.cpp b/src/serve/openai_chat_http.cpp
-index cf20dd9..eaa4d6e 100644
+index cf20dd96..eaa4d6ee 100644
 --- a/src/serve/openai_chat_http.cpp
 +++ b/src/serve/openai_chat_http.cpp
 @@ -5,0 +6 @@
@@ -110,8 +209,38 @@ index cf20dd9..eaa4d6e 100644
 +    }
 +}
 +
+diff --git a/src/serve/openai_chat_response.cpp b/src/serve/openai_chat_response.cpp
+index 6e1a58ad..66e8b3df 100644
+--- a/src/serve/openai_chat_response.cpp
++++ b/src/serve/openai_chat_response.cpp
+@@ -61,0 +62,3 @@ const char* finish_reason(const GenerationOutcome& outcome) {
++    // Loopback only. Keep an actual length stop distinguishable from a discarded loop.
++    if (outcome.finish_reason == infernix::FinishReason::OutputLimit &&
++        outcome.thinking.content_loop_detected) { return "content_repetition"; }
+diff --git a/tests/models/qwen3_5/test_frontend.cpp b/tests/models/qwen3_5/test_frontend.cpp
+index e5875fce..ee1dd074 100644
+--- a/tests/models/qwen3_5/test_frontend.cpp
++++ b/tests/models/qwen3_5/test_frontend.cpp
+@@ -3264,0 +3265,17 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
++        failures += check(session.thinking_stats().content_loop_detected,
++                          "missing content guard flag");
++        auto repeated = frontend.make_output_session(
++            thinking_prompt(frontend), {}, {},
++            infernix::ThinkingControlOptions{.content_guard = infernix::ReasoningLoopAction::Stop});
++        auto answer = fixture_tokens("Reasoning.\n");
++        answer.push_back(kFixtureThinkCloseToken);
++        std::string passage;
++        for (int i = 0; i < 32; ++i) {
++            passage += "Z" + std::string(125, 'a');
++        }
++        const auto repeated_text = fixture_tokenizer().encode(passage);
++        answer.insert(answer.end(), repeated_text.begin(), repeated_text.end());
++        const auto ended = run(repeated, answer, 1'000'000);
++        failures += check(ended.finish_reason == infernix::FinishReason::OutputLimit &&
++                              repeated.thinking_stats().content_loop_detected,
++                          "a 126-character answer loop escaped the content guard");
 diff --git a/tests/test_http_stream_refusals.cpp b/tests/test_http_stream_refusals.cpp
-index a742d12..a0038ff 100644
+index a742d125..a0038ffd 100644
 --- a/tests/test_http_stream_refusals.cpp
 +++ b/tests/test_http_stream_refusals.cpp
 @@ -63 +63 @@ public:
@@ -145,42 +274,19 @@ index a742d12..a0038ff 100644
 +    auto both = post(turn);
 +    failures += check(both && both->status == 400, "reject ambiguous input");
 +
-diff --git a/src/models/qwen4_exp/program/vision_program.cpp b/src/models/qwen4_exp/program/vision_program.cpp
-index 2cd4bf8..438c1d3 100644
---- a/src/models/qwen4_exp/program/vision_program.cpp
-+++ b/src/models/qwen4_exp/program/vision_program.cpp
-@@ -78,0 +79,19 @@ void ProgramImpl::vision_reserve(Lane& lane, std::shared_ptr<const VisionAdmissi
-+namespace {
-+// GB10 shares LPDDR between CUDA and the host. A snapshot read can fill the page
-+// cache without reducing the pool the OS can release. Use the same cgroup-aware
-+// estimate as the engine's integrated-device weight planner. Keep the provider's
-+// shared reserve free and cap each separately allocated vision workspace.
-+constexpr std::uint64_t kGiB = 1ULL << 30;
-+constexpr std::uint64_t integrated_vision_budget(std::uint64_t free, std::uint64_t reclaimable) noexcept {
-+    constexpr std::uint64_t reserve = 24 * kGiB;
-+    constexpr std::uint64_t cap     = kGiB;
-+    const auto reachable = std::min(free, reserve + cap) + std::min(reclaimable, reserve + cap);
-+    return reachable > reserve ? std::min(reachable - reserve, cap) : 0U;
-+}
-+static_assert(integrated_vision_budget(0, 0) == 0);
-+static_assert(integrated_vision_budget(kGiB, 23 * kGiB) == 0);
-+static_assert(integrated_vision_budget(0, 24 * kGiB + (4ULL << 20)) == (4ULL << 20));
-+static_assert(integrated_vision_budget(0, 49 * kGiB) == kGiB);
-+static_assert(integrated_vision_budget(40 * kGiB, 0) == kGiB);
-+} // namespace
-+
-@@ -85,4 +104,10 @@ std::uint64_t ProgramImpl::vision_lendable() const noexcept {
--        std::size_t free_bytes = 0, total_bytes = 0;
--        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
--            constexpr std::size_t kHeadroom = 1ULL << 30;
--            bytes = free_bytes > kHeadroom ? static_cast<std::uint64_t>(free_bytes - kHeadroom) : 0U;
-+        try {
-+            if (!vram_) { return 0U; }
-+            const auto snapshot = vram_->query();
-+            if (snapshot.integrated) {
-+                bytes = integrated_vision_budget(snapshot.device_free, snapshot.reclaimable);
-+            } else {
-+                bytes = snapshot.device_free > kGiB ? snapshot.device_free - kGiB : 0U;
-+            }
-+        } catch (...) {
-+            return 0U; // No usable memory evidence.
+diff --git a/tests/test_openai_schema.cpp b/tests/test_openai_schema.cpp
+index 25e00af6..9845cbe2 100644
+--- a/tests/test_openai_schema.cpp
++++ b/tests/test_openai_schema.cpp
+@@ -1122,0 +1123,11 @@ int test_aggregate_response() {
++    GenerationOutcome repeated;
++    repeated.finish_reason = infernix::FinishReason::OutputLimit;
++    repeated.thinking.content_loop_detected = true;
++    const auto stopped = Json::parse(make_chat_completion_response(identity(), repeated));
++    failures += check(stopped["choices"][0]["finish_reason"] == "content_repetition",
++                      "collected repetition lost its terminal reason");
++    OpenAIChatStream stream_guard(identity(), false);
++    (void)stream_guard.start();
++    const auto events_guard = stream_guard.finish(repeated);
++    failures += check(parse_sse(events_guard.at(0))["choices"][0]["finish_reason"] == "content_repetition",
++                      "streamed repetition lost its terminal reason");

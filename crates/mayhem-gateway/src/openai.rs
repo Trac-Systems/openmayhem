@@ -16665,7 +16665,7 @@ fn provider_reported_session_error(
         | "request_invalid"
         | "request_chunk_failed"
         | "request_reassembly_failed" => GatewaySessionError::buyer_local(message),
-        "model_output_invalid" => GatewaySessionError::request_scoped(message),
+        "model_output_invalid" | "model_output_repetition" => GatewaySessionError::request_scoped(message),
         // A signed failure receipt settles the attempt before this error is
         // returned. Never redispatch a generic provider fault after that paid
         // terminal outcome. Request-scoped codes above retain their precise
@@ -16678,7 +16678,13 @@ fn provider_reported_session_error(
 fn request_scoped_api_error(error: &GatewaySessionError) -> Option<ApiError> {
     error.failure_class.is_request_scoped().then(|| {
         let lower = error.message.to_ascii_lowercase();
-        let (code, category, message) = if lower.contains("context_length_exceeded") {
+        let (code, category, message) = if lower.starts_with("provider returned model_output_repetition on ") {
+            (
+                "provider_model_output_repetition",
+                "provider_response",
+                "The model repeated its output and stopped. No incomplete tool call should be executed.",
+            )
+        } else if lower.contains("context_length_exceeded") {
             (
                 "context_length_exceeded",
                 "request_validation",
@@ -16709,7 +16715,7 @@ fn request_scoped_api_error(error: &GatewaySessionError) -> Option<ApiError> {
                 "The request does not satisfy the provider contract for this endpoint.",
             )
         };
-        if code == "provider_model_output_invalid" {
+        if matches!(code, "provider_model_output_invalid" | "provider_model_output_repetition") {
             ApiError::bad_gateway(message, None).with_public_error(code, category, false)
         } else {
             ApiError::bad_request(message, Some("model")).with_public_error(code, category, false)
@@ -59901,6 +59907,11 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
                 "provider_model_output_invalid",
             ),
+            (
+                "model_output_repetition",
+                StatusCode::BAD_GATEWAY,
+                "provider_model_output_repetition",
+            ),
         ] {
             for runner in FocusedRouteRunner::ALL {
                 let (state, model, error) = run_focused_route_runner_failure(runner, code).await;
@@ -60015,6 +60026,11 @@ mod tests {
             (
                 "model_output_invalid",
                 "provider_model_output_invalid",
+                StatusCode::BAD_GATEWAY,
+            ),
+            (
+                "model_output_repetition",
+                "provider_model_output_repetition",
                 StatusCode::BAD_GATEWAY,
             ),
         ] {

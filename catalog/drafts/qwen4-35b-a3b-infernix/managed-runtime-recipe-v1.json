@@ -11,12 +11,12 @@
     "total_bytes": 43635587670
   },
   "container_image": "vllm/vllm-openai@sha256:d835af2c76ac370346ada7d8e8e61152fbf0a401b03f7732be3039fb49951d67",
-  "build_revision": "90a49a5a0d329b6206ccd728e6a4f7e2a318bff6",
+  "build_revision": "9891ac7ecd30036d21deca74bb98f2d304a616be",
   "context": 262144,
   "max_concurrent": 2,
   "server": {
-    "bytes": 604223472,
-    "sha256": "7181cdf5a7b8086fb498e5f1366b758d7a51977cd09e7979d17d6e6e6866fbfa"
+    "bytes": 643388096,
+    "sha256": "24c28fd47a28a8654efd4b8af24ed36d31e5052b47e08c47e74b7321c10beb75"
   },
   "kv_dtype": "int8",
   "host_context_mib": 4096,
