@@ -41,10 +41,11 @@ docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
   cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
   ninja -C build-native -j 8 infernix-serve
   cmake -B build-native -DBUILD_TESTING=ON
-  ninja -C build-native -j 8 infernix_tool_call_parser_test infernix_http_stream_refusals_test'
+  ninja -C build-native -j 8 infernix_tool_call_parser_test infernix_http_stream_refusals_test \
+    infernix_qwen3_5_frontend_test infernix_qwen3_5_reasoning_loop_test infernix_openai_schema_test'
 docker run --rm --network none --gpus=device=0 --user "$(id -u):$(id -g)" \
   -v "$PWD:/src" -w /src mayhem-infernix-build \
-  ctest --test-dir build-native -R '^infernix_(tool_call_parser|http_stream_refusals)_test$' \
+  ctest --test-dir build-native -R '^infernix_(tool_call_parser|http_stream_refusals|qwen3_5_frontend|qwen3_5_reasoning_loop|openai_schema)_test$' \
         --no-tests=error --output-on-failure --timeout 120
 ```
 

@@ -15,7 +15,7 @@
   "snapshot_manifest_sidecar": "snapshot_manifest",
   "snapshot_manifest_sha256": "47352fe874e0086b9e410d989681922db0886e37b63cd87250e7ed777970abae",
   "runtime_recipe_sidecar": "runtime_recipe",
-  "runtime_recipe_sha256": "dfea4ae2caa60725dde6b720c176b456e9b02f32eba8ac03e77728b3cf6558b3",
+  "runtime_recipe_sha256": "3b712487ae5d983355bf614adc436e506710056b8fb373895b5f79519c932d6d",
   "capabilities": [
     "cancellation",
     "image",

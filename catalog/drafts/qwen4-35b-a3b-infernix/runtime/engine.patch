@@ -210,13 +210,16 @@ index cf20dd96..eaa4d6ee 100644
 +}
 +
 diff --git a/src/serve/openai_chat_response.cpp b/src/serve/openai_chat_response.cpp
-index 6e1a58ad..66e8b3df 100644
+index 6e1a58ad..9571e8aa 100644
 --- a/src/serve/openai_chat_response.cpp
 +++ b/src/serve/openai_chat_response.cpp
 @@ -61,0 +62,3 @@ const char* finish_reason(const GenerationOutcome& outcome) {
 +    // Loopback only. Keep an actual length stop distinguishable from a discarded loop.
 +    if (outcome.finish_reason == infernix::FinishReason::OutputLimit &&
 +        outcome.thinking.content_loop_detected) { return "content_repetition"; }
+@@ -478 +481 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
+-        events.push_back(chunk(identity_, Json::object(), finish_reason(outcome.finish_reason),
++        events.push_back(chunk(identity_, Json::object(), finish_reason(outcome),
 diff --git a/tests/models/qwen3_5/test_frontend.cpp b/tests/models/qwen3_5/test_frontend.cpp
 index e5875fce..ee1dd074 100644
 --- a/tests/models/qwen3_5/test_frontend.cpp
@@ -275,18 +278,21 @@ index a742d125..a0038ffd 100644
 +    failures += check(both && both->status == 400, "reject ambiguous input");
 +
 diff --git a/tests/test_openai_schema.cpp b/tests/test_openai_schema.cpp
-index 25e00af6..9845cbe2 100644
+index 25e00af6..8a681879 100644
 --- a/tests/test_openai_schema.cpp
 +++ b/tests/test_openai_schema.cpp
-@@ -1122,0 +1123,11 @@ int test_aggregate_response() {
+@@ -1122,0 +1123,14 @@ int test_aggregate_response() {
 +    GenerationOutcome repeated;
 +    repeated.finish_reason = infernix::FinishReason::OutputLimit;
 +    repeated.thinking.content_loop_detected = true;
++    repeated.text = "repeated draft";
 +    const auto stopped = Json::parse(make_chat_completion_response(identity(), repeated));
 +    failures += check(stopped["choices"][0]["finish_reason"] == "content_repetition",
 +                      "collected repetition lost its terminal reason");
 +    OpenAIChatStream stream_guard(identity(), false);
 +    (void)stream_guard.start();
 +    const auto events_guard = stream_guard.finish(repeated);
-+    failures += check(parse_sse(events_guard.at(0))["choices"][0]["finish_reason"] == "content_repetition",
++    failures += check(events_guard.size() == 3 &&
++                          parse_sse(events_guard.at(0))["choices"][0]["delta"]["content"] == repeated.text &&
++                          parse_sse(events_guard.at(1))["choices"][0]["finish_reason"] == "content_repetition",
 +                      "streamed repetition lost its terminal reason");

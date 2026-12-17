@@ -15,8 +15,8 @@
   "context": 262144,
   "max_concurrent": 2,
   "server": {
-    "bytes": 643388096,
-    "sha256": "24c28fd47a28a8654efd4b8af24ed36d31e5052b47e08c47e74b7321c10beb75"
+    "bytes": 643321384,
+    "sha256": "4de185faf7ff0c8f91f94c40ae234eae7d17a266fbec3048213dff2ee58a7ff1"
   },
   "kv_dtype": "int8",
   "host_context_mib": 4096,
