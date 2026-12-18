@@ -31,6 +31,7 @@
     "@tracsystems/blake3": "^0.0.15",
     "b4a": "^1.6.7",
     "bare-hrtime": "2.1.1",
+    "bare-sidecar": "^0.5.18",
     "bare-ws": "2.0.3",
     "blind-relay": "1.6.1",
     "compact-encoding": "^2.18.0",
