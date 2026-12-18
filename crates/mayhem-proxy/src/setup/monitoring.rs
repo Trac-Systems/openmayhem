@@ -36,6 +36,8 @@ impl Sent {
 #[serde(deny_unknown_fields)]
 pub struct Allowance {
     pub used_attempts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hold: Option<capacity::probes::RecoveryHold>,
     pub max_attempts: u64,
     pub remaining_by_budget: u64,
     pub renew_every_seconds: Option<u64>,
@@ -51,6 +53,7 @@ impl Allowance {
         let (remaining_by_budget, retry_after_ms) = b.live_remaining(cap).ok()?;
         Some(Self {
             used_attempts: b.used_attempts,
+            recovery_hold: b.recovery_hold.clone(),
             max_attempts: b.policy.max_attempts,
             remaining_by_budget,
             renew_every_seconds: b.policy.renew_every_seconds,
@@ -86,6 +89,28 @@ struct Snapshot {
     observed_ms: u64,
     routes: BTreeMap<Digest, Sample>,
 }
+/// Only a lower bound. Never restore readiness, a grant, or a claim that
+/// the upstream stopped from an old monitoring sample.
+pub(super) fn recovery_sample(
+    directory: &Path,
+    config: &Digest,
+    route: &Digest,
+) -> Result<Option<(u64, Allowance)>> {
+    let path = directory.join(FILE);
+    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    let raw = private_file(&path, MAX_BYTES_ON_DISK).map_err(|_| Error::Protection)?;
+    let mut snap: Snapshot = serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
+    if snap.config != *config || snap.routes.len() != 1 {
+        return Err(Error::Recovery(
+            "monitoring snapshot belongs to a different Run",
+        ));
+    }
+    let sample = snap.routes.remove(route).ok_or(Error::Invalid)?;
+    Ok(sample.allowance.map(|a| (snap.observed_ms, a)))
+}
+
 struct Binding {
     group: Digest,
     needs_speed: bool,
@@ -381,6 +406,7 @@ fn diagnose(sample: Sample, observed: u64, now: u64, name: Option<&named::Name>)
         }
         if a.max_cost_microusd
             .saturating_sub(a.allocated_cost_microusd)
+            .saturating_sub(a.recovery_hold.as_ref().map_or(0, |h| h.cost_microusd))
             < a.per_attempt_cost_microusd
         {
             return r.budget("probe_cost_limit","Review the absolute monitoring cost cap with the operator. Renewal cannot bypass that cap.",name);
@@ -503,6 +529,7 @@ mod tests {
                 max_cost_microusd: 0,
                 per_attempt_cost_microusd: 0,
                 outstanding_probe: false,
+                recovery_hold: None,
             }),
         }
     }

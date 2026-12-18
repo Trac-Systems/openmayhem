@@ -113,6 +113,10 @@ the provider can explicitly allow recurring checks for a quiet endpoint.
 Review [monitoring and recovery](crates/mayhem-proxy/docs/SETUP_WIZARD.md#monitoring-recovery)
 before changing the allowance. Existing grants remain finite on upgrade.
 
+If a published proxy has lost its current `capacity.redb`, keep its controller
+stopped. Follow [controller recovery](crates/mayhem-proxy/docs/SETUP_WIZARD.md#recover-a-missing-controller-database)
+before attempting to serve again. Preserve any older copies separately.
+
 ### Manual install
 
 `v0.2.308` bounds background proxy recovery, preserves foreground request

@@ -78,6 +78,11 @@ async fn buyer_expiry_all_rails_and_families_requires_canonical_deadline_and_kee
                     expiry: signed.clone()
                 })
             );
+            let offer = &f.auth.terms.offer;
+            f.client
+                .controller_closure(&key(&f), &offer.market_id, offer.membership_revision)
+                .await
+                .unwrap();
             let after = f.request("state").await;
             assert_eq!(
                 after["summary"]["reserved_au"], "50",

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 mod allowance;
 mod bootstrap;
 mod context;
+mod controller;
 mod payments;
 mod settlement;
 mod wizard;
@@ -103,6 +104,8 @@ pub enum Command {
     ProbeBudget(allowance::Args),
     /// Change the shared input/output context of an existing listing in the same market.
     Context(context::Args),
+    /// Recover a lost capacity database for a stopped, published controller. Preview first.
+    RecoverController(controller::Args),
     /// Prepare shared payment registration after paid proxy admission. Does not select payout targets.
     PaymentRegistration(payments::Args),
     /// Create protected standard-profile setup through explicit prompts; no hand-authored JSON.
@@ -315,6 +318,7 @@ pub async fn run(command: Command) -> Result<()> {
             println!("{}", serde_json::to_string(&view)?);
             return Ok(());
         }
+        Command::RecoverController(args) => return Box::pin(controller::run(args)).await,
         Command::Context(args) => return context::run(args).await,
         Command::ProbeBudget(args) => return allowance::run(args).await,
         Command::SettlementPolicy(args) => return settlement::run(args).await,
@@ -563,6 +567,7 @@ pub async fn run(command: Command) -> Result<()> {
             | Command::Probe { args, .. }
             | Command::Inspect(args) => args,
             Command::List(_)
+            | Command::RecoverController(_)
             | Command::Context(_)
             | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)
@@ -603,6 +608,7 @@ pub async fn run(command: Command) -> Result<()> {
             Command::Probe { .. } => unreachable!("handled before the blocking operation"),
             Command::Inspect(_) => store.inspect(),
             Command::List(_)
+            | Command::RecoverController(_)
             | Command::Context(_)
             | Command::ProbeBudget(_)
             | Command::SettlementPolicy(_)

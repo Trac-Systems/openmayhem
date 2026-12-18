@@ -3,7 +3,11 @@
 use super::*;
 
 fn file_limit(name: &str) -> usize {
-    if matches!(name, "draft.json" | "draft.next") {
+    if matches!(
+        name,
+        "draft.json" | "draft.next" | "wizard-before-recovery.next"
+    ) || name.starts_with("wizard-before-recovery-")
+    {
         MAX_DRAFT_BYTES
     } else if name.starts_with("wizard-managed-")
         || name == "wizard-managed.next"
@@ -53,6 +57,7 @@ impl Store {
             retired_run: None,
             context_from: None,
             probe_allowance: None,
+            controller_recovery: None,
         };
         guard.write(&record)?;
         record.review()

@@ -21,7 +21,7 @@ fn identity() -> Identity {
         network_id: "918".into(),
         msb_bootstrap: "a".repeat(64),
         subnet_bootstrap: "b".repeat(64),
-        contract_version: 30,
+        contract_version: mayhem_proto::CONTRACT_VERSION,
     }
 }
 

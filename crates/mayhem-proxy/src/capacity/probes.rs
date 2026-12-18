@@ -36,6 +36,10 @@ pub struct BudgetStatus {
     pub policy: Budget,
     pub used_attempts: u64,
     pub allocated_cost_microusd: u64,
+    /// Lost-controller recovery preserves observed usage separately. The
+    /// unknown part of the old grant never becomes spendable on restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hold: Option<RecoveryHold>,
     /// One bounded diagnostic record, not an inference history or financial receipt.
     pub last_completed: Option<Completion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +68,13 @@ impl ReservationTime {
         })
     }
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryHold {
+    pub attempts: u64,
+    pub cost_microusd: u64,
+}
+
 impl Budget {
     pub fn valid_renewal(&self) -> bool {
         self.renew_every_seconds
@@ -76,6 +87,9 @@ impl BudgetStatus {
             .policy
             .max_cost_microusd
             .checked_sub(self.allocated_cost_microusd)
+            .and_then(|n| {
+                n.checked_sub(self.recovery_hold.as_ref().map_or(0, |h| h.cost_microusd))
+            })
         else {
             return 0;
         };
@@ -87,6 +101,7 @@ impl BudgetStatus {
         self.policy
             .max_attempts
             .saturating_sub(self.used_attempts)
+            .saturating_sub(self.recovery_hold.as_ref().map_or(0, |h| h.attempts))
             .min(self.financial_room())
     }
     fn wait_ms(&self, elapsed: Option<u64>) -> Option<u64> {
@@ -362,6 +377,7 @@ impl Authority {
                 allocated_cost_microusd: 0,
                 last_completed: None,
                 last_reservation: None,
+                recovery_hold: None,
             }
         };
         status.policy = policy;
@@ -370,6 +386,44 @@ impl Authority {
         drop(budgets);
         self.commit(tx)
     }
+    /// Initialize only a brand new authority. No operation can reset a
+    /// configured budget or assign a completion to an unobserved probe.
+    pub(crate) fn seed_recovered_budget(
+        &self,
+        group: &Digest,
+        policy: Budget,
+        used_attempts: u64,
+        allocated_cost_microusd: u64,
+        hold: RecoveryHold,
+    ) -> Result<()> {
+        require(
+            policy.valid_renewal()
+                && allocated_cost_microusd
+                    .checked_add(hold.cost_microusd)
+                    .is_some_and(|n| n <= policy.max_cost_microusd)
+                && used_attempts.checked_add(hold.attempts).is_some(),
+        )?;
+        let tx = self.write()?;
+        let mut m = meta(&tx)?;
+        let _: Group = read(&db(tx.open_table(GROUPS))?, group.as_str())?;
+        require(m.probe_budgets == 0 && m.leases == 0 && m.probes == 0 && m.fence == 1)?;
+        let mut budgets = db(tx.open_table(BUDGETS))?;
+        require(db(budgets.is_empty())?)?;
+        let status = BudgetStatus {
+            policy,
+            used_attempts,
+            allocated_cost_microusd,
+            last_completed: None,
+            recovery_hold: Some(hold),
+            last_reservation: Some(ReservationTime::capture(self)?),
+        };
+        db(budgets.insert(group.as_str(), encode(&status)?.as_slice()))?;
+        m.probe_budgets = 1;
+        save_meta(&tx, &m)?;
+        drop(budgets);
+        self.commit(tx)
+    }
+
     pub fn probe_budget(&self, group: &Digest) -> Result<Option<BudgetStatus>> {
         self.healthy()?;
         let tx = db(self.database.begin_read())?;
@@ -711,7 +765,37 @@ mod renewal_tests {
             allocated_cost_microusd: 0,
             last_completed: None,
             last_reservation: Some(time(1000, 10000, 1)),
+            recovery_hold: None,
         }
+    }
+    #[test]
+    fn controller_recovery_preserves_holds_and_never_issues_a_backlog() {
+        let mut b = spent();
+        b.policy.max_attempts = 25_000;
+        b.used_attempts = 731;
+        b.recovery_hold = Some(RecoveryHold {
+            attempts: 24_269,
+            cost_microusd: 0,
+        });
+        let mut b: BudgetStatus = decode(&encode(&b).unwrap()).unwrap();
+        assert_eq!(b.remaining_at(39_999), 0);
+        assert_eq!(b.remaining_at(40_000), 1);
+        assert_eq!(b.remaining_at(u64::MAX), 1);
+        b.policy.renew_every_seconds = None;
+        assert_eq!(b.remaining_at(u64::MAX), 0);
+        b.policy.max_attempts += 2;
+        assert_eq!(b.remaining_at(1), 2);
+        b.policy.per_attempt_cost_microusd = 10;
+        b.policy.max_cost_microusd = 250_000;
+        b.allocated_cost_microusd = 7310;
+        b.recovery_hold.as_mut().unwrap().cost_microusd = 242_690;
+        b.policy.renew_every_seconds = Some(30);
+        assert_eq!(b.remaining_at(u64::MAX), 0);
+        b.policy.max_cost_microusd += 10;
+        assert_eq!(b.remaining_at(1), 1);
+        b.used_attempts += 1;
+        b.allocated_cost_microusd += 10;
+        assert_eq!(b.remaining_at(u64::MAX), 0);
     }
     #[test]
     fn old_grants_preserve_bytes_and_exhaustion_until_consent() {

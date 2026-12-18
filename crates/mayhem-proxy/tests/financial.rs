@@ -168,7 +168,33 @@ async fn real_signed_canonical_rpc_binds_six_family_rail_reservations_and_stops_
             assert_eq!(binding.reservation.as_str(), f.auth.terms.reservation_id);
             assert!(!state.has_receipt());
             assert!(!state.is_closed());
+            let offer = &f.auth.terms.offer;
+            let (market, revision) = (offer.market_id.clone(), offer.membership_revision);
+            assert!(f
+                .client
+                .controller_closure(&binding.accepted_terms, &market, revision)
+                .await
+                .is_err());
             f.command("final").await;
+            f.client
+                .controller_closure(&binding.accepted_terms, &market, revision)
+                .await
+                .unwrap();
+            assert!(f
+                .client
+                .controller_closure(&binding.accepted_terms, &"0".repeat(64), revision)
+                .await
+                .is_err());
+            assert!(f
+                .client
+                .controller_closure(&binding.accepted_terms, &market, 0)
+                .await
+                .is_err());
+            assert!(f
+                .buyer_client
+                .controller_closure(&binding.accepted_terms, &market, revision)
+                .await
+                .is_err());
             let recovered = f.client.observe(&f.auth).await.unwrap();
             assert!(recovered.has_receipt());
             assert!(recovered.initial_binding().is_err());
@@ -181,6 +207,15 @@ async fn real_signed_canonical_rpc_binds_six_family_rail_reservations_and_stops_
 async fn canonical_closure_is_recovery_evidence_not_a_new_dispatch_permission() {
     let mut f = Fixture::new("tnk", "llm").await;
     f.command("close").await;
+    let offer = &f.auth.terms.offer;
+    f.client
+        .controller_closure(
+            &mayhem_proxy::attempts::Digest::new(f.auth.terms.digest().unwrap()).unwrap(),
+            &offer.market_id,
+            offer.membership_revision,
+        )
+        .await
+        .unwrap();
     let state = f.client.observe(&f.auth).await.unwrap();
     assert!(state.is_closed());
     assert!(state.initial_binding().is_err());

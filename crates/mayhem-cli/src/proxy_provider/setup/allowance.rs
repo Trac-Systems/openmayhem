@@ -135,7 +135,8 @@ pub async fn run(args: Args) -> Result<()> {
         let now_ms = mayhem_proxy::supervisor::unix_ms();
         let remaining_cost_microusd = limit
             .max_cost_microusd
-            .saturating_sub(budget.allocated_cost_microusd);
+            .saturating_sub(budget.allocated_cost_microusd)
+            .saturating_sub(budget.recovery_hold.as_ref().map_or(0, |h| h.cost_microusd));
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -147,6 +148,7 @@ pub async fn run(args: Args) -> Result<()> {
                 "recovery_probes_enabled": review.recovery_probes_enabled,
                 "retry_after_ms": budget.retry_after_ms(now_ms),
                 "remaining_cost_microusd": remaining_cost_microusd,
+                "recovery_hold": budget.recovery_hold,
             }))?
         );
         return Ok(());

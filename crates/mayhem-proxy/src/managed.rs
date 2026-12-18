@@ -486,7 +486,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
         }
     }
 }
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};

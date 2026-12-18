@@ -58,7 +58,7 @@ impl ProbeScope {
         self.capacity_file = parent.join(self.capacity_file.file_name().ok_or(Error::Protection)?);
         Ok(())
     }
-    fn open(&self, record: &Record, existing: bool) -> Result<Arc<capacity::Authority>> {
+    pub(super) fn open(&self, record: &Record, existing: bool) -> Result<Arc<capacity::Authority>> {
         protected_directory(self.capacity_file.parent().ok_or(Error::Protection)?)?;
         // Once pinned, deleting the authority must not replenish consumed budget
         // or erase uncertain work. Authority::open also protects/locks the file.
@@ -73,16 +73,17 @@ impl ProbeScope {
                 .map_err(|_| Error::Invalid)?,
             controller_pubkey: record.input.provider_pubkey.clone(),
         };
-        capacity::Authority::open(
-            &self.capacity_file,
-            identity,
-            capacity::Limits {
-                max_groups: 1024,
-                max_routes: 4096,
-                max_leases: 65536,
-                max_evidence_age: Duration::from_secs(60),
-            },
-        )
+        let limits = capacity::Limits {
+            max_groups: 1024,
+            max_routes: 4096,
+            max_leases: 65536,
+            max_evidence_age: Duration::from_secs(60),
+        };
+        if existing {
+            capacity::Authority::open_existing(&self.capacity_file, identity, limits)
+        } else {
+            capacity::Authority::open(&self.capacity_file, identity, limits)
+        }
         .map(Arc::new)
         .map_err(|_| Error::ProbeCapacity)
     }
@@ -186,7 +187,7 @@ pub(super) struct Attempt {
     probe_id: Option<Digest>,
     evidence_hash: Option<Digest>,
     #[serde(default)]
-    reservation_intent: Option<capacity::probes::ReservationIntent>,
+    pub(super) reservation_intent: Option<capacity::probes::ReservationIntent>,
 }
 impl Attempt {
     pub(super) fn validate(&self) -> Result<()> {

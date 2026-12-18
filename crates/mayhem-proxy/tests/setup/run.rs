@@ -69,7 +69,7 @@ impl RunLifecycle for Host {
                 persistent: matches.is_some(),
                 config_matches: matches,
                 lifecycle: matches.map(|_| ProcessObservation {
-                    running: mode != "stopped",
+                    running: !matches!(mode, "stopped" | "stopped-ack-lost"),
                     pid: None,
                     restart_pending: false,
                     restarts: 0,
@@ -81,7 +81,10 @@ impl RunLifecycle for Host {
     fn retire<'a>(&'a self, binding: &'a LaunchBinding) -> RunFuture<'a, ()> {
         Box::pin(async move {
             assert_eq!(self.retained.lock().unwrap().take().as_ref(), Some(binding));
-            if *self.mode.lock().unwrap() == "retire-ack-lost" {
+            if matches!(
+                *self.mode.lock().unwrap(),
+                "retire-ack-lost" | "stopped-ack-lost"
+            ) {
                 return Err(Error::RunUnavailable);
             }
             Ok(())
@@ -1223,12 +1226,110 @@ async fn run_cli_real_supervisor_publication_restart() {
         3
     );
 
-    stop(&mut process).await;
+    // Remove only this disposable controller, leaving the supervisor available.
+    let target = resumed["action_result"]["plan"]["launch"]["child_name"]
+        .as_str()
+        .unwrap();
+    client
+        .post(format!("http://{address}/children/remove"))
+        .bearer_auth(&token)
+        .json(&json!({"name":target}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let usage: Value = serde_json::from_slice(&budget_command(&["--usage"]).await).unwrap();
     assert_eq!(usage["used_attempts"], 3);
     assert_eq!(usage["allocated_cost_microusd"], 30);
     assert_eq!(usage["remaining_by_budget"], 0);
     assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+    let db = f.dir.path().join("capacity.redb");
+    let archive = f.dir.path().join("previous.redb");
+    std::fs::rename(&db, &archive).unwrap();
+    let preserved = std::fs::read(&archive).unwrap();
+    let inventory = home.join("fixture-inventory.json");
+    private(
+        &inventory,
+        &serde_json::to_vec(&json!({"schema_version":1,
+        "provider_pubkey":f.input.provider_pubkey, "market_id":f.input.membership.market_id,
+        "membership_revision":f.input.membership.revision, "accepted_terms":[]}))
+        .unwrap(),
+    );
+    peer.call(
+        "rate-readiness",
+        json!({"provider":f.input.provider_pubkey,"policy":f.input.settlement_policy}),
+    )
+    .await;
+    let recover = |extra: &[&str]| {
+        let mut command = Command::new(&binary);
+        cli_assets::configure(&mut command, &assets, &home);
+        command
+            .args([
+                "provider",
+                "--verbose",
+                "proxy",
+                "setup",
+                "recover-controller",
+                "--config",
+            ])
+            .arg(&flow_path)
+            .arg("--home")
+            .arg(&home)
+            .arg("--keypair")
+            .arg(&keypair)
+            .arg("--wallet-password-file")
+            .arg(home.join("synthetic-password"))
+            .arg("--inventory")
+            .arg(&inventory)
+            .args(extra)
+            .env_remove("MAYHEM_WALLET_PASSWORD")
+            .env_remove("MAYHEM_HOME");
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), command.output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    assert!(!recover(&[]).await.status.success());
+    let preview = recover(&["--new-probes", "1"]).await;
+    assert!(
+        preview.status.success(),
+        "recovery preview: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let digest = report["acceptance_digest"].as_str().unwrap();
+    assert_eq!(report["minimum_known_attempts"], 3);
+    assert_eq!(report["proposed_budget"]["max_cost_microusd"], 40);
+    assert!(!recover(&["--new-probes", "1", "--accept", digest])
+        .await
+        .status
+        .success());
+    let accepted = recover(&[
+        "--new-probes",
+        "1",
+        "--accept",
+        digest,
+        "--confirm-retired",
+        "--confirm-inventory",
+    ])
+    .await;
+    assert!(
+        accepted.status.success(),
+        "recovery accept: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&accepted.stdout).unwrap(),
+        report
+    );
+    assert_eq!(f.store().inspect().unwrap().probe_status, "not_run");
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+    assert!(!db.exists());
+    assert_eq!(std::fs::read(&archive).unwrap(), preserved);
+    stop(&mut process).await;
     peer.close().await;
 }
 
@@ -1641,6 +1742,19 @@ async fn renewal_is_bound_to_the_run_and_carries_usage_into_the_new_controller()
     ignore = "requires isolated native Windows private NTFS fixture parent"
 )]
 async fn context_upgrade_replaces_only_the_joined_offer_and_recovers_between_writes() {
+    Box::pin(upgrade_listing(false)).await
+}
+
+#[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "requires isolated native Windows private NTFS fixture parent"
+)]
+async fn controller_recovery_preserves_64k_listing_and_retires_lost_run() {
+    Box::pin(upgrade_listing(true)).await
+}
+
+async fn upgrade_listing(recover: bool) {
     use mayhem_proxy::setup::{Flow, FlowAction, RunSettings};
     let mut creator = publication::owned(ProxyEndpoint::Chat, 165);
     creator.input.membership.served_context = 8192;
@@ -2053,5 +2167,239 @@ async fn context_upgrade_replaces_only_the_joined_offer_and_recovers_between_wri
     };
     assert_eq!(revisited.revision, 3);
     assert_eq!(revisited.membership_revision, 3);
+    if recover {
+        use mayhem_proxy::setup::ControllerInventory;
+        let old_scope = f.dir.path();
+        let db = old_scope.join("capacity.redb");
+        let archive = old_scope.join("prior.redb");
+        let journal = old_scope.join(format!("route-{}.redb", d(50).as_str()));
+        let journal_before = std::fs::read(&journal).unwrap();
+        let draft_before = std::fs::read(f.store.join("draft.json")).unwrap();
+        let mut inventory = ControllerInventory {
+            schema_version: 1,
+            provider_pubkey: f.input.provider_pubkey.clone(),
+            market_id: Digest::new(&f.input.membership.market_id).unwrap(),
+            membership_revision: 2,
+            accepted_terms: vec![],
+        };
+        *host.mode.lock().unwrap() = "stopped";
+        // Never install over any file, even one that looks valid.
+        assert!(store
+            .recover_controller(&config, &inventory, 0, None, &key, &host)
+            .await
+            .is_err());
+        std::fs::rename(&db, &archive).unwrap();
+        let backup = std::fs::read(&archive).unwrap();
+        assert!(store
+            .run_plan(done.revision, chat_template(), probe(), &peer.rpc(), &host)
+            .is_err());
+        let monitoring = old_scope.join("monitoring.json");
+        let sample = json!({"config":replacement.config_digest,"observed_ms":123456789,
+            "routes":{(d(50).as_str()):{"running":true,"connected":true,
+                "sent_slots":1,"free_slots":1,"reason":"fresh","needs_speed":true,
+                "recovery_enabled":true,"recovering":false,
+                "allowance":{"used_attempts":731,"max_attempts":25000,"remaining_by_budget":24269,
+                    "renew_every_seconds":30,"allocated_cost_microusd":0,"max_cost_microusd":0,
+                    "per_attempt_cost_microusd":0,"outstanding_probe":false}}}});
+        private(&monitoring, &serde_json::to_vec(&sample).unwrap());
+        for mode in ["normal", "offline", "mismatch"] {
+            *host.mode.lock().unwrap() = mode;
+            assert!(store
+                .recover_controller(&config, &inventory, 0, None, &key, &host)
+                .await
+                .is_err());
+        }
+        *host.mode.lock().unwrap() = "stopped";
+        assert!(store
+            .recover_controller(
+                &config,
+                &inventory,
+                0,
+                None,
+                &publication::signer(165),
+                &host
+            )
+            .await
+            .is_err());
+        inventory.accepted_terms.push(d(42));
+        assert!(
+            matches!(store.recover_controller(&config,&inventory,0,None,&key,&host).await,Err(Error::Recovery(s)) if s.contains("reservation is open"))
+        );
+        inventory.accepted_terms.clear();
+        let preview = store
+            .recover_controller(&config, &inventory, 0, None, &key, &host)
+            .await
+            .unwrap();
+        assert_eq!(preview.minimum_known_attempts, 731);
+        assert_eq!(preview.withheld.attempts, 24269);
+        assert_eq!(preview.proposed_budget, before.probe_budget);
+        assert_eq!(preview.served_context, 65536);
+        assert!(preview.journal_generation.is_some());
+        assert_eq!(preview.publication.operations.len(), 3);
+        assert!(matches!(
+            preview.publication.operations[1].action,
+            ProxyAction::UpdateMembership { .. }
+        ));
+        assert!(store
+            .recover_controller(
+                &config,
+                &inventory,
+                1,
+                Some(&preview.acceptance_digest),
+                &key,
+                &host
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read(f.store.join("draft.json")).unwrap(),
+            draft_before
+        );
+        assert!(!db.exists());
+        let review = store
+            .recover_controller(&config, &inventory, 1, None, &key, &host)
+            .await
+            .unwrap();
+        let digest = &review.acceptance_digest;
+        *host.mode.lock().unwrap() = "retire-ack-lost";
+        // A running process is never retired by the recovery command.
+        assert!(store
+            .recover_controller(&config, &inventory, 1, Some(digest), &key, &host)
+            .await
+            .is_err());
+        assert!(host.retained.lock().unwrap().is_some());
+        *host.mode.lock().unwrap() = "stopped-ack-lost";
+        assert!(matches!(
+            store
+                .recover_controller(&config, &inventory, 1, Some(digest), &key, &host)
+                .await,
+            Err(Error::RunUnavailable)
+        ));
+        assert!(host.retained.lock().unwrap().is_none());
+        assert_eq!(
+            std::fs::read(f.store.join("draft.json")).unwrap(),
+            draft_before
+        );
+        assert!(!db.exists());
+        *host.mode.lock().unwrap() = "stopped";
+        store
+            .recover_controller(&config, &inventory, 1, Some(digest), &key, &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(
+                f.store
+                    .join(format!("wizard-before-recovery-{}.json", digest.as_str()))
+            )
+            .unwrap(),
+            draft_before
+        );
+        assert!(host.retained.lock().unwrap().is_none());
+        assert!(store
+            .recover_controller(&config, &inventory, 1, Some(digest), &key, &host)
+            .await
+            .is_err());
+        let fresh = store.inspect().unwrap();
+        assert_eq!(fresh.probe_status, "not_run");
+        assert_eq!(fresh.membership.revision, 3);
+        assert_eq!(fresh.membership.served_context, 65536);
+        assert_eq!(
+            fresh.offers[0].slot_id().unwrap(),
+            expected.slot_id().unwrap()
+        );
+        assert_eq!(fresh.offers[0].rates, expected.rates);
+        assert_eq!(fresh.settlement_policy, updated.settlement_policy);
+        assert!(store
+            .change_context(&config, 65536, None, None)
+            .await
+            .is_err());
+        let plan = store.publication_plan(fresh.revision, false).unwrap();
+        assert_eq!(plan.plan_digest, review.publication.plan_digest);
+        assert!(store
+            .publish(
+                fresh.revision,
+                &peer.rpc(),
+                10000,
+                plan.clone().authorize(&key, None).unwrap()
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            after["submissions"],
+            peer.call("status", json!({})).await["submissions"]
+        );
+        let checked = store.probe(fresh.revision, probe()).await.unwrap();
+        assert_eq!(checked.probe_status, "protocol_validated");
+        let republished = store
+            .publish(
+                checked.revision,
+                &peer.rpc(),
+                10000,
+                plan.authorize(&key, None).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            republished.publication_status,
+            "canonical_operations_confirmed"
+        );
+        let current = store
+            .run_plan(
+                republished.revision,
+                chat_template(),
+                probe(),
+                &peer.rpc(),
+                &host,
+            )
+            .unwrap();
+        assert_eq!(current.probe_budget.max_attempts, 25001);
+        *host.mode.lock().unwrap() = "normal";
+        let started = store
+            .start_run(
+                republished.revision,
+                chat_template(),
+                probe(),
+                &peer.rpc(),
+                &current.plan_digest,
+                &host,
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.state, "installed");
+        let file = f.store.join(format!(
+            "wizard-managed-{}.json",
+            current.config_digest.as_str()
+        ));
+        let loaded =
+            managed::Prepared::load_supervised_pinned(&file, &current.config_digest).unwrap();
+        drop(
+            loaded
+                .open(Arc::new(
+                    Authority::from_unlocked_wallet(publication::signer(166), identity(&f))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        );
+        let path: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let cap = capacity::Authority::open_existing(
+            Path::new(path["state_dir"].as_str().unwrap()).join("capacity.redb"),
+            identity(&f),
+            limits(),
+        )
+        .unwrap();
+        let used = cap.probe_budget(&d(2)).unwrap().unwrap();
+        assert_eq!(used.used_attempts, 732);
+        assert_eq!(used.recovery_hold.as_ref().unwrap().attempts, 24269);
+        assert_eq!(used.remaining_at(1), 0);
+        let final_state = peer
+            .call("status", json!({"provider":f.input.provider_pubkey}))
+            .await;
+        assert_eq!(final_state["permits"], counts["permits"]);
+        assert_eq!(final_state["native_payout"], counts["native_payout"]);
+        assert_eq!(final_state["provider"]["active_memberships"], 1);
+        assert_eq!(std::fs::read(&archive).unwrap(), backup);
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+        assert!(!db.exists());
+    }
     peer.close().await;
 }

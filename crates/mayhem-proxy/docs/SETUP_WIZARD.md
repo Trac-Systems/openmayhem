@@ -472,6 +472,110 @@ delete the draft, replay a new join or generate a new permit to recover a
 partially published change. After confirmation, reducing context is another
 reviewed change with new revisions.
 
+## Recover a missing controller database
+
+Core v0.2.332 adds `mayhem provider proxy setup recover-controller` for a
+published, managed setup that has lost its current `capacity.redb`. Use normal
+Run reconciliation for a missing supervisor acknowledgement when the database
+is intact. If a database exists, even an empty or damaged one, preserve it and
+investigate before proceeding. Never delete or rename a database to qualify
+for this command. Never copy a stale database into the active location.
+
+### Prepare and verify
+
+- Keep an offline copy of the complete setup and runtime directories, including
+  any older databases, journal and monitoring files. Restore the last published
+  draft, original wallet, retained Run and its pinned configuration, templates
+  and connection references at their original paths. Use the same Core home
+  and local supervisor address. Upgrade the CLI, configured worker and
+  supervisor together. Keep the peer synced and the supervisor reachable.
+- Permanently retire the original controller and disable its automatic restart.
+  Establish that the old host cannot use your credentials and that its upstream
+  jobs and probes have ended. A dead tunnel, stale heartbeat or expired payment
+  alone cannot prove this. If keys could be compromised, stop here.
+- Collect the accepted-terms digests from **every** buyer since the last
+  trustworthy reconciliation, including direct buyers and older membership
+  revisions. Include any earlier unresolved work. A retail gateway can account
+  only for its own purchases. If you cannot establish coverage, keep the
+  controller stopped and resolve the gap with the relevant buyers.
+- Prepare one private JSON file with the exact current provider public key,
+  market ID and published membership revision. Replace all example values.
+  Use lowercase 64-character hexadecimal digests. Omit duplicates and keep
+  the file owner-only (mode 0600 on Unix). No wallet secrets belong in it.
+
+```json
+{
+  "schema_version": 1,
+  "provider_pubkey": "<provider public key>",
+  "market_id": "<market ID>",
+  "membership_revision": 2,
+  "accepted_terms": ["<accepted terms digest>"]
+}
+```
+
+The list may be empty only after independently establishing there are no
+applicable reservations. Core also reads unfinished entries from a disposable
+copy of the retained route journal, if present. It handles at most 256 distinct
+reservations and a journal up to 512 MiB. Never split the inventory or omit
+entries to bypass a limit. Ask for assistance if a bound is exceeded.
+
+### Preview and accept
+
+Use the usual home, keypair and protected wallet password file options on each
+command. A custom wizard can use `--config /private/wizard.json` instead of
+`--name my-model`.
+
+```sh
+mayhem provider proxy setup recover-controller --name my-model \
+  --inventory /private/reservations.json
+```
+
+Preview checks the provider wallet, retained Run, supervisor state, canonical
+offers and payout policy. Core asks the peer for the signed outcome of each
+known reservation. Open, missing, mismatched and unverifiable records block
+recovery. Reconcile them with the buyer. This command never dispatches, settles
+or replays an old request.
+
+Check the context, rates, revision, operations and count of verified closures.
+A matching monitoring snapshot supplies a lower bound on cumulative usage.
+Without one, only retained probe evidence is available. The exact lost count
+cannot be reconstructed. Core withholds the unverified remainder of both
+the old attempt allowance and the cost cap. It never credits a new burst.
+An approved zero-cost renewal can resume after one interval. For finite or
+metered monitoring, include `--new-probes N` on **both** commands and review
+the additional attempts and absolute cost ceiling before accepting.
+
+After verifying retirement and inventory completeness, repeat the preview
+command with its exact `acceptance_digest` and both confirmations.
+
+```sh
+mayhem provider proxy setup recover-controller --name my-model \
+  --inventory /private/reservations.json --accept DIGEST \
+  --confirm-retired --confirm-inventory
+mayhem provider proxy setup wizard --name my-model
+```
+
+Acceptance archives the prior draft, retires only the matching stopped child
+if present and commits a private replacement directory through the draft.
+Old journals stay in place. No publication or payment occurs at this step.
+If interrupted, inspect the same setup. If the original draft is still
+current, preview again. If the replacement draft is present, continue in the
+wizard. Keep all recovery records and avoid concurrent edits.
+
+### Return to service
+
+Wait for the first renewal if indicated. Run a fresh probe with **p** and
+preview with **v**. Confirm **withdraw_offer → update_membership → set_offer**
+for the existing market, context and rates. A new membership revision fences
+the retired Run. The original registration and payout binding remain in place.
+Stop on any unexpected join, admission, checkout or price change. Publish
+with **u** and wait for `canonical_operations_confirmed`. Use **o** to resume
+an interrupted publication. If the preview flagged prior declarations, review
+and sign them with **j**, then **y**. Review the replacement Run with **g**
+and start with **b**. Check `mayhem provider proxy doctor --name my-model --json`
+and have a buyer verify the same market, fresh heartbeat and a free slot.
+Never roll back to the previous controller after accepting recovery.
+
 ## Change rates without changing the original purchase
 
 Use **e Review new rates** in the resumed CLI wizard, or **Change rates in this

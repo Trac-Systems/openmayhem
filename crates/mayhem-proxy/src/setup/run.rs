@@ -172,7 +172,7 @@ fn plan_digest(plan: &RunPlan) -> Result<Digest> {
 fn filename(digest: &Digest) -> String {
     format!("wizard-managed-{}.json", digest.as_str())
 }
-fn identity(record: &Record) -> Result<attempts::Identity> {
+pub(super) fn identity(record: &Record) -> Result<attempts::Identity> {
     Ok(attempts::Identity {
         network_id: record.input.network.network_id.clone(),
         msb_bootstrap: Digest::new(&record.input.network.msb_bootstrap)
@@ -253,10 +253,34 @@ pub(super) fn build(
     record: &Record,
     data_handling: Vec<crate::declaration::Signed>,
     template: RunTemplate,
+    probe: ProbePlan,
+    peer: &str,
+    directory: &Path,
+    host: &dyn RunLifecycle,
+) -> Result<(managed::Config, RunPlan)> {
+    reconstruct(
+        record,
+        data_handling,
+        template,
+        probe,
+        peer,
+        directory,
+        host,
+        false,
+    )
+}
+
+/// Only the loss review may reconstruct the previous Run without its file.
+/// Its result is checked against the immutable installed plan, never launched.
+pub(super) fn reconstruct(
+    record: &Record,
+    data_handling: Vec<crate::declaration::Signed>,
+    template: RunTemplate,
     mut probe: ProbePlan,
     peer: &str,
     directory: &Path,
     host: &dyn RunLifecycle,
+    lost: bool,
 ) -> Result<(managed::Config, RunPlan)> {
     let review = record.review()?;
     let publication = review
@@ -295,9 +319,16 @@ pub(super) fn build(
                 .file_name()
                 .is_some_and(|v| v == "capacity.redb"),
     )?;
-    let meta =
-        std::fs::symlink_metadata(&scope.capacity_file).map_err(|_| Error::RunPrerequisite)?;
-    require(meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)?;
+    match std::fs::symlink_metadata(&scope.capacity_file) {
+        Ok(meta) if !lost && meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0 => {
+            ()
+        }
+        Err(e) if lost && e.kind() == std::io::ErrorKind::NotFound => (),
+        _ if lost => return Err(Error::Recovery(
+            "capacity.redb exists or cannot be inspected. Preserve it and use ordinary recovery",
+        )),
+        _ => return Err(Error::RunPrerequisite),
+    }
     let state_dir = scope
         .capacity_file
         .parent()

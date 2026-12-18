@@ -8,6 +8,7 @@
 //! are not diagnostic logs. No credentials or connector-authored monetary values.
 
 mod acceptance;
+pub(crate) mod controller;
 mod finance;
 pub(crate) mod jobs;
 mod non_execution;
@@ -1207,6 +1208,37 @@ mod tests {
             recipe_digest: d(11),
             rail: ProxyRail::Fiat,
         }
+    }
+
+    #[test]
+    fn controller_recovery_reads_only_stopped_matching_unfinished_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let j = observation_journal(&path);
+        let id = Identity {
+            network_id: "918".into(),
+            msb_bootstrap: d(100),
+            subnet_bootstrap: d(101),
+            controller_pubkey: d(102),
+        };
+        let mut b = binding();
+        b.provider_pubkey = id.controller_pubkey.clone();
+        let r = j.prepare(d(200), b.clone(), 100).unwrap();
+        j.begin_dispatch(&r.invocation, r.generation, 101).unwrap();
+        let read = |limit| controller::unfinished(&path, &id, b.market_id.as_str(), limit);
+        assert!(read(1).is_err());
+        drop(j);
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            read(1).unwrap().1.into_iter().collect::<Vec<_>>(),
+            vec![b.accepted_terms.clone()]
+        );
+        assert!(read(0).is_err());
+        assert!(controller::unfinished(&path, &id, d(4).as_str(), 1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(read(1).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
     }
 
     fn observation_journal(path: &Path) -> Journal {

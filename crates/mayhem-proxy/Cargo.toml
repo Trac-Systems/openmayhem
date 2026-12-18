@@ -9,6 +9,7 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+tempfile = "3"
 base64 = "0.22"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
@@ -41,7 +42,6 @@ mayhem-windows-sandbox = { path = "../mayhem-windows-sandbox" }
 tokio = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-tempfile = "3"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "process", "test-util"] }

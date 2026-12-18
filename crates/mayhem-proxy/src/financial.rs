@@ -875,10 +875,6 @@ impl Client {
     }
 
     async fn observe_once(&self, authorization: &ProxySpendAuthorization) -> Result<Observation> {
-        let _permit = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::FinancialAdmissionUnavailable)?;
         let t = &authorization.terms;
         t.validate()
             .map_err(|_| invalid("invalid financial terms"))?;
@@ -890,6 +886,48 @@ impl Client {
             "financial request identity differs",
         )?;
         let digest = t.digest().map_err(|_| invalid("invalid financial terms"))?;
+        let observed = self.read_accepted(&digest).await?;
+        require(
+            observed.accepted().authorization == *authorization,
+            "accepted financial record differs",
+        )?;
+        Ok(observed)
+    }
+
+    /// Lost-controller recovery can query *only* closed attempts for this provider.
+    /// No dispatch capability or response body leaves this function.
+    pub async fn controller_closure(
+        &self,
+        digest: &Digest,
+        market: &str,
+        membership: u64,
+    ) -> Result<()> {
+        let observation = self.read_accepted(digest.as_str()).await?;
+        let a = &observation.accepted().authorization;
+        a.verify(crate::receipts::verify_signature)
+            .map_err(|_| invalid("invalid acceptance signatures"))?;
+        let t = &a.terms;
+        require(
+            t.offer.provider_pubkey == self.requester
+                && t.offer.market_id == market
+                && t.offer.membership_revision <= membership
+                && t.network_id == self.identity.network_id
+                && t.msb_bootstrap == self.identity.msb_bootstrap
+                && t.subnet_bootstrap == self.identity.subnet_bootstrap
+                && t.digest().is_ok_and(|v| v == digest.as_str()),
+            "recovery acceptance belongs to another listing",
+        )?;
+        require(
+            observation.financial_outcome()?.is_some(),
+            "reservation is still open",
+        )
+    }
+
+    async fn read_accepted(&self, digest: &str) -> Result<Observation> {
+        let _permit = self
+            .slots
+            .try_acquire()
+            .map_err(|_| Error::FinancialAdmissionUnavailable)?;
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|_| invalid("financial challenge unavailable"))?;
         let nonce = nonce.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -932,11 +970,11 @@ impl Client {
             "financial response binding differs",
         )?;
         w.proof.validate()?;
+        let t = &w.accepted.authorization.terms;
         let a = &w.accepted;
         require(
             a.kind == "proxy_accepted_spend"
                 && a.accepted_terms == digest
-                && a.authorization == *authorization
                 && a.max_checkpoints <= PROXY_MAX_SAFE_INTEGER
                 && a.recorded_at == format!("proxy/spend/{digest}")
                 && a.result["ok"] == true

@@ -22,6 +22,18 @@ fn binding(record: &Record, probe: &ProbePlan) -> Result<Digest> {
         }),
     )
 }
+pub(super) fn recovery_grant(
+    record: &Record,
+    probe: &ProbePlan,
+    approved: Budget,
+) -> Result<Grant> {
+    check_bounds(&probe.budget, &approved)?;
+    Ok(Grant {
+        binding: binding(record, probe)?,
+        approved,
+    })
+}
+
 pub(super) fn apply(record: &Record, probe: &mut ProbePlan) -> Result<()> {
     if let Some(grant) = &record.probe_allowance {
         if grant.binding != binding(record, probe)?
@@ -31,6 +43,9 @@ pub(super) fn apply(record: &Record, probe: &mut ProbePlan) -> Result<()> {
         }
         check_bounds(&probe.budget, &grant.approved)?;
         probe.budget = grant.approved.clone();
+    }
+    if let Some(generation) = &record.controller_recovery {
+        generation.bind(probe, record.probe_scope.as_ref().ok_or(Error::Invalid)?)?;
     }
     Ok(())
 }

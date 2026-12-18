@@ -84,7 +84,12 @@ fn restore(record: &mut Record) -> Result<()> {
 // The provider sequence and current rates come from authenticated offer reads.
 // Read only this endpoint and this provider's slots in this market, including
 // retired revisions. A historical slot is never reused at revision one.
-async fn derive(record: &Record, tokens: u32, peer: &str, timeout_ms: u64) -> Result<Input> {
+pub(super) async fn derive(
+    record: &Record,
+    tokens: u32,
+    peer: &str,
+    timeout_ms: u64,
+) -> Result<Input> {
     let timeout = Duration::from_millis(timeout_ms);
     tokio::time::timeout(timeout, async {
         let (sequence, offers, proof) = rates::snapshot(record, peer, timeout_ms).await?;
@@ -116,13 +121,20 @@ async fn derive(record: &Record, tokens: u32, peer: &str, timeout_ms: u64) -> Re
             .ok_or(Error::Context("endpoint policy missing"))?
             .value;
         let bracket = format!("ctx{tokens}");
+        // Reissuing an unchanged membership must preserve every exact,
+        // policy-approved slot ID. Older markets may use non-numeric names.
+        let preserve = tokens == m.served_context;
         if value["enabled"] != true
             || value["endpoint"] != json!(endpoint.endpoint)
             || tokens == 0
             || tokens as u64 > value["max_context"].as_u64().unwrap_or(0)
             || !value["ctx_brackets"]
                 .as_array()
-                .is_some_and(|v| v.contains(&json!(bracket)))
+                .is_some_and(|v| if preserve {
+                    offers.iter().all(|o|v.contains(&json!(o.ctx_bracket)))
+                } else {
+                    v.contains(&json!(bracket))
+                })
         {
             return Err(Error::Context(
                 "the endpoint policy does not allow this context bracket",
@@ -171,7 +183,7 @@ async fn derive(record: &Record, tokens: u32, peer: &str, timeout_ms: u64) -> Re
             return Err(Error::Context("the active offers differ from this setup. Reconcile all slots before changing membership"));
         }
         let old = format!("ctx{}", m.served_context);
-        if !offers.iter().any(|o| o.ctx_bracket == old) {
+        if !preserve && !offers.iter().any(|o| o.ctx_bracket == old) {
             return Err(Error::Context(
                 "expected a ctxN offer matching the published served context",
             ));
@@ -182,9 +194,9 @@ async fn derive(record: &Record, tokens: u32, peer: &str, timeout_ms: u64) -> Re
         next.offers = offers;
         for offer in &mut next.offers {
             offer.membership_revision = m.revision;
-            if offer.ctx_bracket == old {
+            if !preserve && offer.ctx_bracket == old {
                 offer.ctx_bracket = bracket.clone();
-            } else if !offer
+            } else if !preserve && !offer
                 .ctx_bracket
                 .strip_prefix("ctx")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -250,6 +262,13 @@ impl Store {
         )?;
         if record.review()?.probe_status == "recovery_required" {
             return Err(Error::ProbeRecovery);
+        }
+        // A recovery with the same context must still fence the missing Run.
+        // Never allow "cancel context" to revive its old membership.
+        if record.context_from == Some(record.input.membership.served_context) {
+            return Err(Error::Recovery(
+                "complete the controller replacement in the wizard first",
+            ));
         }
         let pending = record.context_from.is_some();
         let before = record.binding()?;

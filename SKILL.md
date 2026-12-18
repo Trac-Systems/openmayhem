@@ -839,6 +839,10 @@ LLMs and decision models; it does not add proxy media or embedding support.
    `probe_budget`. Unknown or stale data requires a controller and clock check.
    Wait on busy or a renewal in progress. For retained work, reconcile the
    original outcome. Do not retry it, erase state, or repeat admission.
+   If the current managed `capacity.redb` is missing, keep the controller
+   stopped and follow [controller recovery](crates/mayhem-proxy/docs/SETUP_WIZARD.md#recover-a-missing-controller-database).
+   Use `setup recover-controller` in preview mode. Never attest retirement or
+   inventory completeness for the operator. Never reuse an older database.
    For an exhausted finite grant, preview a change only after verifying the
    recovery setting, per-attempt cost and remaining cost allowance.
 

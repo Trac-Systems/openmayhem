@@ -6,7 +6,9 @@ mod allowance;
 pub mod bootstrap;
 mod connection;
 mod context;
+mod controller;
 pub use context::ContextReview;
+pub use controller::{ControllerInventory, ControllerReview};
 mod declarations;
 mod enrollment;
 mod flow;
@@ -85,6 +87,8 @@ pub enum Error {
     SettlementUnavailable,
     #[error("Context change cannot proceed: {0}")]
     Context(&'static str),
+    #[error("Controller recovery cannot proceed: {0}")]
+    Recovery(&'static str),
     #[error("invalid provider setup declaration or binding")]
     Invalid,
     #[error("provider setup bootstrap validation failed: {0}")]
@@ -285,6 +289,8 @@ struct Record {
     context_from: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe_allowance: Option<allowance::Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller_recovery: Option<controller::Generation>,
 }
 impl Record {
     fn binding(&self) -> Result<Digest> {
