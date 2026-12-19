@@ -20,6 +20,25 @@ expect_failure() {
   fi
 }
 
+# The release copies a restricted source tree before running the materializer.
+# Check the actual allowlist so a newly required runtime path cannot be omitted.
+node --input-type=module - "$ROOT_DIR" "${INTERCOM_SOURCE_ALLOWLIST[@]}" <<'NODE'
+import { pathToFileURL } from 'node:url';
+import assert from 'node:assert/strict';
+const [, , root, ...allowed] = process.argv;
+process.argv[1] = root + "/scripts/tests/release-package-capabilities.test.sh";
+const { LOCAL_PACKAGE_RUNTIME_PATHS } = await import(
+  pathToFileURL(root + '/intercom/scripts/materialize-local-dependencies.mjs')
+);
+for (const [name, paths] of Object.entries(LOCAL_PACKAGE_RUNTIME_PATHS)) {
+  const pkg = name === 'trac-msb' ? 'msb' : name;
+  for (const relative of paths) {
+    const source = `intercom/trac/${pkg}/${relative}`;
+    assert(allowed.some(p => source === p || source.startsWith(p + '/')), source);
+  }
+}
+NODE
+
 assert_release_acceleration() {
   local expected="$1"
   local target_arch="$2"

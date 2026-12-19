@@ -61,6 +61,8 @@ INTERCOM_SOURCE_ALLOWLIST=(
   intercom/trac/msb/package-lock.json
   intercom/trac/msb/msb.mjs
   intercom/trac/msb/scripts/hypercore-stallfix
+  intercom/trac/msb/scripts/core-coupler-fix
+  intercom/trac/msb/scripts/check-hyperdht-bogon.cjs
   intercom/trac/msb/migration
   intercom/trac/msb/proto
   intercom/trac/msb/rpc
@@ -71,6 +73,8 @@ INTERCOM_SOURCE_ALLOWLIST=(
   intercom/trac/trac-peer/rpc
   intercom/trac/trac-peer/scripts/run-peer.mjs
   intercom/trac/trac-peer/scripts/hypercore-stallfix
+  intercom/trac/trac-peer/scripts/core-coupler-fix
+  intercom/trac/trac-peer/scripts/check-hyperdht-bogon.cjs
   intercom/trac/trac-peer/src
 )
 
