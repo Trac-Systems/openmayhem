@@ -10,6 +10,7 @@ await import('./operations.test.js');
 await import('./simFunds.test.js');
 await import('./msbTxValidation.test.js');
 await import('./walletNetworkConfig.test.js');
+await import('./homeRouter.test.js');
 await import('./pearCompat.test.js');
 await import('./terminalRuntime.test.js');
 await import('./readRecovery.test.js');

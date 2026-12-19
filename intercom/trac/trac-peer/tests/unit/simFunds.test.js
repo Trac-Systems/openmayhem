@@ -3,7 +3,6 @@ import path from "path";
 import os from "os";
 import fs from "fs/promises";
 import b4a from "b4a";
-import PeerWallet from "trac-wallet";
 
 import { Peer, Contract, Protocol, createConfig, ENV } from "../../src/index.js";
 import Wallet from "../../src/wallet.js";
@@ -26,7 +25,7 @@ function makeMsbStubUnfunded() {
   const txv = b4a.alloc(32).fill(1);
   const fee = b4a.alloc(16);
   fee[15] = 1;
-  const addressLength = PeerWallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2)).length;
+  const addressLength = Wallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2)).length;
   return {
     config: { bootstrap, addressPrefix: "trac", addressLength, networkId: 918 },
     wallet: { address: "trac1test" },
@@ -66,7 +65,7 @@ function makeMsbStubFundedAdvancingTxv() {
   fee[15] = 1;
   const balance = b4a.alloc(16);
   balance[15] = 100;
-  const addressLength = PeerWallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2)).length;
+  const addressLength = Wallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2)).length;
   let txvCalls = 0;
   const sent = [];
   return {

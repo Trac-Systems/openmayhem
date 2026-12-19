@@ -1,9 +1,32 @@
 import b4a from "b4a";
 import path from "path";
+import process from "process";
 import { TX_CONTENT_HASH } from "../utils/types.js";
 
 const DEFAULT_HYPERBEE_CACHE_MAX_ENTRIES = 65_536;
 const DEFAULT_MAX_MSB_SIGNED_LENGTH_FUTURE_DELTA = 1_000_000;
+
+// Opt-in profile for nodes behind home routers with small connection tables. Off by default: Hyperswarm's own defaults
+// apply unchanged. On: no random-port NAT punching (it sends up to 1,750 probes or opens up to 256 sockets per attempt),
+// the first punch waits one interval, and fewer peers and parallel connection attempts.
+export const HOME_ROUTER_SWARM = Object.freeze({ maxPeers: 32, maxParallel: 3, randomPunchInterval: Infinity, deferRandomPunch: true });
+
+export function swarmOptions(config) {
+    return config?.homeRouter === true ? { ...HOME_ROUTER_SWARM } : {};
+}
+
+// The home router switch that needs no code change: TRAC_HOME_ROUTER=1 in the environment of any app or node that runs
+// trac-peer (an explicit `homeRouter` option still wins). Unset means off. trac-msb reads the same variable.
+export const HOME_ROUTER_ENV = "TRAC_HOME_ROUTER";
+
+export function homeRouterFromEnv(env = process.env) {
+    const raw = env?.[HOME_ROUTER_ENV];
+    if (raw === undefined || raw === null) return false;
+    const value = String(raw).trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(value)) return true;
+    if (["", "0", "false", "no", "off"].includes(value)) return false;
+    throw new Error(`Peer: ${HOME_ROUTER_ENV} must be one of 1/0, true/false, yes/no, on/off.`);
+}
 
 export class Config {
     #options;
@@ -88,6 +111,13 @@ export class Config {
             throw new Error("Peer: subnetReconnectTimeout must be a non-negative safe integer.");
         }
         this.subnetReconnectTimeout = subnetReconnectTimeout;
+
+        const homeRouterRaw = this.#select("homeRouter", options, defaults);
+        const homeRouter = homeRouterRaw === undefined ? homeRouterFromEnv() : homeRouterRaw;
+        if (typeof homeRouter !== "boolean") {
+            throw new Error("Peer: homeRouter must be a boolean.");
+        }
+        this.homeRouter = homeRouter;
 
         const maxMsbApplyOperationBytes = this.#select("maxMsbApplyOperationBytes", options, defaults);
         if (!Number.isSafeInteger(maxMsbApplyOperationBytes)) {

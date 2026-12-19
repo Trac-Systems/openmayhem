@@ -1,6 +1,6 @@
 import { formatNumberString, resolveNumberString, jsonStringify, jsonParse, safeClone, createTxContentHash, acceptedTxContentHashes } from "../utils/types.js";
 import {ProtocolApi} from '../api.js';
-import Wallet from 'trac-wallet';
+import Wallet from '../wallet.js';
 import b4a from 'b4a';
 import { createMessage } from 'trac-msb/src/utils/buffer.js';
 import { blake3 } from '@tracsystems/blake3'

@@ -3,7 +3,6 @@ import path from "path";
 import os from "os";
 import fs from "fs/promises";
 import b4a from "b4a";
-import PeerWallet from "trac-wallet";
 import { safeEncodeApplyOperation } from "trac-msb/src/utils/protobuf/operationHelpers.js";
 import { OperationType } from "trac-msb/src/utils/constants.js";
 
@@ -72,7 +71,7 @@ const createMsbStub = () => {
   const funded = b4a.alloc(16).fill(0xff);
   const bootstrap = b4a.alloc(32).fill(7);
   const txv = b4a.alloc(32).fill(1);
-  const dummyAddress = PeerWallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2));
+  const dummyAddress = Wallet.encodeBech32mSafe("trac", b4a.alloc(32).fill(2));
   const addressLength = dummyAddress.length;
   const deployedByTx = b4a.alloc(32).fill(3);
   const txStore = new Map();

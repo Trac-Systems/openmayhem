@@ -27,6 +27,7 @@ export {default as Contract} from "./artifacts/contract.js";
 export {default as Feature} from "./artifacts/feature.js";
 export {default as Wallet} from "./wallet.js";
 export { ENV, createConfig } from './config/env.js';
+import { swarmOptions } from './config/config.js';
 export { Config } from './config/config.js';
 export { Terminal } from './terminal/index.js';
 
@@ -205,7 +206,7 @@ export class Peer extends ReadyResource {
                 secretKey: b4a.from(this.wallet.secretKey, 'hex')
             };
 
-            this.swarm = new Hyperswarm({ keyPair, bootstrap: this.config.dhtBootstrap });
+            this.swarm = new Hyperswarm({ keyPair, bootstrap: this.config.dhtBootstrap, ...swarmOptions(this.config) });
             console.log('');
             console.log('######################################################################################');
             console.log('# Peer Address:    ', this.wallet.publicKey, '#');

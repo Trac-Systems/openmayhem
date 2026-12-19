@@ -3,7 +3,6 @@ import b4a from 'b4a';
 import path from 'path';
 import os from 'os';
 import fs from 'fs/promises';
-import PeerWallet from 'trac-wallet';
 import { safeEncodeApplyOperation } from 'trac-msb/src/utils/protobuf/operationHelpers.js';
 import { blake3 } from '@tracsystems/blake3'
 import { Peer, createConfig, ENV } from '../../src/index.js';
@@ -235,8 +234,8 @@ test('apply: tx MSB payload size guard blocks otherwise-valid tx', async (t) => 
         const txHashHex = makeHex32(1);
         const ipkHex = makeHex32(2);
         const wpHex = makeHex32(3);
-        const invokerAddress = PeerWallet.encodeBech32mSafe('trac', b4a.from(ipkHex, 'hex'));
-        const validatorAddress = PeerWallet.encodeBech32mSafe('trac', b4a.from(wpHex, 'hex'));
+        const invokerAddress = Wallet.encodeBech32mSafe('trac', b4a.from(ipkHex, 'hex'));
+        const validatorAddress = Wallet.encodeBech32mSafe('trac', b4a.from(wpHex, 'hex'));
 
         const dispatch = { type: 'ping', value: { msg: 'hello' } };
         const ch = b4a.toString(await blake3(JSON.stringify(dispatch)), 'hex');
@@ -340,8 +339,8 @@ async function applyTxWithContentHash(t, storesDirectory, { storeName, mode, sig
     const txHashHex = makeHex32(1);
     const ipkHex = makeHex32(2);
     const wpHex = makeHex32(3);
-    const invokerAddress = PeerWallet.encodeBech32mSafe('trac', b4a.from(ipkHex, 'hex'));
-    const validatorAddress = PeerWallet.encodeBech32mSafe('trac', b4a.from(wpHex, 'hex'));
+    const invokerAddress = Wallet.encodeBech32mSafe('trac', b4a.from(ipkHex, 'hex'));
+    const validatorAddress = Wallet.encodeBech32mSafe('trac', b4a.from(wpHex, 'hex'));
     const signedJson = JSON.stringify(signedDispatch);
     const ch = legacy ? await createLegacyHash(signedJson) : await createHash(signedJson);
     let msbOperation = null;
