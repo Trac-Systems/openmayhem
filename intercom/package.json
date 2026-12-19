@@ -57,6 +57,7 @@
   "overrides": {
     "bare-thread": "^1.4.1",
     "bare-worker": "4.5.3",
-    "hyperschema": "1.20.0"
+    "hyperschema": "1.20.0",
+    "ws": "8.23.1"
   }
 }
