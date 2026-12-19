@@ -130,6 +130,33 @@ async function tnkDepositIntent(contract, storage, user, memoHash, overrides = {
   );
 }
 
+async function legacyTnkDepositIntent(contract, storage, user, memoHash) {
+  const consent = await execute(
+    contract,
+    storage,
+    'consent',
+    {
+      op: 'consent',
+      ver: 1,
+      hash: rulesHash,
+      sig: signConsent(user.wallet, 1, rulesHash),
+    },
+    user.publicKey,
+    7
+  );
+  assert.equal(consent.ok, true, consent.message);
+
+  const intent = await tnkDepositIntent(contract, storage, user, memoHash);
+  assert.equal(intent.ok, true, intent.message);
+  const key = `dep/pending/${memoHash}`;
+  // Pending records from before historical rate locks use the current oracle.
+  const pending = { ...(await storage.get(key)).value };
+  assert.equal(pending.status, 'pending');
+  delete pending.rate_ts;
+  delete pending.rate_record_key;
+  await storage.put(key, pending);
+}
+
 const tnkDepositConfirm = (contract, user, memoHash, overrides = {}) => ({
   op: 'tnk_deposit',
   memo_hash: memoHash,
@@ -345,10 +372,11 @@ test('MayhemContract tapRateOracle drives TAP deposits and fails closed when sta
   });
 });
 
-test('MayhemContract refuses TNK deposit credits when the rate is stale', async () => {
+test('MayhemContract refuses legacy TNK deposit credits when the rate is stale', async () => {
   const { admin, user, storage, contract } = await setupRateContract();
   const rate = await executeRateFeature(contract, storage, rateOracle(), admin.publicKey);
   assert.equal(rate.ok, true, rate.message);
+  await legacyTnkDepositIntent(contract, storage, user, 'stale-deposit');
 
   const staleDeposit = await executeDepositFeature(
     contract,
@@ -358,21 +386,7 @@ test('MayhemContract refuses TNK deposit credits when the rate is stale', async 
   );
   assert.match(staleDeposit.message, /rate oracle is stale/i);
   assert.equal(await storage.get(`bal/${user.publicKey}/tnk`), null);
-
-  const userConsent = await execute(
-    contract,
-    storage,
-    'consent',
-    {
-      op: 'consent',
-      ver: 1,
-      hash: rulesHash,
-      sig: signConsent(user.wallet, 1, rulesHash),
-    },
-    user.publicKey,
-    7
-  );
-  assert.equal(userConsent.ok, true, userConsent.message);
+  assert.equal((await storage.get('dep/pending/stale-deposit')).value.status, 'pending');
 
   const intent = await tnkDepositIntent(
     contract,
@@ -411,7 +425,7 @@ test('MayhemContract refuses TNK deposit credits when the rate is stale', async 
   });
 });
 
-test('MayhemContract rate staleness follows scheduled params', async () => {
+test('MayhemContract legacy TNK deposit rate staleness follows scheduled params', async () => {
   const { admin, user, storage, contract } = await setupRateContract();
   const params = await execute(
     contract,
@@ -435,6 +449,7 @@ test('MayhemContract rate staleness follows scheduled params', async () => {
     admin.publicKey
   );
   assert.equal(rate.ok, true, rate.message);
+  await legacyTnkDepositIntent(contract, storage, user, 'scheduled-stale');
 
   const staleByScheduledParam = await executeDepositFeature(
     contract,
@@ -446,4 +461,6 @@ test('MayhemContract rate staleness follows scheduled params', async () => {
     admin.publicKey
   );
   assert.match(staleByScheduledParam.message, /rate oracle is stale/i);
+  assert.equal(await storage.get(`bal/${user.publicKey}/tnk`), null);
+  assert.equal((await storage.get('dep/pending/scheduled-stale')).value.status, 'pending');
 });
