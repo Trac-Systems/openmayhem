@@ -180,9 +180,9 @@ if (manifest.dependencies?.['trac-wallet'] !== '1.0.1' ||
 if (manifest.dependencies?.hyperdht !== '6.29.6') {
   throw new Error('Intercom root must pin hyperdht 6.29.6');
 }
-for (const [name, source] of [
-  ['trac-msb', 'trac/msb'],
-  ['trac-peer', 'trac/trac-peer'],
+for (const [name, source, version] of [
+  ['trac-msb', 'trac/msb', '0.2.34'],
+  ['trac-peer', 'trac/trac-peer', '0.5.4'],
 ]) {
   const locked = lock.packages?.[`node_modules/${name}`];
   if (manifest.dependencies?.[name] !== `file:${source}` ||
@@ -196,26 +196,29 @@ for (const [name, source] of [
   )) {
     throw new Error(`${name} retains a source-owned lock subtree`);
   }
+  if (locked.version !== version || locked.dependencies?.['udx-native'] !== '1.22.3') {
+    throw new Error(`${name} is missing the exact version or udx-native pin`);
+  }
 }
 const wallets = Object.entries(lock.packages)
   .filter(([entry]) => entry === 'node_modules/trac-wallet' ||
     entry.endsWith('/node_modules/trac-wallet'));
 const expectedWallets = new Map([
   ['node_modules/trac-wallet', '1.0.1'],
-  ['node_modules/trac-msb/node_modules/trac-wallet', '2.1.0'],
-  ['node_modules/trac-peer/node_modules/trac-wallet', '1.0.4'],
+  ['node_modules/trac-msb/node_modules/trac-wallet', '2.1.3'],
+  ['node_modules/trac-peer/node_modules/trac-wallet', '2.1.3'],
 ]);
 if (wallets.length !== expectedWallets.size ||
     wallets.some(([entry, locked]) => locked.version !== expectedWallets.get(entry))) {
   throw new Error('root lock does not contain the three pinned trac-wallet installs');
 }
-const hyperdhts = Object.entries(lock.packages)
-  .filter(([entry]) => entry === 'node_modules/hyperdht' ||
-    entry.endsWith('/node_modules/hyperdht'));
-if (hyperdhts.length !== 1 ||
-    hyperdhts[0][0] !== 'node_modules/hyperdht' ||
-    hyperdhts[0][1].version !== '6.29.6') {
-  throw new Error('root lock must contain exactly one hyperdht 6.29.6');
+for (const [name, version] of [['hyperdht', '6.29.6'], ['udx-native', '1.22.3']]) {
+  const expectedPath = `node_modules/${name}`;
+  const copies = Object.entries(lock.packages)
+    .filter(([entry]) => entry === expectedPath || entry.endsWith(`/${expectedPath}`));
+  if (copies.length !== 1 || copies[0][0] !== expectedPath || copies[0][1].version !== version) {
+    throw new Error(`root lock must contain exactly one ${name} ${version}`);
+  }
 }
 NODE
 
@@ -253,6 +256,7 @@ mkdir -p \
   "$topology/node_modules/trac-msb" \
   "$topology/node_modules/trac-peer" \
   "$topology/node_modules/trac-wallet" \
+  "$topology/node_modules/udx-native" \
   "$topology/node_modules/wallet-consumer"
 printf 'install-links=true\n' >"$topology/.npmrc"
 cp \
@@ -292,34 +296,40 @@ cat >"$topology/package-lock.json" <<'JSON'
     },
     "node_modules/trac-msb": {
       "name": "trac-msb",
-      "version": "0.2.9",
+      "version": "0.2.34",
       "resolved": "file:trac/msb",
       "dependencies": {
         "hyperdht": "6.29.6",
-        "trac-wallet": "2.1.0"
+        "trac-wallet": "2.1.3",
+        "udx-native": "1.22.3"
       }
     },
     "node_modules/trac-msb/node_modules/trac-wallet": {
       "name": "trac-wallet",
-      "version": "2.1.0"
+      "version": "2.1.3"
     },
     "node_modules/trac-peer": {
       "name": "trac-peer",
-      "version": "0.4.0",
+      "version": "0.5.4",
       "resolved": "file:trac/trac-peer",
       "dependencies": {
         "hyperdht": "6.29.6",
         "trac-msb": "file:../msb",
-        "trac-wallet": "1.0.4"
+        "trac-wallet": "2.1.3",
+        "udx-native": "1.22.3"
       }
     },
     "node_modules/trac-peer/node_modules/trac-wallet": {
       "name": "trac-wallet",
-      "version": "1.0.4"
+      "version": "2.1.3"
     },
     "node_modules/trac-wallet": {
       "name": "trac-wallet",
       "version": "1.0.1"
+    },
+    "node_modules/udx-native": {
+      "name": "udx-native",
+      "version": "1.22.3"
     },
     "node_modules/wallet-consumer": {
       "name": "wallet-consumer",
@@ -329,26 +339,58 @@ cat >"$topology/package-lock.json" <<'JSON'
 }
 JSON
 cat >"$topology/trac/msb/package.json" <<'JSON'
-{"name":"trac-msb","version":"0.2.9","dependencies":{"hyperdht":"6.29.6","trac-wallet":"2.1.0"}}
+{"name":"trac-msb","version":"0.2.34","dependencies":{"hyperdht":"6.29.6","trac-wallet":"2.1.3","udx-native":"1.22.3"}}
 JSON
 cat >"$topology/trac/trac-peer/package.json" <<'JSON'
-{"name":"trac-peer","version":"0.4.0","dependencies":{"hyperdht":"6.29.6","trac-msb":"file:../msb","trac-wallet":"1.0.4"}}
+{"name":"trac-peer","version":"0.5.4","dependencies":{"hyperdht":"6.29.6","trac-msb":"file:../msb","trac-wallet":"2.1.3","udx-native":"1.22.3"}}
 JSON
 cat >"$topology/trac/msb/package-lock.json" <<'JSON'
-{"name":"trac-msb","version":"0.2.9","lockfileVersion":3,"packages":{"":{"name":"trac-msb","version":"0.2.9","dependencies":{"hyperdht":"6.29.6"}},"node_modules/hyperdht":{"name":"hyperdht","version":"6.29.6"}}}
+{
+  "name": "trac-msb",
+  "version": "0.2.34",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "trac-msb",
+      "version": "0.2.34",
+      "dependencies": {"hyperdht":"6.29.6","trac-wallet":"2.1.3","udx-native":"1.22.3"}
+    },
+    "node_modules/hyperdht": {"name":"hyperdht","version":"6.29.6"},
+    "node_modules/trac-wallet": {"name":"trac-wallet","version":"2.1.3"},
+    "node_modules/udx-native": {"name":"udx-native","version":"1.22.3"}
+  }
+}
 JSON
 cat >"$topology/trac/trac-peer/package-lock.json" <<'JSON'
-{"name":"trac-peer","version":"0.4.0","lockfileVersion":3,"packages":{"":{"name":"trac-peer","version":"0.4.0","dependencies":{"hyperdht":"6.29.6","trac-msb":"file:../msb"}},"node_modules/hyperdht":{"name":"hyperdht","version":"6.29.6"},"node_modules/trac-msb":{"name":"trac-msb","version":"0.2.9","resolved":"file:../msb"}}}
+{
+  "name": "trac-peer",
+  "version": "0.5.4",
+  "lockfileVersion": 3,
+  "packages": {
+    "": {
+      "name": "trac-peer",
+      "version": "0.5.4",
+      "dependencies": {"hyperdht":"6.29.6","trac-msb":"file:../msb","trac-wallet":"2.1.3","udx-native":"1.22.3"}
+    },
+    "node_modules/hyperdht": {"name":"hyperdht","version":"6.29.6"},
+    "node_modules/trac-msb": {"name":"trac-msb","version":"0.2.34","resolved":"file:../msb"},
+    "node_modules/trac-wallet": {"name":"trac-wallet","version":"2.1.3"},
+    "node_modules/udx-native": {"name":"udx-native","version":"1.22.3"}
+  }
+}
 JSON
 cp "$topology/trac/msb/package.json" "$topology/node_modules/trac-msb/package.json"
 cp "$topology/trac/trac-peer/package.json" "$topology/node_modules/trac-peer/package.json"
 cat >"$topology/node_modules/hyperdht/package.json" <<'JSON'
 {"name":"hyperdht","version":"6.29.6"}
 JSON
+cat >"$topology/node_modules/udx-native/package.json" <<'JSON'
+{"name":"udx-native","version":"1.22.3"}
+JSON
 mkdir -p \
   "$topology/node_modules/trac-msb/node_modules/trac-wallet" \
   "$topology/node_modules/trac-peer/node_modules/trac-wallet"
-for relative in migration proto rpc src whitelist scripts/hypercore-stallfix; do
+for relative in migration proto rpc src whitelist; do
   mkdir -p \
     "$topology/trac/msb/$relative" \
     "$topology/node_modules/trac-msb/$relative"
@@ -359,7 +401,7 @@ cp \
   "$topology/node_modules/trac-msb/migration/initial_balances.csv"
 printf 'export {};\n' >"$topology/trac/msb/msb.mjs"
 cp "$topology/trac/msb/msb.mjs" "$topology/node_modules/trac-msb/msb.mjs"
-for relative in rpc src scripts/hypercore-stallfix; do
+for relative in rpc src; do
   mkdir -p \
     "$topology/trac/trac-peer/$relative" \
     "$topology/node_modules/trac-peer/$relative"
@@ -371,16 +413,29 @@ printf 'export {};\n' >"$topology/trac/trac-peer/scripts/run-peer.mjs"
 cp \
   "$topology/trac/trac-peer/scripts/run-peer.mjs" \
   "$topology/node_modules/trac-peer/scripts/run-peer.mjs"
+for package in trac-msb trac-peer; do
+  source_dir="$topology/trac/trac-peer"
+  if [[ "$package" == trac-msb ]]; then
+    source_dir="$topology/trac/msb"
+  fi
+  for patcher in hypercore-stallfix core-coupler-fix; do
+    mkdir -p "$source_dir/scripts/$patcher" "$topology/node_modules/$package/scripts/$patcher"
+    printf 'export {};\n' >"$source_dir/scripts/$patcher/apply.mjs"
+    cp "$source_dir/scripts/$patcher/apply.mjs" "$topology/node_modules/$package/scripts/$patcher/apply.mjs"
+  done
+  printf 'module.exports = {};\n' >"$source_dir/scripts/check-hyperdht-bogon.cjs"
+  cp "$source_dir/scripts/check-hyperdht-bogon.cjs" "$topology/node_modules/$package/scripts/check-hyperdht-bogon.cjs"
+done
 cat >"$topology/node_modules/trac-wallet/package.json" <<'JSON'
 {"name":"trac-wallet","version":"1.0.1","main":"index.js"}
 JSON
 printf 'module.exports = class PeerWallet { static encodeBech32mSafe() {} };\n' >"$topology/node_modules/trac-wallet/index.js"
 cat >"$topology/node_modules/trac-msb/node_modules/trac-wallet/package.json" <<'JSON'
-{"name":"trac-wallet","version":"2.1.0","main":"index.js"}
+{"name":"trac-wallet","version":"2.1.3","main":"index.js"}
 JSON
 printf 'module.exports = class PeerWallet {};\n' >"$topology/node_modules/trac-msb/node_modules/trac-wallet/index.js"
 cat >"$topology/node_modules/trac-peer/node_modules/trac-wallet/package.json" <<'JSON'
-{"name":"trac-wallet","version":"1.0.4","main":"index.js"}
+{"name":"trac-wallet","version":"2.1.3","main":"index.js"}
 JSON
 printf 'module.exports = class PeerWallet {};\n' >"$topology/node_modules/trac-peer/node_modules/trac-wallet/index.js"
 cat >"$topology/node_modules/wallet-consumer/package.json" <<'JSON'
@@ -408,6 +463,12 @@ expect_failure "topology verifier accepted a nested stale hyperdht" \
   node "$ROOT_DIR/scripts/verify-intercom-dependency-topology.mjs" "$topology"
 rm -rf "$topology/node_modules/trac-peer/node_modules/hyperdht"
 
+rm "$topology/node_modules/trac-peer/scripts/core-coupler-fix/apply.mjs"
+expect_failure "topology verifier accepted a missing pinned CoreCoupler patcher" \
+  node "$ROOT_DIR/scripts/verify-intercom-dependency-topology.mjs" "$topology"
+node "$topology/scripts/materialize-local-dependencies.mjs" "$topology" >/dev/null
+node "$ROOT_DIR/scripts/verify-intercom-dependency-topology.mjs" "$topology" >/dev/null
+
 rm "$topology/node_modules/trac-msb/migration/initial_balances.csv"
 expect_failure "topology verifier accepted an npm-omitted pinned MSB runtime file" \
 node "$ROOT_DIR/scripts/verify-intercom-dependency-topology.mjs" "$topology"
@@ -426,7 +487,7 @@ expect_failure "topology verifier accepted the wrong nested trac-wallet" \
 rm -rf "$topology/node_modules/trac-peer/node_modules"
 mkdir -p "$topology/node_modules/trac-peer/node_modules/trac-wallet"
 cat >"$topology/node_modules/trac-peer/node_modules/trac-wallet/package.json" <<'JSON'
-{"name":"trac-wallet","version":"1.0.4","main":"index.js"}
+{"name":"trac-wallet","version":"2.1.3","main":"index.js"}
 JSON
 printf 'module.exports = class PeerWallet {};\n' >"$topology/node_modules/trac-peer/node_modules/trac-wallet/index.js"
 

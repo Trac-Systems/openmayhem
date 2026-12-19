@@ -8,8 +8,18 @@ use serde_json::Value;
 use tokio::process::Command;
 
 const WALLET_VERSION: &str = "1.0.1";
-const MSB_WALLET_VERSION: &str = "2.1.0";
-const PEER_WALLET_VERSION: &str = "1.0.4";
+const NESTED_WALLET_VERSION: &str = "2.1.3";
+const UDX_VERSION: &str = "1.22.3";
+const LOCAL_PACKAGE_PINS: &[(&str, &str, &str)] = &[
+    ("trac-msb", "msb", "0.2.34"),
+    ("trac-peer", "trac-peer", "0.5.4"),
+];
+const PATCHER_DIRECTORIES: &[&str] = &["hypercore-stallfix", "core-coupler-fix"];
+const RUNTIME_CHECK_FILES: &[&str] = &[
+    "hypercore-stallfix/apply.mjs",
+    "core-coupler-fix/apply.mjs",
+    "check-hyperdht-bogon.cjs",
+];
 const SOURCE_OWNED_DEPENDENCY_DIRS: &[&str] =
     &["trac/msb/node_modules", "trac/trac-peer/node_modules"];
 
@@ -84,14 +94,19 @@ async fn repair_source_runtime(
     intercom_dir: &Path,
     verifier: &Path,
 ) -> Result<()> {
+    let materializer = intercom_dir
+        .join("scripts")
+        .join("materialize-local-dependencies.mjs");
+    let patch_driver = intercom_dir
+        .join("scripts")
+        .join("apply-hypercore-stallfix.mjs");
     for required in [
         asset_root.join("Cargo.toml"),
         intercom_dir.join("package.json"),
         intercom_dir.join("package-lock.json"),
         intercom_dir.join(".npmrc"),
-        intercom_dir
-            .join("scripts")
-            .join("materialize-local-dependencies.mjs"),
+        materializer.clone(),
+        patch_driver.clone(),
         verifier.to_path_buf(),
     ] {
         ensure_regular_file(&required)?;
@@ -108,14 +123,18 @@ async fn repair_source_runtime(
     )
     .await?;
 
-    let materializer = intercom_dir
-        .join("scripts")
-        .join("materialize-local-dependencies.mjs");
     run_checked_paths(
         node_program(),
         [&materializer, intercom_dir],
         intercom_dir,
         "materializing pinned Intercom local packages",
+    )
+    .await?;
+    run_checked_paths(
+        node_program(),
+        [&patch_driver, intercom_dir],
+        intercom_dir,
+        "running the pinned Intercom dependency checks and patchers",
     )
     .await?;
 
@@ -144,63 +163,75 @@ fn validate_runtime_topology(intercom_dir: &Path) -> Result<()> {
         &intercom_dir.join("node_modules"),
         "Intercom root node_modules",
     )?;
-    for package in ["trac-msb", "trac-peer", "trac-wallet"] {
-        canonical_directory(
-            &node_modules.join(package),
-            &format!("Intercom root package {package}"),
-        )?;
-    }
-
     let wallet_root = node_modules.join("trac-wallet");
-    validate_wallet_package(&wallet_root, WALLET_VERSION, true)?;
-    validate_wallet_package(
-        &node_modules
-            .join("trac-msb")
-            .join("node_modules")
-            .join("trac-wallet"),
-        MSB_WALLET_VERSION,
-        false,
-    )?;
-    validate_wallet_package(
-        &node_modules
-            .join("trac-peer")
-            .join("node_modules")
-            .join("trac-wallet"),
-        PEER_WALLET_VERSION,
-        false,
-    )?;
+    validate_package_version(&wallet_root, "trac-wallet", WALLET_VERSION)?;
+    let wallet_entry = wallet_root.join("index.js");
+    ensure_regular_file(&wallet_entry)?;
+    let wallet_source = fs::read_to_string(&wallet_entry)
+        .with_context(|| format!("reading {}", wallet_entry.display()))?;
+    ensure!(
+        wallet_source.contains("encodeBech32mSafe"),
+        "Intercom root trac-wallet {WALLET_VERSION} does not expose encodeBech32mSafe"
+    );
+    validate_package_version(&node_modules.join("udx-native"), "udx-native", UDX_VERSION)?;
+
+    let trac_sources = canonical_directory(&intercom_dir.join("trac"), "Intercom pinned sources")?;
+    for (name, source, version) in LOCAL_PACKAGE_PINS {
+        let installed = node_modules.join(name);
+        validate_package_version(&installed, name, version)?;
+        let nested = canonical_directory(
+            &installed.join("node_modules"),
+            &format!("Intercom {name} node_modules"),
+        )?;
+        validate_package_version(
+            &nested.join("trac-wallet"),
+            "trac-wallet",
+            NESTED_WALLET_VERSION,
+        )?;
+        validate_materialized_checks(&trac_sources.join(source), &installed)?;
+    }
     Ok(())
 }
 
-fn validate_wallet_package(
-    wallet_root: &Path,
-    expected_version: &str,
-    require_safe_bech32: bool,
-) -> Result<()> {
-    canonical_directory(wallet_root, "Intercom trac-wallet package")?;
-    let wallet_manifest_path = wallet_root.join("package.json");
-    ensure_regular_file(&wallet_manifest_path)?;
-    let wallet_manifest: Value = serde_json::from_slice(
-        &fs::read(&wallet_manifest_path)
-            .with_context(|| format!("reading {}", wallet_manifest_path.display()))?,
+fn validate_package_version(root: &Path, name: &str, expected_version: &str) -> Result<()> {
+    canonical_directory(root, &format!("Intercom {name} package"))?;
+    let manifest_path = root.join("package.json");
+    ensure_regular_file(&manifest_path)?;
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?,
     )
-    .with_context(|| format!("parsing {}", wallet_manifest_path.display()))?;
+    .with_context(|| format!("parsing {}", manifest_path.display()))?;
     ensure!(
-        wallet_manifest.get("name").and_then(Value::as_str) == Some("trac-wallet")
-            && wallet_manifest.get("version").and_then(Value::as_str) == Some(expected_version),
-        "{} must be trac-wallet exact version {}",
-        wallet_root.display(),
-        expected_version
+        manifest.get("name").and_then(Value::as_str) == Some(name)
+            && manifest.get("version").and_then(Value::as_str) == Some(expected_version),
+        "{} must be {name} exact version {expected_version}",
+        root.display()
     );
+    Ok(())
+}
 
-    if require_safe_bech32 {
-        let wallet_entry = wallet_root.join("index.js");
-        ensure_regular_file(&wallet_entry)?;
-        let wallet_source = fs::read_to_string(&wallet_entry)
-            .with_context(|| format!("reading {}", wallet_entry.display()))?;
+fn validate_materialized_checks(source: &Path, installed: &Path) -> Result<()> {
+    canonical_directory(source, "Intercom pinned package")?;
+    let source_scripts = source.join("scripts");
+    let installed_scripts = installed.join("scripts");
+    for scripts in [&source_scripts, &installed_scripts] {
+        canonical_directory(scripts, "Intercom package scripts")?;
+        for patcher in PATCHER_DIRECTORIES {
+            canonical_directory(&scripts.join(patcher), "Intercom package patcher directory")?;
+        }
+    }
+    for relative in RUNTIME_CHECK_FILES {
+        let pinned = source_scripts.join(relative);
+        let materialized = installed_scripts.join(relative);
+        ensure_regular_file(&pinned)?;
+        ensure_regular_file(&materialized)?;
+        let read =
+            |file: &Path| fs::read(file).with_context(|| format!("reading {}", file.display()));
         ensure!(
-            wallet_source.contains("encodeBech32mSafe"),
-            "Intercom root trac-wallet {WALLET_VERSION} does not expose encodeBech32mSafe"
+            read(&pinned)? == read(&materialized)?,
+            "Intercom materialized runtime file differs from pinned source: {}",
+            materialized.display()
         );
     }
     Ok(())
@@ -347,6 +378,15 @@ mod tests {
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+    fn write_fixture_package(root: &Path, name: &str, version: &str) {
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+    }
+
     fn fixture() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "mayhem-intercom-runtime-{}-{}",
@@ -354,35 +394,31 @@ mod tests {
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
         ));
         let intercom = root.join("intercom");
-        for package in ["trac-msb", "trac-peer", "trac-wallet"] {
-            fs::create_dir_all(intercom.join("node_modules").join(package)).unwrap();
+        let node_modules = intercom.join("node_modules");
+        for (name, source, version) in LOCAL_PACKAGE_PINS {
+            let installed = node_modules.join(name);
+            write_fixture_package(&installed, name, version);
+            write_fixture_package(
+                &installed.join("node_modules").join("trac-wallet"),
+                "trac-wallet",
+                NESTED_WALLET_VERSION,
+            );
+            for package in [intercom.join("trac").join(source), installed] {
+                for relative in RUNTIME_CHECK_FILES {
+                    let file = package.join("scripts").join(relative);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, "fixture\n").unwrap();
+                }
+            }
         }
-        for (relative, version) in [
-            ("node_modules/trac-wallet", WALLET_VERSION),
-            (
-                "node_modules/trac-msb/node_modules/trac-wallet",
-                MSB_WALLET_VERSION,
-            ),
-            (
-                "node_modules/trac-peer/node_modules/trac-wallet",
-                PEER_WALLET_VERSION,
-            ),
-        ] {
-            let root = intercom.join(relative);
-            fs::create_dir_all(&root).unwrap();
-            fs::write(
-                root.join("package.json"),
-                format!(r#"{{"name":"trac-wallet","version":"{version}"}}"#),
-            )
-            .unwrap();
-            fs::write(
-                root.join("index.js"),
-                "export default class PeerWallet {}\n",
-            )
-            .unwrap();
-        }
+        write_fixture_package(&node_modules.join("udx-native"), "udx-native", UDX_VERSION);
+        write_fixture_package(
+            &node_modules.join("trac-wallet"),
+            "trac-wallet",
+            WALLET_VERSION,
+        );
         fs::write(
-            intercom.join("node_modules/trac-wallet/index.js"),
+            node_modules.join("trac-wallet/index.js"),
             "export default class PeerWallet { static encodeBech32mSafe() {} }\n",
         )
         .unwrap();
@@ -390,9 +426,45 @@ mod tests {
     }
 
     #[test]
-    fn accepts_pinned_wallet_runtime_topology() {
+    fn accepts_pinned_runtime_topology() {
         let intercom = fixture();
         validate_runtime_topology(&intercom).unwrap();
+        fs::remove_dir_all(intercom.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_stale_installed_udx() {
+        let intercom = fixture();
+        write_fixture_package(
+            &intercom.join("node_modules/udx-native"),
+            "udx-native",
+            "1.22.2",
+        );
+        let error = validate_runtime_topology(&intercom)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("udx-native exact version 1.22.3"), "{error}");
+        fs::remove_dir_all(intercom.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_or_stale_materialized_checks() {
+        let intercom = fixture();
+        let scripts = intercom.join("node_modules/trac-peer/scripts");
+        let patcher = scripts.join("core-coupler-fix/apply.mjs");
+        fs::remove_file(&patcher).unwrap();
+        let error = validate_runtime_topology(&intercom)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("core-coupler-fix"), "{error}");
+
+        fs::write(patcher, "fixture\n").unwrap();
+        fs::write(scripts.join("check-hyperdht-bogon.cjs"), "stale\n").unwrap();
+        let error = validate_runtime_topology(&intercom)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("differs from pinned source"), "{error}");
+        assert!(error.contains("check-hyperdht-bogon.cjs"), "{error}");
         fs::remove_dir_all(intercom.parent().unwrap()).unwrap();
     }
 
