@@ -27,6 +27,8 @@ test("the swarm accepts the home router options without a network", async (t) =>
   const swarm = new Hyperswarm({ bootstrap: [], ...swarmOptions({ homeRouter: true }) });
   t.is(swarm.maxPeers, 32);
   t.is(swarm.maxParallel, 3);
+  t.is(swarm.dht._randomPunchInterval, Infinity);
+  t.is(swarm.dht._deferRandomPunch, true);
   await swarm.destroy();
 });
 
