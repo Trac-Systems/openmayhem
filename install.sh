@@ -1970,3 +1970,4 @@ smoke_test
 
 log "installed Mayhem binaries into $INSTALL_DIR"
 log "installed Mayhem runtime assets into $SHARE_DIR"
+log "Home-router mode defaults off. See README.md for how to inspect or save your choice before starting Mayhem."

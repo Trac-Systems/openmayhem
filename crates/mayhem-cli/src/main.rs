@@ -727,6 +727,15 @@ enum ConfigCommands {
     Set(ConfigSetArgs),
     /// Inspect or set the persistent user max-price ceiling.
     MaxPrice(ConfigMaxPriceArgs),
+    /// Inspect, enable, or disable home-router mode for the managed peer.
+    HomeRouter(ConfigHomeRouterArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum HomeRouterAction {
+    Status,
+    Enable,
+    Disable,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1393,6 +1402,21 @@ struct ConfigSetArgs {
     value: String,
 
     /// Print a machine-readable config report.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ConfigHomeRouterArgs {
+    /// Inspect the saved choice or change it for the next managed stack start.
+    #[arg(value_enum, default_value = "status")]
+    action: HomeRouterAction,
+
+    /// Mayhem home directory. Defaults to MAYHEM_HOME or ~/.mayhem.
+    #[arg(long, value_name = "PATH")]
+    home: Option<PathBuf>,
+
+    /// Print the effective setting and whether it was explicitly configured.
     #[arg(long)]
     json: bool,
 }
@@ -7299,6 +7323,7 @@ async fn mayhem_main() -> Result<()> {
             ConfigCommands::Get(args) => config_get(args),
             ConfigCommands::Set(args) => config_set(args),
             ConfigCommands::MaxPrice(args) => config_max_price(args),
+            ConfigCommands::HomeRouter(args) => config_home_router(args),
         },
         Commands::Down(args) => down(args).await,
         Commands::Reset(args) => reset(args, "reset").await,
@@ -42875,6 +42900,7 @@ struct UpPlan {
     role: Role,
     provider: bool,
     network: String,
+    home_router: bool,
     mainnet_manifest: Option<MainnetManifest>,
     subnet_channel: Option<String>,
     subnet_bootstrap: Option<String>,
@@ -43695,6 +43721,7 @@ async fn prepare_up_plan(args: &UpArgs) -> Result<UpPlan> {
         .transpose()?;
     let config_path = config_path_for_home(&home);
     let mut config = read_config_toml_value(&config_path)?;
+    let home_router = configured_home_router(&config)?.unwrap_or_default();
     let gateway_bind =
         up_gateway_bind_addr(&config, args.gateway_bind.as_deref(), args.gateway_port)?;
     let shared_gateway_bind = !gateway_bind_is_loopback(gateway_bind);
@@ -43856,6 +43883,7 @@ async fn prepare_up_plan(args: &UpArgs) -> Result<UpPlan> {
         role,
         provider: args.provider,
         network,
+        home_router,
         mainnet_manifest,
         subnet_channel,
         subnet_bootstrap,
@@ -44382,10 +44410,13 @@ fn up_supervisor_config(plan: &UpPlan) -> Result<String> {
         &plan.node_path,
         &peer_args,
         Some(&plan.intercom_dir),
-        &[(
-            "MAYHEM_PAYGATE_INTERNAL_AUTH_SECRET_FILE",
-            paygate_auth_secret_path.as_str(),
-        )],
+        &[
+            (
+                "MAYHEM_PAYGATE_INTERNAL_AUTH_SECRET_FILE",
+                paygate_auth_secret_path.as_str(),
+            ),
+            ("MAYHEM_HOME_ROUTER", if plan.home_router { "1" } else { "0" }),
+        ],
         &[],
     )?;
 
@@ -48344,6 +48375,57 @@ fn config_set(args: ConfigSetArgs) -> Result<()> {
             report["value"].as_str().unwrap_or(""),
             report["path"].as_str().unwrap_or("")
         );
+    }
+    Ok(())
+}
+
+fn configured_home_router(config: &toml::Value) -> Result<Option<bool>> {
+    toml_get_path(config, "network.home_router")
+        .map(|value| {
+            value
+                .as_bool()
+                .context("network.home_router in config.toml must be a boolean")
+        })
+        .transpose()
+}
+
+fn config_home_router(args: ConfigHomeRouterArgs) -> Result<()> {
+    let home = absolutize(args.home.map(Ok).unwrap_or_else(default_home)?)?;
+    let path = config_path_for_home(&home);
+    let mut config = read_config_toml_value(&path)?;
+    let choice = match args.action {
+        HomeRouterAction::Status => None,
+        HomeRouterAction::Enable => Some(true),
+        HomeRouterAction::Disable => Some(false),
+    };
+    if let Some(enabled) = choice {
+        ensure_toml_table_path(&mut config, &["network"])?
+            .insert("home_router".to_owned(), toml::Value::Boolean(enabled));
+        write_config_toml_value(&path, &config)?;
+    }
+
+    let configured = configured_home_router(&config)?;
+    let enabled = configured.unwrap_or_default();
+    if args.json {
+        let report = json!({
+            "ok": true,
+            "home": home,
+            "path": path,
+            "enabled": enabled,
+            "configured": configured.is_some(),
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let state = if enabled { "enabled" } else { "disabled" };
+        let source = if configured.is_some() {
+            "saved choice"
+        } else {
+            "default"
+        };
+        println!("Home-router mode {state} ({source}).");
+        if choice.is_some() {
+            println!("Applies the next time the managed stack starts.");
+        }
     }
     Ok(())
 }
@@ -100477,10 +100559,11 @@ fn write_config(
     store_name: &str,
     rpc_url: &str,
 ) -> Result<PathBuf> {
-    let config_path = home.join("config.toml");
+    let config_path = config_path_for_home(home);
+    let home_router = configured_home_router(&read_config_toml_value(&config_path)?)?;
     let address = wallet.address.as_deref().unwrap_or("");
     let derivation_path = wallet.derivation_path.as_deref().unwrap_or("");
-    let contents = format!(
+    let mut contents = format!(
         concat!(
             "[identity]\n",
             "public_key = {}\n",
@@ -100505,6 +100588,9 @@ fn write_config(
         toml_string(rpc_url),
         toml_string(DEFAULT_GATEWAY_URL),
     );
+    if let Some(enabled) = home_router {
+        writeln!(&mut contents, "home_router = {enabled}")?;
+    }
     write_private_file(&config_path, contents.as_bytes())
         .with_context(|| format!("writing {}", config_path.display()))?;
     Ok(config_path)
@@ -144190,6 +144276,7 @@ State initialization...
             role: Role::Both,
             provider: !provider_workers.is_empty(),
             network: "mainnet".to_owned(),
+            home_router: false,
             mainnet_manifest: None,
             subnet_channel: Some("mayhem-mainnet-v1".to_owned()),
             subnet_bootstrap: Some("a".repeat(64)),
@@ -144226,6 +144313,85 @@ State initialization...
             fraud_challenger: false,
             fraud_challenger_poll_interval_seconds: 15,
         }
+    }
+
+    #[test]
+    fn home_router_choice_persists_and_sets_only_the_peer_child_env() {
+        let home = test_temp_dir("mayhem-home-router");
+        let path = config_path_for_home(&home);
+        let run = |action| {
+            config_home_router(ConfigHomeRouterArgs {
+                action,
+                home: Some(home.clone()),
+                json: true,
+            })
+            .unwrap();
+        };
+        run(HomeRouterAction::Status);
+        assert!(!path.exists());
+        fs::write(&path, "[network]\nrpc_url = 'http://127.0.0.1:50001/v1'\n").unwrap();
+
+        for (action, configured, env_value) in [
+            (HomeRouterAction::Status, None, "0"),
+            (HomeRouterAction::Enable, Some(true), "1"),
+            (HomeRouterAction::Disable, Some(false), "0"),
+        ] {
+            run(action);
+            let config = read_config_toml_value(&path).unwrap();
+            assert_eq!(configured_home_router(&config).unwrap(), configured);
+            assert_eq!(
+                toml_get_path(&config, "network.rpc_url").and_then(toml::Value::as_str),
+                Some("http://127.0.0.1:50001/v1")
+            );
+            let mut plan = test_up_supervisor_plan(home.clone(), Vec::new());
+            plan.home_router = configured_home_router(&config).unwrap().unwrap_or_default();
+            let supervisor: toml::Value =
+                toml::from_str(&up_supervisor_config(&plan).unwrap()).unwrap();
+            let children = supervisor["supervisor"]["children"].as_array().unwrap();
+            assert_eq!(children[0]["name"].as_str(), Some("peer"));
+            assert_eq!(
+                children[0]["env"]["MAYHEM_HOME_ROUTER"].as_str(),
+                Some(env_value)
+            );
+            assert!(children[1..].iter().all(|child| {
+                toml_get_path(child, "env.MAYHEM_HOME_ROUTER").is_none()
+            }));
+        }
+
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn home_router_choice_survives_setup() {
+        let home = test_temp_dir("mayhem-home-router-setup");
+        let path = config_path_for_home(&home);
+        let wallet = WalletInfo {
+            created: false,
+            keypair_path: "keypair.json".to_owned(),
+            public_key: "test".to_owned(),
+            address: None,
+            derivation_path: None,
+            ethereum_address: None,
+            ethereum_derivation_path: None,
+            ethereum_source: None,
+            ethereum_private_key: None,
+            mnemonic: None,
+        };
+        for enabled in [true, false] {
+            fs::write(&path, format!("[network]\nhome_router = {enabled}\n")).unwrap();
+            write_config(
+                &home,
+                &home.join("stores").join("main"),
+                &wallet,
+                Role::User,
+                "main",
+                DEFAULT_RPC_URL,
+            )
+            .unwrap();
+            let config = read_config_toml_value(&path).unwrap();
+            assert_eq!(configured_home_router(&config).unwrap(), Some(enabled));
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

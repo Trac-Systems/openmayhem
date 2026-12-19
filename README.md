@@ -170,6 +170,23 @@ Windows application bundle.
 
 Every command below assumes you are in the repository directory (or have `mayhem` on your `PATH` after installing).
 
+#### Home-router mode
+
+Home-router mode limits each of the Intercom and settlement swarms to 32 peers and 3
+concurrent connection attempts and disables random-port NAT punching. This reduces P2P
+load on consumer routers. Discovery and synchronization can take longer, and reachability
+can decrease behind some NATs. The peer still needs outbound UDP with return traffic.
+Servers should keep the default off.
+
+```bash
+mayhem config home-router status   # show the saved choice or off default
+mayhem config home-router enable   # opt in
+mayhem config home-router disable  # opt out
+```
+
+The choice is saved per Mayhem home and applies the next time the managed stack starts.
+Use the same `--home` as `mayhem up` if you use a custom home.
+
 **Use the network** (buy inference):
 
 ```bash
@@ -317,7 +334,7 @@ Most installs are driven by a coding agent. Agent: execute in THIS order, verify
 1. **Detect OS + GPU** (`uname -a` / `systeminfo`; `nvidia-smi`, or on macOS assume Metal).
 2. **Install the per-OS prerequisites above and verify each**: `rustc --version`, `node --version` (≥20), `cmake --version`, and on Linux confirm libclang (`ldconfig -p | grep libclang`) — a missing libclang is the single most common build failure and only surfaces mid-`cargo build`.
 3. **NVIDIA machines**: `nvidia-smi` proves the driver, **not** the toolkit. If the provider will serve GPU models, also verify `nvcc --version`. A missing CUDA component is rejected by the provider preflight before a worker starts.
-4. **Build/install**: `./install.sh --from-source` (Windows: `.\install.ps1 -FromSource`). Expect 20–40 min of compiling; that is normal. The installer selects exactly one local llama.cpp backend and verifies the installed binary's claimed capability before reporting success.
+4. **Build/install**: `./install.sh --from-source` (Windows: `.\install.ps1 -FromSource`). Expect 20–40 min of compiling; that is normal. The installer selects exactly one local llama.cpp backend and verifies the installed binary's claimed capability before reporting success. On install or update, check `mayhem config home-router status`, explain the tradeoff above, and ask whether to enable, disable, or keep the current choice. Keep any explicit choice unless the user changes it. Unattended installs leave an unset choice at the off default.
 5. **Preflight before serving**: run `mayhem doctor` and read its verdicts. It reports per-backend feasibility for this machine (which engines can run, expected tok/s, memory fit). Do not start a provider whose chosen backend the doctor marks insufficient.
 6. **Backend-specific extras — install only what the hardware/models need:**
    - **vLLM, TensorRT-LLM, and MLX**: Mayhem creates exact-version Python environments under `~/.mayhem/venvs`, discovers CUDA when applicable, and owns the backend caches. The `MAYHEM_*_PYTHON` variables are diagnostic overrides, not setup steps.
@@ -538,6 +555,7 @@ mayhem tokens revoke laptop      # immediate
 |---|---|
 | `mayhem up` / `mayhem down` | start the stack / deliberately drain, leave provider routes, and stop |
 | `mayhem down --restart` | stop for an update or temporary restart while preserving provider registrations |
+| `mayhem config home-router <status\|enable\|disable>` | inspect or save the P2P mode for the next managed stack start |
 | `mayhem status` | live component state, ports, sync, balances |
 | `mayhem models --gateway` | canonical priced markets, capabilities, tiers, quant, route counts, and availability |
 | `mayhem opencode` | wire the bundled opencode agent to the gateway; re-run to re-sync models |

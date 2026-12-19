@@ -2138,6 +2138,7 @@ function Main {
     Smoke-Test
     Write-Log "installed Mayhem binaries into $InstallDir"
     Write-Log "installed Mayhem runtime assets into $ShareDir"
+    Write-Log "Home-router mode defaults off. See README.md for how to inspect or save your choice before starting Mayhem."
 }
 
 try {

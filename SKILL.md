@@ -149,6 +149,18 @@ Everything installs under `~/.mayhem/` — no `sudo`, no system directories.
 For an update, check out the exact new source tag and rerun the complete installer. Never copy or
 replace only `mayhem`, `mayhemd`, or another individual executable; a mixed binary set is invalid.
 
+On every install or update, check `mayhem config home-router status` in the same Mayhem home
+used by the stack and ask the user whether to enable, disable, or keep the current choice.
+Home-router mode reduces P2P load on consumer routers by limiting each of the Intercom and
+settlement swarms to 32 peers and 3 concurrent connection attempts and disabling random-port
+NAT punching. It still needs outbound UDP with return traffic. Discovery and synchronization
+can take longer, and some peers behind NAT may be unreachable. Leave the default off on servers.
+
+Run `mayhem config home-router enable` or `mayhem config home-router disable` only when the
+user selects that option. Keep any existing explicit choice unless the user changes it. With
+no saved choice, unattended installs and starts use the off default. The setting applies the
+next time the managed stack starts. Continue with the normal startup or planned update restart.
+
 ### 3.2 Prerequisites (install these FIRST and verify each)
 **From source, every OS:** Rust stable (rustup), Node.js 20+ with npm, git, curl, unzip.
 
@@ -903,6 +915,7 @@ forwarded as-is.
 |---|---|
 | Install release (macOS/Linux) | `git clone …/openmayhem.git && cd openmayhem && git checkout --detach v0.2.308 && ./install.sh --from-source` |
 | Install release (PowerShell) | `git clone …/openmayhem.git; Set-Location openmayhem; git checkout --detach v0.2.308; .\install.ps1 -FromSource` |
+| Inspect or choose home-router mode | `mayhem config home-router <status\|enable\|disable>` |
 | Start user gateway | `mayhem up --rail <fiat\|tap\|tnk> --yes` |
 | Start native catalog provider | `mayhem up --provider --yes` |
 | Start proxy setup | `mayhem provider proxy setup init --help` |
