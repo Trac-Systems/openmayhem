@@ -81,6 +81,20 @@ assertSingleLockedHyperdht(lock, 'root package-lock.json');
 assertSingleLockedHyperdht(msbSourceLock, 'pinned trac-msb package-lock.json');
 assertSingleLockedHyperdht(peerSourceLock, 'pinned trac-peer package-lock.json');
 
+for (const [label, candidate] of [
+  ['intercom', lock], ['trac-msb', msbSourceLock], ['trac-peer', peerSourceLock],
+]) {
+  const udx = Object.entries(candidate.packages).filter(([key]) => key.endsWith('node_modules/udx-native'));
+  if (!udx.length || udx.some(([, pkg]) => pkg.version !== '1.22.3')) {
+    fail(`${label}: all udx-native copies must resolve to 1.22.3`);
+  }
+}
+for (const [source, expected] of [[msbSourceManifest, '0.2.34'], [peerSourceManifest, '0.5.4']]) {
+  if (source.version !== expected || source.dependencies?.['udx-native'] !== '1.22.3') {
+    fail(`${source.name}: expected ${expected} pinned to udx-native 1.22.3`);
+  }
+}
+
 const lockedBuses = Object.keys(lock.packages).filter(
   (entry) => entry === 'node_modules/trac-msb' || entry.endsWith('/node_modules/trac-msb'),
 );
@@ -141,8 +155,8 @@ const walletLockPaths = Object.keys(lock.packages).filter(
 );
 const expectedWalletLocks = new Map([
   ['node_modules/trac-wallet', '1.0.1'],
-  ['node_modules/trac-msb/node_modules/trac-wallet', '2.1.0'],
-  ['node_modules/trac-peer/node_modules/trac-wallet', '1.0.4'],
+  ['node_modules/trac-msb/node_modules/trac-wallet', '2.1.3'],
+  ['node_modules/trac-peer/node_modules/trac-wallet', '2.1.3'],
 ]);
 if (walletLockPaths.length !== expectedWalletLocks.size) {
   fail(`root lock must contain the three pinned trac-wallet installs, found: ${walletLockPaths.join(', ')}`);
@@ -168,6 +182,9 @@ const visitNodeModules = (directory) => {
       fail(`installed package must be a real directory: ${packageRoot}`);
     }
     const packageManifest = readJson(path.join(packageRoot, 'package.json'));
+    if (installName === 'udx-native' && packageManifest.version !== '1.22.3') {
+      fail(`unexpected udx-native version under ${packageRoot}`);
+    }
     installedPackages.push({ root: packageRoot, manifest: packageManifest });
     if (installName === 'trac-wallet') walletDirectories.push(packageRoot);
     visitNodeModules(path.join(packageRoot, 'node_modules'));
@@ -191,6 +208,9 @@ const visitNodeModules = (directory) => {
 };
 
 visitNodeModules(path.join(root, 'node_modules'));
+if (!installedPackages.some(pkg => pkg.manifest.name === 'udx-native')) {
+  fail('runtime must include udx-native');
+}
 
 const hyperdhtPackages = installedPackages.filter(
   ({ manifest: packageManifest }) => packageManifest.name === 'hyperdht',
@@ -209,8 +229,8 @@ if (hyperdhtPackages[0].manifest.version !== requiredHyperdhtVersion) {
 const walletRoot = path.join(root, 'node_modules', 'trac-wallet');
 const walletRoots = new Map([
   [walletRoot, '1.0.1'],
-  [path.join(root, 'node_modules', 'trac-msb', 'node_modules', 'trac-wallet'), '2.1.0'],
-  [path.join(root, 'node_modules', 'trac-peer', 'node_modules', 'trac-wallet'), '1.0.4'],
+  [path.join(root, 'node_modules', 'trac-msb', 'node_modules', 'trac-wallet'), '2.1.3'],
+  [path.join(root, 'node_modules', 'trac-peer', 'node_modules', 'trac-wallet'), '2.1.3'],
 ]);
 if (walletDirectories.length !== walletRoots.size) {
   fail(`runtime must contain the three pinned trac-wallet installs, found: ${walletDirectories.join(', ')}`);

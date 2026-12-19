@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Apply the exact upstream patch to the dependency copies used by this install.
+// Release packages suppress npm lifecycle hooks. Run the pinned upstream checks here.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -12,6 +12,13 @@ for (const name of ['trac-msb', 'trac-peer']) {
   const manifestPath = path.join(packageDir, 'package.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   const require = createRequire(manifestPath);
+  require('./scripts/check-hyperdht-bogon.cjs').check(packageDir);
+  const coupler = await import(pathToFileURL(path.join(packageDir, 'scripts/core-coupler-fix/apply.mjs')).href);
+  const repair = await coupler.run({ packageDir, check });
+  if (!repair.ok || !repair.results.length ||
+      repair.results.some(copy => !copy.supported || copy.state !== 'patched')) {
+    throw new Error(`${name}: required core-coupler fixes are missing or incompatible`);
+  }
   const hypercoreDir = fs.realpathSync(path.dirname(require.resolve('hypercore/package.json')));
   const { run } = await import(pathToFileURL(path.join(packageDir, 'scripts/hypercore-stallfix/apply.mjs')).href);
   const result = await run({ packageDir, check });

@@ -13,6 +13,7 @@
  */
 
 import { test } from 'brittle';
+import './writerRelay.test.js';
 import sinon from 'sinon';
 import { createStores, createBase, defaultOpenHyperbeeView } from '../helpers/autobaseTestHelpers.js';
 import { setupStateNetwork } from '../helpers/StateNetworkFactory.js';

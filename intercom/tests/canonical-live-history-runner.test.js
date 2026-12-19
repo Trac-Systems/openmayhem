@@ -13,7 +13,7 @@ import { handlerFor } from 'trac-peer/src/operations/index.js';
 import { createConfig, ENV } from 'trac-peer/src/config/env.js';
 import { createHash } from 'trac-peer/src/utils/types.js';
 import { safeEncodeApplyOperation } from 'trac-msb/src/utils/protobuf/operationHelpers.js';
-import MayhemContract from '../contract/contract.js';
+import Contract30 from '../contract/v30.js';
 import Contract24 from '../contract/history/v24.js';
 import MayhemProtocol from '../contract/protocol.js';
 import { proxyPublicationFeatureKey } from '../contract/proxy-publication.js';
@@ -50,7 +50,8 @@ async function fixture(t) {
   const config = createConfig(ENV.DEVELOPMENT);
   const peer = { wallet, msbClient, config, writerLocalKey: '42'.repeat(32) };
   const protocol = new MayhemProtocol(peer, null, config);
-  const old = new Contract24(protocol, config), current = new MayhemContract(protocol, config);
+  // Produce each fixture with its historical rules. Replay still uses the live contract.
+  const old = new Contract24(protocol, config), v30 = new Contract30(protocol, config);
   let base = new Autobase(store, null, { fastForward: false, ackInterval: 0, valueEncoding: 'json',
     open: views => new Hyperbee(views.get('view'), { extension: false, keyEncoding: 'utf-8', valueEncoding: 'json' }),
     async apply(nodes, view, applyingBase) {
@@ -59,7 +60,7 @@ async function fixture(t) {
         for (const node of nodes) {
           const version = node.value?.value?.dispatch?.contract_version ?? node.value?.value?.dispatch?.value?.contract_version;
           const handler = handlerFor(node, { wallet, config, protocolInstance: protocol,
-            contractInstance: version === 24 ? old : current, msbClient });
+            contractInstance: version === 24 ? old : v30, msbClient });
           if (handler) await handler.handle(node.value, batch, applyingBase, node);
         }
         await batch.flush();

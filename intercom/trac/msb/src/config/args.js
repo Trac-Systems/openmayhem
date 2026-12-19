@@ -88,6 +88,8 @@ export const resolveConfig = () => {
     };
 
     const options = runRpc ? rpc : { storesDirectory };
+    // --home-router: opt-in home router mode for this node (same as TRAC_HOME_ROUTER=1).
+    if (args.includes('--home-router')) options.homeRouter = true;
 
     return createConfig(selectedEnv, options);
 };

@@ -21,6 +21,7 @@ import { Terminal } from 'trac-peer/src/terminal/index.js';
 import {
   createMayhemMsbConfig,
   createMayhemPeerConfig,
+  managedHomeRouter,
   MAYHEM_NETWORK_ENV,
 } from './network-config.js';
 import Sidechannel from '../features/sidechannel/index.js';
@@ -1336,7 +1337,9 @@ if (subnetBootstrap) {
   subnetBootstrap = readHexFile(subnetBootstrapFile, 32);
 }
 
+const homeRouter = managedHomeRouter(env);
 const msbConfig = createMayhemMsbConfig(contractNetworkEnvironment, {
+  homeRouter,
   storeName: msbStoreName,
   storesDirectory: msbStoresDirectory,
   enableInteractiveMode: false,
@@ -1352,6 +1355,7 @@ if (subnetBootstrap && subnetBootstrap === msbBootstrapHex) {
 }
 
 const peerConfig = createMayhemPeerConfig(contractNetworkEnvironment, {
+  homeRouter,
   storesDirectory: peerStoresDirectory,
   storeName: peerStoreName,
   bootstrap: subnetBootstrap || null,

@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "release_version": "0.2.332",
+  "release_version": "0.2.333",
   "contract_version": 32,
-  "contract_code_sha256": "15715a96c402c35b8791a8153dcdf5dcf387a76ec0be3b09fd09d1e76dacb21c",
+  "contract_code_sha256": "d95ded4b99c0bea7b40677c4fde1919cd360ec38c0ecca3b790f7435c1242254",
   "files": [
     {
       "path": "contract/contract.js",
@@ -186,7 +186,7 @@
     },
     {
       "path": "trac/trac-peer/src/index.js",
-      "sha256": "9fa8c1ae056c31c9f76eb74a427e9624369a3abf4bb5e3397ebc7438e4ab81ce"
+      "sha256": "dde1c13a0cdf3c40eaa69b6a8d4508a9e3eb16d9941a5f3c220b83e00289a413"
     },
     {
       "path": "trac/trac-peer/src/operations/feature/index.js",

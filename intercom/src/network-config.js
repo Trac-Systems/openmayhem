@@ -87,10 +87,23 @@ const validateBootstrapOverride = (options, label) => {
   throw new Error(`${label} bootstrap must be 32-byte hexadecimal${label === 'peer' ? ' or null' : ''}.`);
 };
 
+// The supervisor carries the saved per-home setting to this process. Always
+// supply a boolean so an inherited TRAC_HOME_ROUTER cannot change server policy.
+export const managedHomeRouter = (env) => {
+  const value = env.MAYHEM_HOME_ROUTER;
+  if (value === undefined || value === '0') return false;
+  if (value === '1') return true;
+  throw new Error('MAYHEM_HOME_ROUTER must be 0 or 1.');
+};
+
 export const createMayhemMsbConfig = (environment, options = {}) => {
   const normalized = normalizeEnvironment(environment);
+  options = { ...options, homeRouter: options.homeRouter ?? false };
   validateBootstrapOverride(options, 'MSB');
   if (normalized === MAYHEM_NETWORK_ENV.TESTNET1) {
+    // This legacy network omits swarm limits. Supply the library defaults
+    // only when the opt-in profile needs a numeric value to clamp.
+    if (options.homeRouter) options = { maxPeers: 64, maxParallel: 3, ...options };
     return new MsbConfig(options, TESTNET1_MSB_DEFAULTS);
   }
   const pinnedEnvironment = normalized === MAYHEM_NETWORK_ENV.MAINNET
@@ -101,6 +114,7 @@ export const createMayhemMsbConfig = (environment, options = {}) => {
 
 export const createMayhemPeerConfig = (environment, options = {}) => {
   const normalized = normalizeEnvironment(environment);
+  options = { ...options, homeRouter: options.homeRouter ?? false };
   validateBootstrapOverride(options, 'peer');
   if (normalized === MAYHEM_NETWORK_ENV.TESTNET1) {
     return new PeerConfig(options, TESTNET1_PEER_DEFAULTS);

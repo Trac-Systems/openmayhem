@@ -9,6 +9,8 @@ export const LOCAL_PACKAGE_RUNTIME_PATHS = Object.freeze({
     'package.json',
     'msb.mjs',
     'scripts/hypercore-stallfix',
+    'scripts/core-coupler-fix',
+    'scripts/check-hyperdht-bogon.cjs',
     'migration',
     'proto',
     'rpc',
@@ -20,6 +22,8 @@ export const LOCAL_PACKAGE_RUNTIME_PATHS = Object.freeze({
     'rpc',
     'scripts/run-peer.mjs',
     'scripts/hypercore-stallfix',
+    'scripts/core-coupler-fix',
+    'scripts/check-hyperdht-bogon.cjs',
     'src',
   ]),
 });

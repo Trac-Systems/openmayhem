@@ -7,6 +7,7 @@ import {
     resolveEnvironment
 } from '../../../src/config/args.js';
 import { ENV } from '../../../src/config/env.js';
+import runtimeProcess from 'process';
 
 async function withArgs(args, fn) {
     const hadPear = Object.prototype.hasOwnProperty.call(globalThis, 'Pear');
@@ -130,4 +131,21 @@ test('args: reads Pear v3 worker arguments from Bare.argv', t => {
     });
 
     t.alike(args, ['--rpc', '--network', 'testnet']);
+});
+
+test('args: --home-router turns home router mode on for this node', async t => {
+    const saved = runtimeProcess.env.TRAC_HOME_ROUTER;
+    t.teardown(() => {
+        if (saved === undefined) delete runtimeProcess.env.TRAC_HOME_ROUTER;
+        else runtimeProcess.env.TRAC_HOME_ROUTER = saved;
+    });
+    delete runtimeProcess.env.TRAC_HOME_ROUTER;
+    await withArgs(['--stores-directory', 'home-stores', '--home-router'], async () => {
+        const config = resolveConfig();
+        t.is(config.homeRouter, true);
+        t.is(config.randomPunchInterval, Infinity);
+    });
+    await withArgs(['--stores-directory', 'home-stores'], async () => {
+        t.is(resolveConfig().homeRouter, false, 'off without the flag');
+    });
 });

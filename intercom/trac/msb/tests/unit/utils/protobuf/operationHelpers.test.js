@@ -2,6 +2,7 @@ import test from 'brittle';
 import b4a from 'b4a';
 
 import applyOperations from '../../../../src/utils/protobuf/applyOperations.cjs';
+import networkV1Generated from '../../../../src/utils/protobuf/networkV1.generated.cjs';
 import {
     decodeV1networkOperation,
     encodeV1networkOperation,
@@ -10,7 +11,17 @@ import {
     safeEncodeApplyOperation,
 } from '../../../../src/utils/protobuf/operationHelpers.js';
 import fixtures from '../../../fixtures/protobuf.fixtures.js';
+import compatibilityFixtures from '../../../fixtures/applyOperationCompatibility.fixtures.js';
 import networkV1Fixtures from '../../../fixtures/networkV1.fixtures.js';
+
+test('Apply codec preserves historical transaction fields and wire bytes', t => {
+    for (const { name, wire, expected } of compatibilityFixtures) {
+        const bytes = b4a.from(wire, 'base64');
+        const operation = safeDecodeApplyOperation(bytes);
+        t.alike(operation, expected, `${name} has the same fields as in the original transaction`);
+        t.alike(safeEncodeApplyOperation(operation), bytes, `${name} re-encodes to its original bytes`);
+    }
+});
 
 test('Happy path encode/decode roundtrip for protobuf applyOperation payloads', t => {
     const payloadsHashMap = new Map([
@@ -238,6 +249,25 @@ test('Protobuf encode/decode is order-independent for all operation types', t =>
     encoded = applyOperations.Operation.encode(shuffledDisableInitialization);
     decoded = applyOperations.Operation.decode(encoded);
     t.ok(JSON.stringify(decoded) === JSON.stringify(fixtures.validDisableInitialization), 'DISABLE_INITIALIZATION operation encodes/decodes correctly with shuffled fields');
+});
+
+test('Network V1 preserves broadcast bytes and respects the message boundary', t => {
+    // Encoded by trac-msb 0.2.31 with protobufjs 7.6.5.
+    const bytes = b4a.from('080312027631182a320d0a03010000120204001a020500', 'hex');
+    const message = decodeV1networkOperation(bytes);
+    t.alike(message.broadcast_transaction_request, {
+        data: b4a.from([1, 0, 0]),
+        nonce: b4a.from([4, 0]),
+        signature: b4a.from([5, 0])
+    });
+    t.alike(encodeV1networkOperation(message), bytes, 'the V1 message retains its original bytes');
+
+    const { MessageHeader } = networkV1Generated.network.v1;
+    const incomplete = bytes.subarray(0, -1);
+    const pair = b4a.concat([incomplete, bytes]);
+    t.exception.all(() => MessageHeader.decode(pair, incomplete.length), RangeError,
+        'a nested request cannot read beyond the declared message length');
+    t.alike(decodeV1networkOperation(pair.subarray(incomplete.length)), message, 'the next message is intact');
 });
 
 test('encodeV1networkOperation/decodeV1networkOperation roundtrip for network v1 payloads', t => {

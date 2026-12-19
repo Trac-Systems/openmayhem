@@ -17,6 +17,7 @@ async function runStateTests() {
     await import('./bootstrapDeployment/state.apply.bootstrapDeployment.test.js')
     await import('./txOperation/state.apply.txOperation.test.js');
     await import('./transfer/state.apply.transfer.test.js');
+    await import('./transfer/state.apply.protobufFailure.test.js');
     await import('./adminRecovery/state.apply.adminRecovery.test.js');
     test.resume();
 }
