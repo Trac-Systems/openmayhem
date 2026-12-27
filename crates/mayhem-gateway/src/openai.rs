@@ -22354,12 +22354,32 @@ async fn send_direct_session_frame_with_peer_reconnect(
         .await
     {
         Ok(_) => Ok(()),
-        Err(err) if bridge_error_missing_direct_connection(&err) => {
+        Err(err)
+            if frame.get("t").and_then(Value::as_str) == Some("s.receipt_ack")
+                && matches!(&err, BridgeError::Protocol(detail)
+                    if detail == "Direct session is not open." || detail.contains("No direct connection")) =>
+        {
+            // Only the buyer may reopen a closed channel, with the original
+            // signed acknowledgement. Never replay a generation here.
             bridge.peer_connect(direct_peer, open_timeout).await.map_err(|connect_err| {
                 GatewaySessionError::retryable(format!(
                     "{action} for session {session_id} to transport peer {direct_peer} failed after direct connection was missing; reconnect failed: {connect_err}"
                 ))
             })?;
+            let reopened =
+                tokio::time::timeout(open_timeout, bridge.session_open(direct_peer, session_id))
+                    .await
+                    .map_err(|_| {
+                        GatewaySessionError::retryable("receipt channel reopen timed out")
+                    })??;
+            if reopened["session_id"] != session_id
+                || reopened["remote"] != direct_peer
+                || !sc_bridge_session_transport_valid(&reopened)
+            {
+                return Err(GatewaySessionError::retryable(
+                    "receipt channel reopen requires an authenticated transport",
+                ));
+            }
             bridge
                 .session_send(direct_peer, session_id, frame)
                 .await
@@ -22374,10 +22394,6 @@ async fn send_direct_session_frame_with_peer_reconnect(
             "{action} for session {session_id} to transport peer {direct_peer} failed: {err}"
         ))),
     }
-}
-
-fn bridge_error_missing_direct_connection(error: &BridgeError) -> bool {
-    error.to_string().contains("No direct connection")
 }
 
 async fn maybe_ack_direct_session_checkpoint_receipt(
@@ -42782,6 +42798,68 @@ mod tests {
         attestation_signing_bytes, ctx_bracket_for_tokens, reassemble_json_payload,
         AttestationSigner, CTX_BRACKET_TABLE_VERSION,
     };
+
+    #[tokio::test]
+    async fn cancelled_session_attach_fails_and_only_the_exact_receipt_can_reopen() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = "aa".repeat(32);
+        let id = "bb".repeat(32);
+        let ack = json!({"t":"s.receipt_ack","session_id":id,"seq":1,"user_sig":"test"});
+        let expected = ack.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for step in 0..7 {
+                let wire = socket.next().await.unwrap().unwrap();
+                let req: Value = serde_json::from_str(wire.to_text().unwrap()).unwrap();
+                let kind = match step {
+                    0 => "auth",
+                    1 | 5 => "session_open",
+                    4 => "peer_connect",
+                    _ => "session_send",
+                };
+                assert_eq!(req["type"], kind);
+                if step == 1 {
+                    assert_eq!(req["existing_only"], true);
+                } else if step == 5 {
+                    assert!(req.get("existing_only").is_none());
+                } else if step == 3 || step == 6 {
+                    assert_eq!(req["frame"], expected);
+                }
+                let mut reply = match step {
+                    0 => json!({"type":"auth_ok"}),
+                    1..=3 => json!({"type":"error","error":"Direct session is not open."}),
+                    4 => json!({"type":"peer_connected"}),
+                    5 => json!({"type":"session_opened","direct":true,
+                        "remote":req["remote"],"session_id":req["session_id"]}),
+                    _ => json!({"type":"session_sent"}),
+                };
+                reply["id"] = req["id"].clone();
+                socket.send(Message::Text(reply.to_string().into())).await.unwrap();
+            }
+        });
+        let timeout = Duration::from_secs(3);
+        let config = ScBridgeConfig::new(format!("ws://{address}"), "test-token")
+            .unwrap()
+            .with_operation_deadline(Some(timeout));
+        let mut bridge = ScBridgeClient::connect(config).await.unwrap();
+        assert!(bridge.session_attach(&peer, &id).await.is_err());
+        let delta = json!({"t":"s.delta","session_id":id});
+        assert!(send_direct_session_frame_with_peer_reconnect(
+            &mut bridge, &peer, &id, delta, timeout, "late frame"
+        )
+        .await
+        .is_err());
+        send_direct_session_frame_with_peer_reconnect(
+            &mut bridge, &peer, &id, ack, timeout, "recover ACK",
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn checkpoint_waits_for_observed_output_before_cached_or_reasoning_validation() {

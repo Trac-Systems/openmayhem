@@ -1365,3 +1365,92 @@ test('DirectSession suspends only the relayed peer reconnect intent and resumes 
   assert.deepEqual(directSession.stats().reconnectSuspended, []);
   assert.equal(directSession.resumeReconnect(remote), false);
 });
+
+async function withSessionPair(run, config = {}) {
+  const [left, right] = memoryDuplexPair();
+  left.remotePublicKey = b4a.from(remote, 'hex');
+  right.remotePublicKey = b4a.from(localPeer, 'hex');
+  const end = (connection) => new DirectSession({
+    swarm: { connections: new Set([connection]), joinPeer() {} },
+  }, config);
+  const buyer = end(left);
+  const provider = end(right);
+  try {
+    buyer._prepareConnection(left);
+    provider._prepareConnection(right);
+    await run(buyer, provider);
+  } finally {
+    left.destroy();
+    right.destroy();
+  }
+}
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+test('delayed provider replies after cancellation cannot exhaust a live connection', async () => {
+  await withSessionPair(async (buyer, provider) => {
+    let reopened = 0;
+    for (let i = 0; i < 260; i++) {
+      const id = i.toString(16).padStart(64, '0');
+      await buyer.open(remote, id);
+      await buyer.send(remote, id, { t: 's.open', session_id: id });
+      await turn();
+      buyer.close(remote, id);
+      await turn();
+      // The requester has gone away before the provider finishes admission.
+      try {
+        await provider.send(localPeer, id, { t: 's.accept', session_id: id });
+        reopened++;
+      } catch (error) {
+        assert.match(error.message, /not open/);
+      }
+    }
+    assert.equal(reopened, 0);
+    assert.equal(provider.sessions.size, 0);
+    assert.equal(buyer.sessions.size, 0);
+    await buyer.open(remote, sessionId);
+    await provider.send(localPeer, sessionId, { t: 's.delta', d: 'ok' });
+    provider.close(localPeer, sessionId);
+    await turn();
+    assert.equal(buyer.sessions.size, 0);
+  });
+});
+
+test('an inbound claim cannot create a session after the request has closed', async () => {
+  await withSessionPair(async (buyer, provider) => {
+    await buyer.open(remote, sessionId);
+    await provider.open(localPeer, sessionId, { existingOnly: true });
+    buyer.close(remote, sessionId);
+    await turn();
+    await assert.rejects(provider.open(localPeer, sessionId, { existingOnly: true }), /not open/);
+    assert.equal(provider.sessions.size, 0);
+    // An explicit buyer recovery may re-open that same ID.
+    await buyer.open(remote, sessionId);
+    await buyer.send(remote, sessionId, { t: 's.receipt_ack', session_id: sessionId });
+    await turn();
+    await provider.send(localPeer, sessionId, { t: 's.receipt_settlement', session_id: sessionId });
+    buyer.close(remote, sessionId);
+    await turn();
+    assert.equal(provider.sessions.size, 0);
+  });
+});
+
+test('only an empty inbound pairing expires during a quiet generation', async () => {
+  await withSessionPair(async (buyer, provider) => {
+    const silent = 'ff'.repeat(32);
+    await buyer.open(remote, sessionId);
+    await buyer.send(remote, sessionId, { t: 's.open', session_id: sessionId });
+    await buyer.open(remote, silent);
+    await turn();
+    assert.equal(provider.sessions.get(`${localPeer}:${sessionId}`).firstFrameTimer, null);
+    await new Promise(resolve => setTimeout(resolve, 90));
+    await turn();
+    assert.equal(provider.sessions.size, 1);
+    assert.equal(buyer.sessions.size, 1);
+    assert.equal(provider.stats().sessions[0].last_direction, 'received');
+    await provider.send(localPeer, sessionId, { t: 's.delta', d: 'ok' });
+    buyer.close(remote, sessionId);
+    await turn();
+    assert.equal(provider.sessions.size, 0);
+  }, { openMaxWaitMs: 40 });
+});

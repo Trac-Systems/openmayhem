@@ -87509,28 +87509,13 @@ async fn open_provider_direct_session(
     remote: &str,
     session_id: &str,
 ) -> Result<()> {
-    match bridge.session_open(remote, session_id).await {
-        Ok(_) => Ok(()),
-        Err(err) if provider_bridge_error_missing_direct_connection(&err) => {
-            provider_session_debug(format!(
-                "direct connection to {remote} disappeared while opening session {session_id}; reconnecting through the official DHT"
-            ));
-            bridge
-                .peer_connect(remote, Duration::from_millis(DEFAULT_OPEN_TIMEOUT_MILLIS))
-                .await
-                .context("reconnecting provider to direct session peer")?;
-            bridge
-                .session_open(remote, session_id)
-                .await
-                .context("opening provider side direct session after reconnect")?;
-            Ok(())
-        }
-        Err(err) => Err(err).context("opening provider side direct session"),
-    }
-}
-
-fn provider_bridge_error_missing_direct_connection(error: &BridgeError) -> bool {
-    error.to_string().contains("No direct connection")
+    // The buyer owns the open and any explicit reconnect. Delayed inbound
+    // events must not recreate a session that the buyer already closed.
+    bridge
+        .session_attach(remote, session_id)
+        .await
+        .context("attaching to the buyer's direct session")?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130396,19 +130381,6 @@ printf '{"kind":"nvidia_nvtrust_offline_jwt","evidence":"boot:%s:%s","platform_i
         recovery.mark_recovered();
         assert_eq!(responder.mode(), "deterministic-dev-shim");
         assert!(!recovery.pending());
-    }
-
-    #[test]
-    fn provider_direct_session_reconnects_only_for_missing_connection() {
-        assert!(provider_bridge_error_missing_direct_connection(
-            &BridgeError::Protocol(format!(
-                "Session open failed: No direct connection to {}.",
-                "ab".repeat(32)
-            ))
-        ));
-        assert!(!provider_bridge_error_missing_direct_connection(
-            &BridgeError::Protocol("Session open failed: invalid session".to_owned())
-        ));
     }
 
     #[test]

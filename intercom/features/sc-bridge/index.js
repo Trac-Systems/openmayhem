@@ -330,6 +330,9 @@ class ScBridge extends Feature {
       ts: Date.now(),
     };
     for (const client of this.clients) {
+      // The transport can close without a local session_close. Clear all
+      // owners, even clients that never subscribed to close events.
+      if (client.directSessions) this._untrackClientSession(client, payload.remote, payload.session_id);
       if (!client.ready) continue;
       if (!sessionSubscriptionMatches(client.sessionAll, client.sessionIds, payload.session_id)) {
         continue;
@@ -630,12 +633,11 @@ class ScBridge extends Feature {
         const alreadyOwned = client.directSessions.has(ownershipKey);
         this._trackClientSession(client, remote, sessionId);
         this.directSession
-          .open(remote, sessionId)
+          .open(remote, sessionId, { existingOnly: message.existing_only === true })
           .then((session) => {
-            if (client.closed) {
-              this.directSession.close(remote, sessionId);
-              return;
-            }
+            // _dropClient closed the records it owned synchronously. A
+            // replacement or takeover now belongs to another request.
+            if (client.closed) return;
             reply({ type: 'session_opened', ...session });
           })
           .catch((err) => {
@@ -718,10 +720,9 @@ class ScBridge extends Feature {
         this.directSession
           .send(remote, sessionId, message.frame)
           .then((session) => {
-            if (client.closed) {
-              this.directSession.close(remote, sessionId);
-              return;
-            }
+            // _dropClient closed the records it owned synchronously. A
+            // replacement or takeover now belongs to another request.
+            if (client.closed) return;
             reply({ type: 'session_sent', ...session });
           })
           .catch((err) => {

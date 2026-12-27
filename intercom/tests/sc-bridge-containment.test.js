@@ -539,3 +539,44 @@ test('SC-Bridge keeps concurrent provider enclave lanes independent on one trans
   );
   assert.equal(clients.size, workers.length - 1);
 });
+
+test('SC-Bridge clears every owner on remote close without disturbing a different peer', async () => {
+  const ScBridge = await loadScBridgeForNodeTest();
+  const bridge = new ScBridge({}, {});
+  const remote = 'ab'.repeat(32);
+  const other = 'cd'.repeat(32);
+  const id = '01'.repeat(32);
+  const owner = { ready: true, directSessions: new Map(), sessionIds: new Set() };
+  const detached = { ready: false, directSessions: new Map() };
+  for (const client of [owner, detached]) {
+    bridge.clients.add(client);
+    ownSession(client.directSessions, remote, id);
+    ownSession(client.directSessions, other, id);
+  }
+  bridge.handleSessionClose({ session_id: id, remote });
+  for (const client of [owner, detached]) {
+    assert.deepEqual([...client.directSessions.keys()], [`${other}:${id}`]);
+  }
+});
+
+test('SC-Bridge cannot claim a cancelled request or retain its ownership', async () => {
+  const ScBridge = await loadScBridgeForNodeTest();
+  const bridge = new ScBridge({}, {});
+  const client = { ready: true, authed: true, directSessions: new Map() };
+  const messages = [];
+  bridge._broadcastToClient = (_, msg) => messages.push(msg);
+  bridge.attachDirectSession({
+    sessions: new Map(),
+    async open(_, __, { existingOnly }) {
+      if (existingOnly) throw new Error('Direct session is not open.');
+      return {};
+    },
+  });
+  bridge._handleClientMessage(client, {
+    type: 'session_open', existing_only: true, remote: 'cd'.repeat(32), session_id: 'ab'.repeat(32),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(messages[0].type, 'error');
+  assert.match(messages[0].error, /not open/);
+  assert.equal(client.directSessions.size, 0);
+});

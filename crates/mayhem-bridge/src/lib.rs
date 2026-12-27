@@ -368,6 +368,21 @@ impl ScBridgeClient {
         .await
     }
 
+    /// Claim a request already paired by the buyer. A delayed inbound event
+    /// must never start another channel after cancellation.
+    pub async fn session_attach(&mut self, remote: &str, session_id: &str) -> Result<Value> {
+        self.request(
+            json!({
+                "type": "session_open",
+                "remote": remote,
+                "session_id": session_id,
+                "existing_only": true,
+            }),
+            "session_opened",
+        )
+        .await
+    }
+
     pub async fn session_takeover(
         &mut self,
         remote: impl AsRef<str>,

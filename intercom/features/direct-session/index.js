@@ -181,6 +181,10 @@ class DirectSession extends Feature {
         channel: `${SESSION_CHANNEL_PREFIX}${session.sessionId}`,
         remote: session.remote,
         opened: session.channel?.opened === true,
+        inbound: session.inbound === true,
+        age_ms: Math.max(0, Date.now() - session.openedAt),
+        last_activity_age_ms: session.lastActivityAt ? Math.max(0, Date.now() - session.lastActivityAt) : null,
+        last_direction: session.lastDirection ?? null,
       })),
       connections: Array.from(this.connectionHealth.values()).map((health) => ({
         remote: this._remoteKey(health.connection),
@@ -201,7 +205,7 @@ class DirectSession extends Feature {
     };
   }
 
-  async open(remote, sessionId) {
+  async open(remote, sessionId, { existingOnly = false } = {}) {
     const normalizedRemote = this._normalizeRemote(remote);
     const normalizedSession = normalizeSessionId(sessionId);
     if (!normalizedRemote) throw new Error('Invalid remote peer key.');
@@ -213,6 +217,7 @@ class DirectSession extends Feature {
       }
       return this._sessionInfo(existing);
     }
+    if (existingOnly) throw new Error('Direct session is not open.');
     const connection = this._findConnection(normalizedRemote);
     if (!connection) throw new Error(`No direct connection to ${normalizedRemote}.`);
     const session = this._ensureSession(connection, normalizedSession);
@@ -311,34 +316,40 @@ class DirectSession extends Feature {
   }
 
   async send(remote, sessionId, frame) {
-    const session = await this.open(remote, sessionId);
-    const key = sessionKey(session.remote, session.session_id);
-    const record = this.sessions.get(key);
-    if (!record?.message) throw new Error(`Session ${session.session_id} is not available.`);
+    // A reply may be queued when the buyer cancels. Only an explicit open
+    // can start another exchange. Pin this send to the original record.
+    const normalizedRemote = this._normalizeRemote(remote);
+    const normalizedSession = normalizeSessionId(sessionId);
+    if (!normalizedRemote) throw new Error('Invalid remote peer key.');
+    if (!normalizedSession) throw new Error('Invalid session_id.');
+    const record = this.sessions.get(sessionKey(normalizedRemote, normalizedSession));
+    if (!record?.message || record.closed) throw new Error('Direct session is not open.');
+    if (!record.channel.opened) await this._awaitOpened(record);
     this._validateFrame(frame);
     const frameBytes = this._frameBytes(frame);
     await this._acquireSendRate(record, frameBytes);
     if (record.closed || record.channel?.closed || record.channel?.destroyed) {
-      throw new Error(`Session ${session.session_id} closed before send.`);
+      throw new Error(`Session ${record.sessionId} closed before send.`);
     }
     if (this.debug) {
       console.log(
-        `[direct-session:${session.session_id}] send ${frame?.t || 'frame'} to ${session.remote}`
+        `[direct-session:${record.sessionId}] send ${frame?.t || 'frame'} to ${record.remote}`
       );
     }
     let ok = false;
     try {
       ok = record.message.send(frame);
+      this._markTraffic(record, 'sent');
     } catch (error) {
       this._closeRecord(record, error, true);
       throw error;
     }
     if (!ok && this.debug) {
-      console.log(`[direct-session:${session.session_id}] send accepted with backpressure`);
+      console.log(`[direct-session:${record.sessionId}] send accepted with backpressure`);
     }
     if (!ok) {
       if (record.closed || record.channel?.closed || record.channel?.destroyed) {
-        throw new Error(`Session ${session.session_id} closed during send.`);
+        throw new Error(`Session ${record.sessionId} closed during send.`);
       }
       await this._waitForDrain(record);
     }
@@ -423,7 +434,7 @@ class DirectSession extends Feature {
           if (this.debug) console.log(`[direct-session:${sessionId}] reject (session capacity)`);
           return;
         }
-        this._ensureSession(connection, sessionId);
+        this._ensureSession(connection, sessionId, true);
       } catch (error) {
         this._reportEventError(`inbound session ${sessionId}`, error);
       }
@@ -811,7 +822,7 @@ class DirectSession extends Feature {
     };
   }
 
-  _ensureSession(connection, sessionId) {
+  _ensureSession(connection, sessionId, inbound = false) {
     this._prepareConnection(connection);
     const remote = this._remoteKey(connection);
     if (!remote) throw new Error('Direct connection is missing remote key.');
@@ -872,8 +883,34 @@ class DirectSession extends Feature {
     });
     record.message = message;
     this.sessions.set(key, record);
-    channel.open();
+    record.openedAt = Date.now();
+    record.inbound = inbound;
+    if (inbound) {
+      // A paired channel without a first frame has no remote request to
+      // complete. Never time out a running job on silence during prefill.
+      record.firstFrameTimer = setTimeout(() => {
+        if (this.sessions.get(key) === record && !record.lastActivityAt) {
+          this._closeRecord(record, new Error('Direct session received no first frame.'), true);
+        }
+      }, this.openMaxWaitMs);
+      record.firstFrameTimer.unref?.();
+    }
+    try {
+      channel.open();
+    } catch (error) {
+      this._closeRecord(record, error, true);
+      throw error;
+    }
     return record;
+  }
+
+  _markTraffic(record, direction) {
+    if (record.firstFrameTimer) {
+      clearTimeout(record.firstFrameTimer);
+      record.firstFrameTimer = null;
+    }
+    record.lastActivityAt = Date.now();
+    record.lastDirection = direction;
   }
 
   _handleFrame(session, frame) {
@@ -901,6 +938,7 @@ class DirectSession extends Feature {
         `[direct-session:${session.sessionId}] recv ${frame?.t || 'frame'} from ${session.remote}`
       );
     }
+    this._markTraffic(session, 'received');
     if (this.onFrame) {
       try {
         const transport = this._transportInfo(session.connection, session.remote);
@@ -1149,6 +1187,10 @@ class DirectSession extends Feature {
   _closeRecord(session, error, closeChannel, emitClose = true) {
     if (!session || session.closed) return;
     session.closed = true;
+    if (session.firstFrameTimer) {
+      clearTimeout(session.firstFrameTimer);
+      session.firstFrameTimer = null;
+    }
     this._unregisterConnectionReceiveLimiter(session);
     const transportError = this.connectionErrors.get(session.connection) ?? null;
     const closeReason = error?.message ?? 'Direct session closed.';
